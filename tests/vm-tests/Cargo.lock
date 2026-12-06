@@ -375,6 +375,7 @@ name = "aten-profile"
 version = "0.1.0"
 dependencies = [
  "aten-verifier",
+ "bincode",
  "num-traits",
  "serde",
  "solana-account-info",

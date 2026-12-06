@@ -36,6 +36,42 @@ use crate::syscall_keccak::{SolanaKeccak256MerkleChannel, keccak256v};
 ///
 /// Fields are private and there is no public constructor; the only way to obtain
 /// a `Verdict` is through `verify*` after full upstream S-two verification succeeds.
+///
+/// ```compile_fail
+/// use aten_verifier::Verdict;
+/// let _forged = Verdict {
+///     proof_hash: [0u8; 32],
+///     statement_id: [0u8; 32],
+///     config_id: [0u8; 32],
+/// };
+/// ```
+///
+/// ```compile_fail
+/// use aten_verifier::SecurityConfig;
+/// // No public constructor exists; pow_bits = 0 cannot be constructed.
+/// let _weak = SecurityConfig {
+///     pow_bits: 0,
+///     log_blowup_factor: 1,
+///     log_last_layer_degree_bound: 0,
+///     n_queries: 70,
+///     fold_step: 1,
+/// };
+/// ```
+///
+/// ```compile_fail
+/// use aten_verifier::{ProofShape, WideFibonacciStatement};
+/// let _shape = ProofShape {
+///     pcs_config: WideFibonacciStatement::new(10).unwrap().pcs_config_default(),
+///     n_trees: 3,
+///     sampled_values_lens: vec![],
+///     queried_column_counts: vec![],
+///     preprocessed_empty: true,
+///     n_fri_inner_layers: 0,
+///     last_layer_log_size: 0,
+///     last_layer_len: 1,
+///     max_proof_bytes: 0,
+/// };
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Verdict {
     proof_hash: [u8; 32],

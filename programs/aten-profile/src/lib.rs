@@ -102,6 +102,18 @@ pub fn process_instruction(
         _ => return Err(ProgramError::InvalidInstructionData),
     };
 
+    #[cfg(target_os = "solana")]
+    {
+        let s = heap::stats();
+        msg!(
+            "aten-profile heap: peak_bump={} peak_live={} total_alloc={} count={}",
+            s.peak_bump_bytes,
+            s.peak_live_bytes,
+            s.total_alloc_bytes,
+            s.alloc_count
+        );
+    }
+
     match result {
         Ok(_) => Err(ProgramError::Custom(ERR_PROFILE_ONLY)),
         Err(err) => {

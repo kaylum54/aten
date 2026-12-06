@@ -61,6 +61,125 @@ fn check_last_layer_poly(
     Ok(())
 }
 
+/// Zero-allocation pre-validation of every bincode fixint `Vec` length prefix
+/// in `StarkProof<H>`.
+///
+/// `serde`'s `Vec::deserialize` caps pre-allocation at 1 MiB (`cautious_size_hint`),
+/// which succeeds on host (returning `UnexpectedEof`) but triggers OOM on Solana's
+/// 256 KiB SBF heap when a single bit flip corrupts a `u64` length prefix (e.g. `0`
+/// flipped to `2^32`). Walking the exact fixint layout up front ensures every
+/// impossible length returns `VerifierError::Decode` identically on host and SBF
+/// with zero heap allocation.
+struct BincodeCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BincodeCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
+
+    fn skip(&mut self, n: usize) -> Result<(), VerifierError> {
+        let next = self
+            .pos
+            .checked_add(n)
+            .filter(|&end| end <= self.bytes.len())
+            .ok_or_else(|| VerifierError::Decode(bincode::ErrorKind::SizeLimit.into()))?;
+        self.pos = next;
+        Ok(())
+    }
+
+    fn read_u64_len(&mut self, min_elem_bytes: usize) -> Result<usize, VerifierError> {
+        if self.remaining() < 8 {
+            return Err(VerifierError::Decode(bincode::ErrorKind::SizeLimit.into()));
+        }
+        let raw = u64::from_le_bytes(self.bytes[self.pos..self.pos + 8].try_into().unwrap());
+        self.pos += 8;
+        let len = usize::try_from(raw)
+            .map_err(|_| VerifierError::Decode(bincode::ErrorKind::SizeLimit.into()))?;
+        let needed = len
+            .checked_mul(min_elem_bytes)
+            .ok_or_else(|| VerifierError::Decode(bincode::ErrorKind::SizeLimit.into()))?;
+        if needed > self.remaining() {
+            return Err(VerifierError::Decode(bincode::ErrorKind::SizeLimit.into()));
+        }
+        Ok(len)
+    }
+}
+
+fn prevalidate_bincode_bounds(bytes: &[u8], hash_bytes: usize) -> Result<(), VerifierError> {
+    let mut cur = BincodeCursor::new(bytes);
+
+    // 1. config: PcsConfig (32 bytes fixint)
+    cur.skip(32)?;
+
+    // 2. commitments: TreeVec<H::Hash>
+    let n_comm = cur.read_u64_len(hash_bytes)?;
+    cur.skip(n_comm * hash_bytes)?;
+
+    // 3. oods_proof_of_work: u64
+    cur.skip(8)?;
+
+    // 4. sampled_values: TreeVec<ColumnVec<Vec<SecureField>>>
+    let sv_trees = cur.read_u64_len(8)?;
+    for _ in 0..sv_trees {
+        let sv_cols = cur.read_u64_len(8)?;
+        for _ in 0..sv_cols {
+            let sv_pts = cur.read_u64_len(16)?;
+            cur.skip(sv_pts * 16)?;
+        }
+    }
+
+    // 5. decommitments: TreeVec<MerkleDecommitmentLifted<H>>
+    let dc_trees = cur.read_u64_len(8)?;
+    for _ in 0..dc_trees {
+        let n_hashes = cur.read_u64_len(hash_bytes)?;
+        cur.skip(n_hashes * hash_bytes)?;
+    }
+
+    // 6. queried_values: TreeVec<ColumnVec<Vec<BaseField>>>
+    let qv_trees = cur.read_u64_len(8)?;
+    for _ in 0..qv_trees {
+        let qv_cols = cur.read_u64_len(8)?;
+        for _ in 0..qv_cols {
+            let qv_vals = cur.read_u64_len(4)?;
+            cur.skip(qv_vals * 4)?;
+        }
+    }
+
+    // 7. fri_proof.first_layer: FriLayerProof<H>
+    let first_fw = cur.read_u64_len(16)?;
+    cur.skip(first_fw * 16)?;
+    let first_hw = cur.read_u64_len(hash_bytes)?;
+    cur.skip(first_hw * hash_bytes)?;
+    cur.skip(hash_bytes)?;
+
+    // 8. fri_proof.inner_layers: Vec<FriLayerProof<H>>
+    let n_layers = cur.read_u64_len(16 + hash_bytes)?;
+    for _ in 0..n_layers {
+        let fw = cur.read_u64_len(16)?;
+        cur.skip(fw * 16)?;
+        let hw = cur.read_u64_len(hash_bytes)?;
+        cur.skip(hw * hash_bytes)?;
+        cur.skip(hash_bytes)?;
+    }
+
+    // 9. fri_proof.last_layer_poly: LinePoly { coeffs: Vec<SecureField>, log_size: u32 }
+    let n_coeffs = cur.read_u64_len(16)?;
+    cur.skip(n_coeffs * 16)?;
+    cur.skip(4)?;
+
+    // 10. fri_proof.proof_of_work: u64
+    cur.skip(8)?;
+
+    Ok(())
+}
+
 /// Strictly decode `bytes` into a `StarkProof<H>` and validate all shape,
 /// config, query-bound, and canonical-M31 invariants implied by `shape`.
 pub fn decode_checked<H>(bytes: &[u8], shape: &ProofShape) -> Result<StarkProof<H>, VerifierError>
@@ -76,10 +195,12 @@ where
         });
     }
 
-    // 2. Strict bincode 1.x decode: fixed-width integers, bounded allocation, no trailing bytes.
+    // 2. Zero-allocation length-prefix pre-validation + strict bincode 1.x decode
+    //    (fixed-width integers, bounded allocation, no trailing bytes).
+    prevalidate_bincode_bounds(bytes, core::mem::size_of::<H::Hash>())?;
     let proof: StarkProof<H> = bincode::DefaultOptions::new()
         .with_fixint_encoding()
-        .with_limit(shape.max_proof_bytes as u64)
+        .with_limit(bytes.len() as u64)
         .reject_trailing_bytes()
         .deserialize(bytes)?;
 
