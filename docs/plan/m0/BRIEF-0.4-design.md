@@ -11,7 +11,7 @@ A design document, no code. A full-strength proof costs about 11M compute units 
 
 - You own `docs/plan/m0/DESIGN-0.4-split.md` and nothing else. At most 250 lines.
 - Run nothing. Read only.
-- Upstream `stwo` at the pinned commit is checked out for reading at `C:/Users/kaylu/Projects/_ref/proving-ref`. The sound core in progress is on branch `t3/s-two-vm-spike` (read it with `git show t3/s-two-vm-spike:<path>`; do not switch branches).
+- Upstream `stwo` at the pinned commit is checked out for reading at a local reference checkout (`_ref/proving-ref` beside the repo). The sound core in progress is on branch `t3/s-two-vm-spike` (read it with `git show t3/s-two-vm-spike:<path>`; do not switch branches).
 - Every claim about upstream carries a file and line. Anything you could not confirm from source is marked UNVERIFIED with how to check it.
 - AGENTS.md forbids editing upstream verifier logic without a recorded decision. If the design needs that, say exactly which lines and why, as an option for the advisor to decide.
 
