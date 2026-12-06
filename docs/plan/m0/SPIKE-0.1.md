@@ -109,6 +109,16 @@ Native (`aten_verifier::verify_wide_fibonacci` and `verify_wide_fibonacci_syscal
 
 Both native and in-VM reject tests were shown to fail when the verifier check was deliberately skipped; full outputs are recorded in `docs/plan/m0/NOTES-0.1.md`.
 
+## Security and proof-shape findings for Milestone 0
+
+Early findings from the parallel test kit against upstream `stwo` (relevant to Steps 0.3 to 0.5):
+- Upstream `verify` never reads `proof.config` and accepts an extra commitment root.
+- Upstream does not mix `FriParams` into the Fiat-Shamir channel in this setup (a verifier configured with `pow_bits = 0` accepts proofs regardless of the prover's PoW configuration).
+- Upstream can panic on some malformed proof inputs instead of returning `Err(VerificationError)`.
+- Plain `bincode::deserialize` ignores trailing bytes.
+
+In this spike, `crates/aten-verifier` already pins `StatementConfig` in code (never trusting `proof.config` alone and rejecting `proof.config != statement.pcs_config`), requires `proof.commitments.len() == 3`, and decodes with `bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes()`. Step 0.5 and fuzzing must also validate full proof shape (vector lengths for `sampled_values`, `decommitments`, `queried_values`, and `fri_proof`) before calling upstream `verify` so malformed inputs return an error rather than panicking, and must keep all security parameters pinned in program constants.
+
 ## Audit of `docs/plan/m0/FACTS.md`
 
 - **Confirmed:** All non-optional dependencies of `stwo` (`default-features = false`) compile for SBF on platform-tools v1.52 (rustc 1.89.0).
@@ -142,8 +152,10 @@ flock -w 7200 ~/.cache/aten/build.lock cargo-build-sbf \
 ls -la "$CARGO_TARGET_DIR/deploy/aten_spike.so"
 readelf -S -W "$CARGO_TARGET_DIR/deploy/aten_spike.so"
 
-# 4. Run native equivalence, hash counter, and LiteSVM VM measurement tests
+# 4. Run native equivalence, hash counter, and LiteSVM VM measurement tests (with 1.8 GB AS cap on test binaries)
 export ATEN_SPIKE_SO="$HOME/.cache/aten/target-s-two-vm-spike/deploy/aten_spike.so"
 export CARGO_TARGET_DIR="$HOME/.cache/aten/target-vm-tests"
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="prlimit --as=1800000000 --"
 (cd tests/vm-tests && flock -w 7200 ~/.cache/aten/build.lock cargo test --release -j 1 -- --nocapture --test-threads=1)
 ```
