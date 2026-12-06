@@ -3,6 +3,7 @@ extern crate alloc;
 pub mod config;
 pub mod statement;
 pub mod syscall_keccak;
+pub mod transcript;
 
 pub use config::{MIN_PRODUCTION_SECURITY_BITS, SECURITY_CAIRO_DEFAULT, SecurityConfig, config_id};
 #[cfg(any(test, feature = "test-params"))]
@@ -11,6 +12,7 @@ pub use statement::{
     FIB_SEQUENCE_LENGTH, ProofShape, Statement, WIDE_FIB_MAX_LOG_N_ROWS, WIDE_FIB_MIN_LOG_N_ROWS,
     WideFibonacciComponent, WideFibonacciEval, WideFibonacciStatement,
 };
+pub use transcript::{TRANSCRIPT_DOMAIN_WORDS, bind_transcript};
 
 use bincode::Options;
 use num_traits::Zero;
