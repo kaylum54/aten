@@ -137,3 +137,19 @@ jobs:
       - if: steps.has.outputs.yes
         name: Verification state mutation check
         run: bash scripts/bite-vstate.sh
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+      - id: has
+        run: test -f deny.toml && echo "yes=true" >> "$GITHUB_OUTPUT" || echo "no deny.toml on this ref"
+      - if: steps.has.outputs.yes
+        name: cargo deny (advisories, licences, sources) on the program's dependency tree
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+          arguments: --locked
