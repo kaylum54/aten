@@ -51,8 +51,8 @@ A verifier that accepts a false proof is worse than no verifier. Testing is part
 - **Rejection corpus.** Each region of a valid proof is mutated (bit flips, truncation, swapped openings, changed public inputs, weaker parameters). Every mutant must be rejected. A test that cannot fail does not count: each new test is shown to fail against a deliberately broken verifier.
 - **Fuzzing.** Proof decoding and the instruction handlers are fuzzed (cargo-fuzz natively, Trident for the program's instructions and account states).
 - **In the VM.** LiteSVM and Mollusk for program tests and compute unit benchmarks, with a threshold that fails CI on a regression. `solana-test-validator` and devnet for full runs.
-- **Supply chain.** Upstream pinned by commit. `cargo audit` and `cargo deny` in CI. Reproducible builds checked with `solana-verify`.
-- **Formal.** Lean Directory's `prove` (Charon and Aeneas into Lean 4) run on the verifier's Rust, starting with the field arithmetic and the Fiat-Shamir channel.
+- **Supply chain.** Upstream pinned by commit. `cargo deny` in CI on the program's dependency tree (advisories, licences, sources); accepted advisories are listed with reasons in `deny.toml`. Reproducible builds checked with `solana-verify` (not yet).
+- **Formal.** Lean Directory's `prove` (Charon and Aeneas into Lean 4) run on Aten's own Rust. `prove` checks functions against a spec, and no spec for this code exists yet, so the first targets are the two pure, dependency-free libraries (`aten-buffer` and `aten-vstate`) with specs written for them. The field arithmetic and the Fiat-Shamir channel are upstream code and come after.
 - **Review.** A reviewer from a different model family reads every change to verifier code. An independent external audit comes before any deployment that holds value.
 
 ## Outreach
