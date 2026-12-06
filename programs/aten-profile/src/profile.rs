@@ -9,8 +9,9 @@ use alloc::vec::Vec;
 use core::iter::zip;
 
 use aten_verifier::{
-    ProofShape, Statement, VerifierError, WideFibonacciStatement, bind_transcript,
-    check_exact_queried_value_counts, decode_checked,
+    KECCAK_HASH_BYTES, ProofShape, Statement, VerifierError, WideFibonacciStatement,
+    bind_transcript, check_exact_queried_value_counts, decode_checked,
+    validate_proof_bytes_zero_alloc,
 };
 use bincode::Options;
 use stwo::core::air::{Component, Components};
@@ -23,6 +24,8 @@ use stwo::core::pcs::quotients::{PointSample, fri_answers};
 use stwo::core::pcs::utils::{TreeVec, prepare_preprocessed_query_positions};
 use stwo::core::proof::StarkProof;
 use stwo::core::proof_of_work::OODS_POW_BITS;
+use stwo::core::vcs::keccak256_hash::Keccak256Hash;
+use stwo::core::vcs_lifted::hasher::Hasher;
 use stwo::core::verifier::{COMPOSITION_LOG_SPLIT, PREPROCESSED_TRACE_IDX, VerificationError};
 
 #[derive(Clone, Copy, Debug)]
@@ -72,12 +75,17 @@ pub fn profile_phases<MC, F>(
 where
     MC: MerkleChannel,
     MC::C: Default,
-    MC::H: serde::de::DeserializeOwned,
+    MC::H: serde::de::DeserializeOwned + Hasher<Hash = Keccak256Hash>,
     StarkProof<MC::H>: serde::de::DeserializeOwned,
     F: FnMut(&'static str),
 {
-    // Measure raw strict bincode decode vs full `decode_checked`.
+    // Run the zero-allocation validation walk FIRST so malformed or oversized inputs
+    // (e.g. Astra's 12,000-column case) are rejected before raw bincode allocates any
+    // heap memory (Re-review E2 finding 2).
     on_phase("start");
+    let _offsets = validate_proof_bytes_zero_alloc(proof_bytes, shape, KECCAK_HASH_BYTES)?;
+    on_phase("after_zero_alloc_walk");
+
     {
         let _raw: StarkProof<MC::H> = bincode::DefaultOptions::new()
             .with_fixint_encoding()

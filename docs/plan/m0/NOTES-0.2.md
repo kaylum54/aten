@@ -32,14 +32,16 @@ Upstream pin: `starkware-libs/proving@303c0167b2cfaab57d1e4eb9e22bb76b605a6e28` 
      - `FriInnerLayerCountMismatch` (`11`): exact FRI inner layer count.
      - `LastLayerPolyShapeMismatch` (`12`): exact `coeffs.len()` and private `log_size` read directly from raw bytes without calling `LinePoly::len()` (`poly/line.rs:146` guard).
      - `NonCanonicalFieldElement` (`14`): every `M31 < 2^31 - 1` across `sampled_values`, `queried_values`, `fri_proof.first_layer.fri_witness`, `fri_proof.inner_layers[*].fri_witness`, and `fri_proof.last_layer_poly` (`m31.rs:82,98` guard).
+     - `AllocBudgetExceeded` (`16`): sums `len * size_of::<Elem>()` for every `Vec` inside `StarkProof<H>` and rejects when the combined decoded allocation exceeds `MAX_DECODE_ALLOC_BYTES = 147_456` (`144 KiB`), preventing combined witness allocations from exhausting Solana's 256 KiB heap (Re-review E2 finding 1).
      - `Decode` (`1`): rejects truncated streams and trailing bytes (`cur.pos != bytes.len()` plus bincode `with_fixint_encoding`, `with_limit(bytes.len())`, `reject_trailing_bytes`).
+   - `decode_checked<H>` is constrained to `MerkleHasherLifted<Hash = Keccak256Hash>` with compile-time `const _: ()` assertions tying `size_of::<Keccak256Hash>()`, `<Keccak256MerkleHasher as Hasher>::Hash`, `<SolanaKeccak256Hasher as Hasher>::Hash`, `MerkleDecommitmentLifted`, and `FriLayerProof` to `KECCAK_HASH_BYTES = 32` (Re-review E2 finding 4).
 5. **Sealed verification API and Solana programs (`crates/aten-verifier/src/lib.rs`, `programs/aten/`, `programs/aten-profile/`):**
    - `Verdict { proof_hash, statement_id, config_id }` has private fields, getters only, and no public constructor.
-   - `verify(bytes, statement)` (software Keccak) and `verify_syscall(bytes, statement)` (`sol_keccak256` on SBF, `sha3` on host) are pinned to `SECURITY_CAIRO_DEFAULT`, run `decode_checked`, run shared `check_exact_queried_value_counts` (returning `QueriedValuesCountMismatch` code `15` to prevent `vcs_lifted/verifier.rs:119` panics), run `bind_transcript`, and call full upstream `stwo::core::verifier::verify`.
+   - `verify(bytes, statement)` (software Keccak) and `verify_syscall(bytes, statement)` (`sol_keccak256` on SBF, `sha3` on host) are pinned to `SECURITY_CAIRO_DEFAULT`, run `decode_checked`, run shared `check_exact_queried_value_counts` (returning `QueriedValuesCountMismatch` code `15` to prevent `vcs_lifted/verifier.rs:119` panics, and returning `CommitmentCountMismatch` / `QueriedValuesShapeMismatch` / `PreprocessedNotEmpty` instead of panicking if called directly on an unchecked struct per Re-review E2 finding 3), run `bind_transcript`, and call full upstream `stwo::core::verifier::verify`.
    - Old `verify_wide_fibonacci*` and `StatementConfig` are deleted.
    - Four `compile_fail` doctests assert that external crates cannot implement `Statement`, construct `Verdict`, construct `SecurityConfig` (e.g. `pow_bits = 0`), or construct `WideFibonacciStatement` directly.
    - `programs/aten-spike` is replaced by `programs/aten` (single instruction calling `verify_syscall`, logging `proof_hash`, `statement_id`, `config_id`, and heap stats, returning `ProgramError::Custom(err.error_code())`).
-   - `programs/aten-profile` calls the shared `check_exact_queried_value_counts` (Review E finding 3), logs separate `after_raw_bincode`, `after_decode_checked`, and `after_query_count_check` phase markers plus heap stats, and always returns `ProgramError::Custom(99)` (`ERR_PROFILE_ONLY`, never a verdict).
+   - `programs/aten-profile` runs `validate_proof_bytes_zero_alloc` before raw bincode deserialization (Re-review E2 finding 2), calls shared `check_exact_queried_value_counts` (Review E finding 3), logs `after_zero_alloc_walk`, `after_raw_bincode`, `after_decode_checked`, and `after_query_count_check` markers plus heap stats, and always returns `ProgramError::Custom(99)` (`ERR_PROFILE_ONLY`, never a verdict).
 
 ## Public surface of `crates/aten-verifier` (Review E finding 1)
 
@@ -65,12 +67,14 @@ Internal modules `config`, `decode`, `statement`, `transcript` (and `syscall_kec
 
 ### Test/profiling-only public surface (`#[cfg(any(test, feature = "test-params"))]`, prohibited from `programs/aten` at compile time)
 
+- `pub const KECCAK_HASH_BYTES: usize`: read-only constant (`32`) verified at compile time against `Keccak256Hash` and both concrete hashers.
+- `pub const MAX_DECODE_ALLOC_BYTES: usize`: read-only measured one-transaction decode allocation ceiling (`147_456` B = `144 KiB`).
 - `pub const SECURITY_TEST_SMALL: SecurityConfig`: read-only 13-bit test configuration constant for fast small-fixture tests and profiling.
 - `pub struct ProofShape`: private fields, read-only getters, constructors `for_default` / `for_test_small` only over sealed `Statement`.
-- `pub struct ProofRegionOffsets`: plain `usize` byte offsets returned by `validate_proof_bytes_zero_alloc`.
-- `pub fn validate_proof_bytes_zero_alloc(bytes, shape, hash_bytes) -> Result<ProofRegionOffsets, VerifierError>`: pure zero-alloc validator returning offsets; cannot produce a `Verdict`.
-- `pub fn decode_checked<H>(bytes, shape) -> Result<StarkProof<H>, VerifierError>`: pure decoder used by `aten-profile` and VM tests; cannot produce a `Verdict`.
-- `pub fn check_exact_queried_value_counts<MC>(proof, statement_id, config, shape) -> Result<(), VerifierError>`: shared post-sampling validator called by both `verify_inner` and `aten-profile`; cannot produce a `Verdict`.
+- `pub struct ProofRegionOffsets`: plain `usize` byte offsets plus `decode_alloc_bytes` returned by `validate_proof_bytes_zero_alloc`.
+- `pub fn validate_proof_bytes_zero_alloc(bytes, shape, hash_bytes) -> Result<ProofRegionOffsets, VerifierError>`: pure zero-alloc validator returning offsets and decoded allocation total; cannot produce a `Verdict`.
+- `pub fn decode_checked<H>(bytes, shape) -> Result<StarkProof<H>, VerifierError>`: pure decoder constrained to `H::Hash = Keccak256Hash`; cannot produce a `Verdict`.
+- `pub fn check_exact_queried_value_counts<MC>(proof, statement_id, config, shape) -> Result<(), VerifierError>`: shared post-sampling validator that checks commitment/queried-value tree counts and returns ordinary errors rather than panicking on unchecked structs; cannot produce a `Verdict`.
 - `pub fn verify_test_small<S: Statement>(bytes, statement) -> Result<Verdict, VerifierError>`: small-config verifier for host unit tests only (unreachable from `programs/aten`).
 - `pub fn verify_syscall_test_small<S: Statement>(bytes, statement) -> Result<Verdict, VerifierError>`: small-config syscall verifier for host unit tests only (unreachable from `programs/aten`).
 - `WideFibonacciStatement::{pcs_config_test_small, profile_component, profile_trace_log_degree_bounds}`: read-only accessors for `aten-profile` and host tests; cannot alter constraints or `id()`.
@@ -80,8 +84,36 @@ Internal modules `config`, `decode`, `statement`, `transcript` (and `syscall_kec
 
 1. **Corrupted `u64` length prefix (`byte_flip_001_off_148`):** during the initial 220-mutant differential VM run, a single-bit flip turned a zero `Vec` length into `2^32`. `serde`'s `cautious_size_hint` attempted a 1 MiB pre-allocation, which succeeded on host (hitting EOF) but OOM-aborted on Solana's 256 KiB heap.
 2. **Valid-footprint inflated shape count (Review E finding 2):** in `wide_fib_cairo_log5`, replacing the zero `u64` column count at byte 152 with `12,000` and inserting `12,000` empty vectors (`119,788` bytes <= `162,304` cap) passed a shape-blind footprint walk, causing `bincode` to request `288,000` bytes (> 256 KiB heap) before shape checks ran.
+3. **Combined individually-bounded witnesses (Re-review E2 finding 1):** in `wide_fib_cairo_defaults`, setting the first FRI hash witness to `1,540` zero hashes and each inner layer `i` to `140 * (10 - i)` zero hashes produces a `346,908`-byte proof (under the `392,704`-byte cap) where every witness passes its own bound while combined decoded vectors exceed `256 KiB`.
 
-Fix: `validate_proof_bytes_zero_alloc` now checks every fixed length prefix for exact equality and every query-dependent length prefix against its upper bound (plus config, canonical `M31`, `LinePoly::log_size`, and EOF) before `bincode::deserialize` allocates a single byte. Astra's `119,788`-byte case now returns `SampledValuesShapeMismatch` (`Custom(7)`) in `7,267` CU inside `wide_fib_cairo_log5`'s own `128 KiB` heap frame with zero heap allocation.
+### Measuring `MAX_DECODE_ALLOC_BYTES = 147_456` (`144 KiB`)
+
+To pick the budget by measurement rather than guesswork, four worst-case padded-witness families built on top of valid `wide_fib_cairo_defaults` (preserving valid OODS PoW, FRI PoW, commitments, and trace Merkle paths so `merkle_tree`, `fri_answers`, and `fri_decommit` all execute) were swept in `4,096`-byte steps inside LiteSVM's `256 KiB` (`262,144` B) heap frame:
+- **Family A (`fri_first_then_inner`):** maximizes `first_layer.decommitment.hash_witness` (`1,540` hashes = `49,280` B, triggering upstream's `self.proof.decommitment.clone()` at `core/fri.rs:541`), then fills `inner_layers[*].decommitment.hash_witness`.
+- **Family B (`fri_inner_only`):** preserves valid `first_layer` and pads `inner_layers[*].decommitment.hash_witness` (reaching `core/fri.rs:618`).
+- **Family C (`trace_decomm`):** pads `decommitments[1..2].hash_witness` (live simultaneously with `proof.queried_values.clone()` at `core/pcs/verifier.rs:100`).
+- **Family D (`fri_val_then_first_hw`):** fills `fri_witness` value vectors (`16` B steps) then FRI hash witnesses.
+
+Observed relationship across all four families on `wide_fib_cairo_defaults` (`decode_alloc_bytes = 76,104` B, `peak_bump = 182,176` B):
+- Exact linear scaling: `peak_bump = decode_alloc_bytes + 106,072` B.
+- Last passing sweep point: `decode_alloc_bytes = 153,320` B (`153,336` B for Family D) -> `peak_bump = 259,392` B, returned `Custom(4)` (`Verify`).
+- First OOM sweep point: `decode_alloc_bytes = 157,416` B -> `ProgramFailedToComplete` (hard OOM cliff `262,144 - 106,072 = 156,072` B).
+- Chosen constant: **`MAX_DECODE_ALLOC_BYTES = 147_456` (`144 * 1024`)**. At the budget (`147,432` B for Family A and `147,448` B for Family D), `aten.so` records `peak_bump = 253,504` B (`8,640` B headroom below `262,144` B to cover 70 distinct queries vs 69 and extra FRI inner-layer verifiers up to `log_n_rows = 20`) and returns `Custom(4)` cleanly.
+- Astra's `346,908`-byte combined-witness case (`decode_alloc_bytes` crosses `147,456` B mid-walk, reaching `288,008` B without cap) is rejected zero-alloc with `AllocBudgetExceeded` (`Custom(16)`) in `95,382` CU.
+
+### Largest `log_n_rows` fitting under `MAX_DECODE_ALLOC_BYTES` in the one-transaction path
+
+Measured `decode_alloc_bytes` of valid 70-query proofs (`n_queries = 70`, `log_blowup = 1`, `log_last_layer = 0`, `fold_step = 1`, generated with `gen-fixture` into `/tmp`):
+
+| `log_n_rows` | Proof bytes | `decode_alloc_bytes` | Fits under `147,456` B (`144 KiB`)? |
+|---:|---:|---:|---|
+| 5 (`wide_fib_cairo_log5`, `q=42`) | 23,788 | 27,432 | Yes |
+| 10 (`wide_fib_cairo_defaults`, `q=69`) | 72,220 | 76,104 | Yes (70-query `pow=10` sample: 77,992 B) |
+| 11 | 87,084 | 90,856 | Yes |
+| 12 | 107,916 | 111,720 | Yes |
+| 13 | 126,684 | 130,520 | Yes |
+| **14** | **140,156** | **144,024** | **Yes (largest `log_n_rows` fitting in one-tx full-decode path)** |
+| 15 | 168,508 | 172,408 | No (exceeds both `147,456` B budget and `156,072` B physical 256 KiB heap cliff; requires Step 0.4 split verification) |
 
 ## Audit against `DECISIONS.md` (D1, D2, D5, D6)
 
@@ -133,17 +165,25 @@ Every item in D1, D2, and D5 is implemented as written, and the standalone zero-
 | F5d | FRI inner-layer value-witness bound (`decode.rs`) | `if false && fw > max_fri_witness as u64` | `... decode::tests::rejects_oversized_trace_and_fri_witness_containers` | `exit 101`: panicked at `decode.rs:733:9`: `assertion failed: matches!(decode_checked::<Keccak256MerkleHasher>(&serialize(&over_inner_fw), ...)` |
 | F5e | FRI inner-layer hash-witness bound (`decode.rs`) | `if false && hw > max_layer_hashes as u64` | `... decode::tests::rejects_oversized_trace_and_fri_witness_containers` | `exit 101`: panicked at `decode.rs:745:9`: `assertion failed: matches!(decode_checked::<Keccak256MerkleHasher>(&serialize(&over_inner_hw), ...)` |
 
-## Measurements (bound + checked verification with `sol_keccak256` syscall, after Review E fix round)
+### Re-review E2 fix-round bite checks (commit `987ec73`)
+
+| # | Finding | Temporary break | Command | Observed failing output |
+|---|---|---|---|---|
+| E2-1 | Decode allocation budget (`decode.rs`, `add_alloc`) | `if false && next > MAX_DECODE_ALLOC_BYTES` | `cargo test --release -p aten-verifier -j 1 decode::tests::rejects_combined_witness_alloc_budget_and_checks_hash_wire_width` | `exit 101`: panicked at `decode.rs:1001:9`: `assertion failed: matches!(validate_proof_bytes_zero_alloc(&astra_bytes, &shape10, ...)` |
+| E2-2 | `aten-profile` walk before raw bincode (`profile.rs`) | Commented out `validate_proof_bytes_zero_alloc` before raw decode, rebuilt `aten_profile.so` | `cd tests/vm-tests && cargo test --release -j 1 vm_profile_rejects_malformed_before_raw_decode` | `exit 101`: `aten_profile.so` aborted with `Error: memory allocation failed, out of memory` (`ProgramFailedToComplete`, `cu=8961`) instead of `Custom(7)` |
+| E2-3 | Public `check_exact_queried_value_counts` guard (`lib.rs`) | Disabled `if shape.n_trees < 2 \|\| proof.commitments.0.len() != shape.n_trees` | `cargo test --release -p aten-verifier -j 1 tests::check_exact_queried_value_counts_returns_error_on_unchecked_structure` | `exit 101`: panicked at `lib.rs:210:43`: `range end index 2 out of range for slice of length 0` |
+
+## Measurements (bound + checked verification with `sol_keccak256` syscall, after Re-review E2 fix round)
 
 ### Program and regenerated bound fixture sizes
 
 | Artifact | Size (bytes) | Notes |
 |---|---:|---|
-| `aten.so` | 438,896 | Production verifier (`verify_syscall`, `SECURITY_CAIRO_DEFAULT` only, `TEST_PARAMS_ENABLED == false`, 9 ELF sections, zero `.data.*`/`.bss.*`). Down from 497,784 B in 0.1 and 443,504 B before the single-pass walk. |
-| `aten_profile.so` | 544,552 | Measurement-only phase profiler (calls shared `check_exact_queried_value_counts`, always returns `Custom(99)` on valid proofs, 9 ELF sections, zero `.data.*`/`.bss.*`). |
-| `tests/fixtures/wide_fib_small.bincode` | 5,820 | Bound, `log_n_rows=4`, `SECURITY_TEST_SMALL` (3 queries, 10 PoW bits, 13-bit test config), 3 distinct queries. |
-| `tests/fixtures/wide_fib_cairo_log5.bincode` | 23,788 | Bound, `log_n_rows=5`, `SECURITY_CAIRO_DEFAULT` (70 queries, 26 PoW bits, 96-bit), 42 distinct queries. |
-| `tests/fixtures/wide_fib_cairo_defaults.bincode` | 72,220 | Bound, `log_n_rows=10`, `SECURITY_CAIRO_DEFAULT` (70 queries, 26 PoW bits, 96-bit), 69 distinct queries. |
+| `aten.so` | 441,120 | Production verifier (`verify_syscall`, `SECURITY_CAIRO_DEFAULT` only, `TEST_PARAMS_ENABLED == false`, `MAX_DECODE_ALLOC_BYTES = 147_456`, 9 ELF sections, zero `.data.*`/`.bss.*`). Down from 497,784 B in 0.1. |
+| `aten_profile.so` | 547,256 | Measurement-only phase profiler (runs zero-alloc walk first, calls shared `check_exact_queried_value_counts`, always returns `Custom(99)` on valid proofs, 9 ELF sections, zero `.data.*`/`.bss.*`). |
+| `tests/fixtures/wide_fib_small.bincode` | 5,820 | Bound, `log_n_rows=4`, `SECURITY_TEST_SMALL` (3 queries, 10 PoW bits, 13-bit test config), 3 distinct queries, `decode_alloc_bytes = 9,416` B. |
+| `tests/fixtures/wide_fib_cairo_log5.bincode` | 23,788 | Bound, `log_n_rows=5`, `SECURITY_CAIRO_DEFAULT` (70 queries, 26 PoW bits, 96-bit), 42 distinct queries, `decode_alloc_bytes = 27,432` B. |
+| `tests/fixtures/wide_fib_cairo_defaults.bincode` | 72,220 | Bound, `log_n_rows=10`, `SECURITY_CAIRO_DEFAULT` (70 queries, 26 PoW bits, 96-bit), 69 distinct queries, `decode_alloc_bytes = 76,104` B. |
 
 ### Production VM execution (`aten.so`, LiteSVM 0.18.3, `sol_keccak256` syscall)
 
@@ -151,45 +191,47 @@ Heap frame sizes are upper bounds measured in 32 KiB steps (`vm_rejects_too_smal
 
 | Fixture | Proof (B) | Program CU | Tx CU | vs 1.4M CU | Heap frame (32 KiB upper bound) | Peak bump (B) | Peak live (B) | Total alloc (B) | Allocs |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `wide_fib_cairo_log5` | 23,788 | 4,796,679 | 4,796,735 | 3.43x | 128 KiB | 102,240 | 99,040 | 464,400 | 2,851 |
-| `wide_fib_cairo_defaults` | 72,220 | 11,485,380 | 11,485,436 | 8.20x | 192 KiB | 182,176 | 176,560 | 1,172,352 | 5,029 |
+| `wide_fib_cairo_log5` | 23,788 | 4,821,742 | 4,821,798 | 3.44x | 128 KiB | 102,240 | 99,040 | 464,400 | 2,851 |
+| `wide_fib_cairo_defaults` | 72,220 | 11,511,608 | 11,511,664 | 8.22x | 192 KiB | 182,176 | 176,560 | 1,172,352 | 5,029 |
 
 Comparison to Step 0.1 spike on `wide_fib_cairo_defaults` (`sol_keccak256`):
-- Program CU moved from `10,782,633` to `11,485,380` (`+702,747 CU`, `+6.5%`). The bound fixture drew 69 distinct queries instead of 67 (`72,220` B vs `70,076` B, `2,721` verification hashes vs `2,633`), `decode_checked` adds `50,781 CU` over raw strict bincode, `check_exact_queried_value_counts` adds `82,794 CU`, and `bind_transcript` + verdict hash + logging add the remainder (~103K CU).
+- Program CU moved from `10,782,633` to `11,511,608` (`+728,975 CU`, `+6.8%`). The bound fixture drew 69 distinct queries instead of 67 (`72,220` B vs `70,076` B, `2,721` verification hashes vs `2,633`), `validate_proof_bytes_zero_alloc` takes `96,032 CU` (`decode_checked` overhead `+76,811 CU` over raw strict bincode), `check_exact_queried_value_counts` takes `82,876 CU`, and `bind_transcript` + verdict hash + logging add the remainder.
 - Peak heap bump moved from `175,424` B to `182,176` B (`+6,752` B), remaining inside the same 192 KiB heap frame upper bound.
 
 ### `decode_checked` CU cost and per-phase breakdown (`aten_profile.so`, syscall hasher)
 
-`aten_profile.so` executes raw strict `bincode` deserialization (dropping the temporary proof) followed by `decode_checked` (`validate_proof_bytes_zero_alloc` + `bincode::deserialize`) and `check_exact_queried_value_counts`. Folding all shape, config, bound, `LinePoly`, and `M31` checks into the single zero-allocation walk reduced `decode_checked` overhead by ~10K to ~12K CU across all three fixtures compared to the post-decode pass.
+`aten_profile.so` executes `validate_proof_bytes_zero_alloc` first, then raw strict `bincode` deserialization (dropping the temporary proof), followed by `decode_checked` and `check_exact_queried_value_counts`.
 
-| Fixture | Proof (B) | Raw bincode CU | `decode_checked` CU | `decode_checked` overhead | `check_exact_queried_value_counts` CU | Profile peak bump (B) | Profile peak live (B) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `wide_fib_small` | 5,820 | 97,649 | 105,915 | **+8,266 CU** (+0.41% of total) | 56,342 | 77,616 | 75,760 |
-| `wide_fib_cairo_log5` | 23,788 | 193,555 | 223,845 | **+30,290 CU** (+0.64% of total) | 76,840 | 100,064 | 97,200 |
-| `wide_fib_cairo_defaults` | 72,220 | 1,209,450 | 1,260,231 | **+50,781 CU** (+0.44% of total) | 82,794 | 179,776 | 174,752 |
+| Fixture | Proof (B) | Zero-alloc walk CU | Raw bincode CU | `decode_checked` CU | `decode_checked` overhead | `check_exact_queried_value_counts` CU | Profile peak bump (B) | Profile peak live (B) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `wide_fib_small` | 5,820 | 51,654 | 102,329 | 135,359 | **+33,030 CU** | 56,340 | 77,616 | 75,760 |
+| `wide_fib_cairo_log5` | 23,788 | 73,617 | 199,041 | 254,306 | **+55,265 CU** | 76,922 | 100,064 | 97,200 |
+| `wide_fib_cairo_defaults` | 72,220 | 96,032 | 1,226,702 | 1,303,513 | **+76,811 CU** | 82,876 | 179,776 | 174,752 |
 
 Per-phase syscall CU (`aten_profile.so`):
 
 | Phase | `wide_fib_small` | `wide_fib_cairo_log5` | `wide_fib_cairo_defaults` |
 |---|---:|---:|---:|
-| `after_raw_bincode` (baseline only) | 97,649 | 193,555 | 1,209,450 |
-| `after_decode_checked` | 105,915 | 223,845 | 1,260,231 |
-| `after_query_count_check` | 56,342 | 76,840 | 82,794 |
-| `after_commit_trees` (includes `bind_transcript`) | 390,687 | 390,684 | 390,687 |
-| `after_oods_check` | 526,816 | 529,205 | 541,633 |
-| `after_fri_commit_and_pow` | 65,771 | 86,509 | 93,171 |
-| `after_merkle_tree_0` | 21,693 | 33,430 | 37,983 |
-| `after_merkle_tree_1` | 31,027 | 225,829 | 438,688 |
-| `after_merkle_tree_2` | 11,820 | 89,063 | 216,368 |
-| `after_fri_answers` | 696,185 | 2,217,179 | 3,312,284 |
-| `after_fri_decommit` | 98,217 | 890,463 | 5,114,455 |
+| `after_zero_alloc_walk` | 51,654 | 73,617 | 96,032 |
+| `after_raw_bincode` (baseline only) | 102,329 | 199,041 | 1,226,702 |
+| `after_decode_checked` | 135,359 | 254,306 | 1,303,513 |
+| `after_query_count_check` | 56,340 | 76,922 | 82,876 |
+| `after_commit_trees` (includes `bind_transcript`) | 390,468 | 390,465 | 390,468 |
+| `after_oods_check` | 526,812 | 529,201 | 541,629 |
+| `after_fri_commit_and_pow` | 65,757 | 86,579 | 93,241 |
+| `after_merkle_tree_0` | 21,691 | 33,428 | 37,981 |
+| `after_merkle_tree_1` | 31,038 | 225,901 | 438,819 |
+| `after_merkle_tree_2` | 11,833 | 89,137 | 216,501 |
+| `after_fri_answers` | 696,182 | 2,217,176 | 3,312,281 |
+| `after_fri_decommit` | 98,259 | 890,823 | 5,115,756 |
 
 ## Differential, profiler, and exhaustive rejection results
 
 - **Exhaustive single-bit flips (`aten-verifier` host release test):** all `46,560` single-bit flips on `wide_fib_small.bincode` (`5,820 * 8`) rejected with an ordinary error (`0` accepted, `0` panics).
-- **In-VM per-rule rejection (`vm_rejects_every_rule_with_exact_error_code`):** all 38 negative test cases across every custom error code `Custom(1)` through `Custom(15)` on `aten.so` (including Astra's 12,000-column case at `7,299` CU and all five trace/FRI witness-bound cases) under `500,000,000` CU / `256 KiB` returned the exact expected custom error code matching native `verify_syscall`.
-- **Astra 12,000-column case in valid proof's heap (`vm_rejects_too_small_heap_frame`):** `119,788`-byte proof rejected with `Custom(7)` in `7,267` CU inside the `128 KiB` heap frame valid `wide_fib_cairo_log5` passes under.
-- **Profiler query-count guard (`vm_profile_rejects_shortened_queried_values_without_panic`):** shortened `queried_values` on `wide_fib_cairo_log5` rejected with `Custom(15)` both natively and in `aten_profile.so` (`513,221` CU, 0 panics).
+- **In-VM per-rule rejection (`vm_rejects_every_rule_with_exact_error_code`):** all 38 negative test cases across `Custom(1)` through `Custom(15)` on `aten.so` under `500,000,000` CU / `256 KiB` returned the exact expected custom error code matching native `verify_syscall`.
+- **Decode allocation budget (`vm_enforces_decode_alloc_budget_for_astra_and_at_budget_proofs`):** Astra's `346,908`-byte combined-witness case returned `Custom(16)` (`95,382` CU); proofs padded right under `147,456` B (`147,432` B FRI hash witness and `147,448` B FRI val+hash witness) both returned `Custom(4)` with `peak_bump = 253,504` B inside the `256 KiB` heap frame.
+- **Astra 12,000-column case in valid proof's heap (`vm_rejects_too_small_heap_frame`):** `119,788`-byte proof rejected with `Custom(7)` in `7,478` CU inside the `128 KiB` heap frame valid `wide_fib_cairo_log5` passes under.
+- **Profiler guards (`vm_profile_rejects_malformed_before_raw_decode`, `vm_profile_rejects_shortened_queried_values_without_panic`):** in `aten_profile.so`, Astra's 12,000-column case returns `Custom(7)` (`8,054` CU), Astra's combined-witness case returns `Custom(16)` (`95,926` CU), and shortened `queried_values` returns `Custom(15)` (`622,327` CU, 0 panics).
 - **Native vs in-VM differential suite (`native_and_vm_agree_on_220_mutants`):** `226` mutants on `wide_fib_cairo_log5.bincode` (180 deterministic single-byte flips + 34 structural/field/config/witness-bound/panic-reproducer mutants + 12 truncation cuts):
   - `accepted = 0`, `panics = 0`, `exact_code_matches = 226 / 226`.
   - Breakdown by custom error code: `Custom(1): 14`, `Custom(2): 3`, `Custom(3): 1`, `Custom(4): 167`, `Custom(6): 1`, `Custom(7): 11`, `Custom(8): 1`, `Custom(9): 3`, `Custom(10): 2`, `Custom(11): 1`, `Custom(12): 2`, `Custom(13): 10`, `Custom(14): 9`, `Custom(15): 1`.

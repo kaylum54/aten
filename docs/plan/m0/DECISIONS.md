@@ -60,3 +60,12 @@ The order of work changes. The sound core comes before upload and split verifica
 - **Rejection is not recorded.** A state reaches Accepted only through the final step. A step whose check fails returns the error and changes nothing.
 - **Steps are permissionless.** Anyone may submit the next step; only the creator may close. A client reads the step counter before each submission and treats a counter mismatch as progress made by someone else, with a bounded number of retries.
 - **What is claimed.** Accepted implies the native verifier accepts the sealed bytes. The converse holds only if every step is submitted and the buffer stays open. Per-layer calls must carry query positions and evaluations with exactly the lengths upstream's `decommit` would hold, because its last check zips without a length test.
+
+## D7. Limits of the one-transaction path (6 December 2026)
+
+`verify` decodes the whole proof and runs upstream in one call. That path keeps two limits, and they are the same natively and on chain so the two always give the same verdict.
+
+- **Allocation budget.** The zero-allocation walk rejects, with an ordinary error, any proof whose decoded size is above `MAX_DECODE_ALLOC_BYTES` (147,456). The constant was measured in the VM on four worst-case families of the full-strength fixture: peak heap was decoded size plus 106,072 bytes inside a 256 KiB frame. That overhead is a measurement on one statement, not a proved bound. If another admitted shape makes upstream allocate more, the transaction fails on heap exhaustion and no verdict exists. D5's "ordinary error" therefore holds for everything the walk checks; heap exhaustion past it fails closed.
+- **Statement size.** With 70 queries the largest valid proof under the budget is `log_n_rows = 14`. The statement's advertised maximum is to be lowered to match (follow-up for the main builder). A valid proof above the budget gets the budget error, natively as well.
+
+Both limits belong to this path only. The split path of D6 does no full decode and sets its heap frame from its own measurement.

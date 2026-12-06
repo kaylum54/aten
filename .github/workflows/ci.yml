@@ -53,7 +53,7 @@ jobs:
         working-directory: testkit
         run: |
           rustup show
-          cargo test --release -- --nocapture
+          cargo test --release --no-fail-fast -- --nocapture
       - if: steps.has.outputs.yes && github.event.inputs.fuzz_seconds != '' && github.event.inputs.fuzz_seconds != '0'
         name: Fuzz
         working-directory: testkit
@@ -63,8 +63,8 @@ jobs:
             echo "== fuzz $target"
             # Seed with the real proofs: from an empty corpus the fuzzer never gets past decoding.
             mkdir -p "fuzz/corpus/$target"
-            cp ../fixtures/*.proof "fuzz/corpus/$target/" 2>/dev/null || echo "no fixtures to seed with"
-            cargo fuzz run "$target" -- -max_total_time=${{ github.event.inputs.fuzz_seconds }} -rss_limit_mb=4096 -max_len=65536
+            cp ../fixtures/*.proof ../tests/fixtures/wide_fib_small.bincode ../tests/fixtures/wide_fib_cairo_log5.bincode ../tests/fixtures/wide_fib_cairo_defaults.bincode "fuzz/corpus/$target/" 2>/dev/null || echo "no fixtures to seed with"
+            cargo fuzz run "$target" -- -max_total_time=${{ github.event.inputs.fuzz_seconds }} -rss_limit_mb=4096 -max_len=131072
           done
       - if: steps.has.outputs.yes && github.event.inputs.bite == 'true'
         name: Bite check
