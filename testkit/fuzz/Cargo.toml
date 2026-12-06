@@ -1,0 +1,34 @@
+[package]
+name = "aten-testkit-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+aten-testkit = { path = ".." }
+stwo = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28", default-features = false, features = ["prover"] }
+
+[[bin]]
+name = "verify_native"
+path = "fuzz_targets/verify_native.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify_strict"
+path = "fuzz_targets/verify_strict.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
+
+# Same arithmetic as testkit's release profile and the program: an overflow panics.
+[profile.release]
+overflow-checks = true
