@@ -7,6 +7,13 @@
 //! to `MAX_HEAP_BYTES` (256 KiB, Solana's `MAX_HEAP_FRAME_BYTES`) and maintains
 //! an address-sorted, coalescing free list stored entirely inside the runtime
 //! heap region (no writable `.data`/`.bss` statics).
+//!
+//! Because SBF programs cannot query the transaction's requested heap frame size
+//! at runtime, bounds are checked against the fixed 256 KiB ceiling and callers
+//! must request a sufficient fixed heap frame (at least 96 KiB for `small` and
+//! 192 KiB for `cairo-defaults`, measured as upper bounds in 32 KiB steps). If
+//! a transaction requests a smaller heap frame, any write past the mapped region
+//! triggers a Solana VM access violation and aborts the transaction (fails closed).
 
 #[cfg(target_os = "solana")]
 mod sbf_alloc {

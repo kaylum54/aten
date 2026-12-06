@@ -15,10 +15,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
-name = "aten-spike"
+name = "aten-profile"
 version = "0.1.0"
 dependencies = [
  "aten-verifier",
+ "num-traits",
+ "serde",
  "solana-account-info",
  "solana-define-syscall 4.0.1",
  "solana-msg",
@@ -26,6 +28,20 @@ dependencies = [
  "solana-program-error",
  "solana-pubkey 3.0.0",
  "stwo",
+ "stwo-constraint-framework",
+ "tracing",
+]
+
+[[package]]
+name = "aten-spike"
+version = "0.1.0"
+dependencies = [
+ "aten-verifier",
+ "solana-account-info",
+ "solana-msg",
+ "solana-program-entrypoint",
+ "solana-program-error",
+ "solana-pubkey 3.0.0",
  "tracing",
 ]
 

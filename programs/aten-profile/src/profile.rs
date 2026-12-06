@@ -1,14 +1,20 @@
-//! Phase-by-phase instrumentation for full S-two verification.
+//! Measurement-only phase instrumentation for S-two verification.
 //!
-//! Runs the exact verification sequence of upstream `stwo::core::verifier::verify_ex`
-//! and `CommitmentSchemeVerifier::verify_values` without skipping or weakening any
-//! check, invoking a callback at each phase boundary so callers can measure per-phase
-//! compute units (in the Solana VM) or hash operation counts (natively).
+//! This module is used exclusively by `programs/aten-profile` (whose SBF
+//! entrypoint always returns `ERR_PROFILE_ONLY` and never returns a passing
+//! verdict) and by host hash-counting benchmarks. It mirrors the phases of
+//! upstream `verify_ex` and `CommitmentSchemeVerifier::verify_values` to log
+//! per-phase compute units and hash counts; it is not a verifier and must never
+//! be used to produce a proof verdict.
 
 use alloc::vec;
 use alloc::vec::Vec;
 use core::iter::zip;
 
+use aten_verifier::{
+    FIB_SEQUENCE_LENGTH, StatementConfig, VerifierError, WideFibonacciComponent, WideFibonacciEval,
+    decode_proof,
+};
 use num_traits::Zero;
 use stwo::core::air::{Component, Components};
 use stwo::core::channel::{Channel, MerkleChannel};
@@ -22,11 +28,6 @@ use stwo::core::proof::StarkProof;
 use stwo::core::proof_of_work::OODS_POW_BITS;
 use stwo::core::verifier::{COMPOSITION_LOG_SPLIT, PREPROCESSED_TRACE_IDX, VerificationError};
 use stwo_constraint_framework::TraceLocationAllocator;
-
-use crate::{
-    FIB_SEQUENCE_LENGTH, StatementConfig, VerifierError, WideFibonacciComponent, WideFibonacciEval,
-    decode_proof,
-};
 
 #[derive(Clone, Copy, Debug)]
 pub struct PhaseSummary {
@@ -63,10 +64,9 @@ fn extract_composition_oods_eval<H: stwo::core::vcs_lifted::merkle_hasher::Merkl
     Some(left_eval + oods_point.repeated_double(max_log_degree_bound - 1).x * right_eval)
 }
 
-/// Runs the complete verification protocol while invoking `on_phase(label)` before
-/// and after every phase. Never skips a check and returns the same verdict as
-/// `stwo::core::verifier::verify`.
-pub fn verify_wide_fibonacci_instrumented<MC, F>(
+/// Runs the verification phases while invoking `on_phase(label)` at each phase
+/// boundary for measurement. Never used as a verdict path.
+pub fn profile_wide_fibonacci_phases<MC, F>(
     proof_bytes: &[u8],
     statement: StatementConfig,
     mut on_phase: F,
@@ -87,6 +87,12 @@ where
         return Err(VerifierError::UnexpectedCommitmentCount(
             proof.commitments.len(),
         ));
+    }
+    if proof.0.decommitments.len() != 3 || proof.0.queried_values.len() != 3 {
+        return Err(VerificationError::InvalidStructure(
+            alloc::string::ToString::to_string(&"Unexpected decommitments or queried_values count"),
+        )
+        .into());
     }
     on_phase("after_decode");
 
@@ -132,7 +138,6 @@ where
     );
     on_phase("after_commit_trees");
 
-    // OODS proof of work + OODS point + DEEP-ALI check.
     if !channel.verify_pow_nonce(OODS_POW_BITS, proof.oods_proof_of_work) {
         return Err(VerificationError::OodsProofOfWork.into());
     }
@@ -163,7 +168,6 @@ where
     }
     on_phase("after_oods_check");
 
-    // CommitmentSchemeVerifier::verify_values broken into exact phases.
     let pcs_proof = proof.0;
     channel.mix_felts(&pcs_proof.sampled_values.clone().flatten_cols());
     let random_coeff = channel.draw_secure_felt();
@@ -192,11 +196,9 @@ where
     );
     on_phase("after_fri_commit_and_pow");
 
-    // Merkle decommitments per tree.
     let mut decomms = pcs_proof.decommitments.0.into_iter();
     let mut qvals = pcs_proof.queried_values.clone().0.into_iter();
 
-    // Tree 0: preprocessed (empty in WideFibonacci).
     commitment_scheme.trees[0]
         .verify(
             preprocessed_query_positions.as_slice(),
@@ -206,7 +208,6 @@ where
         .map_err(VerificationError::from)?;
     on_phase("after_merkle_tree_0");
 
-    // Tree 1: main trace (100 columns).
     commitment_scheme.trees[1]
         .verify(
             query_positions.as_slice(),
@@ -216,7 +217,6 @@ where
         .map_err(VerificationError::from)?;
     on_phase("after_merkle_tree_1");
 
-    // Tree 2: composition polynomial (8 columns).
     commitment_scheme.trees[2]
         .verify(
             query_positions.as_slice(),
@@ -226,7 +226,6 @@ where
         .map_err(VerificationError::from)?;
     on_phase("after_merkle_tree_2");
 
-    // FRI quotient answers (DEEP quotients).
     let samples = sample_points
         .zip_cols(pcs_proof.sampled_values)
         .map_cols(|(sampled_points, sampled_values)| {
@@ -249,7 +248,6 @@ where
     .map_err(VerificationError::from)?;
     on_phase("after_fri_answers");
 
-    // FRI decommitment (inner layers Merkle + folding + last layer poly check).
     fri_verifier
         .decommit(answers)
         .map_err(VerificationError::from)?;

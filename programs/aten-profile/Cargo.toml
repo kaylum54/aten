@@ -1,0 +1,31 @@
+[package]
+name = "aten-profile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = ["custom-heap"]
+custom-heap = []
+custom-panic = []
+no-entrypoint = []
+
+[dependencies]
+aten-verifier = { path = "../../crates/aten-verifier" }
+num-traits.workspace = true
+serde.workspace = true
+solana-account-info = "3.1.1"
+solana-define-syscall = "4.0.1"
+solana-msg = "3.1.0"
+solana-program-entrypoint = "3.1.1"
+solana-program-error = "3.0.1"
+solana-pubkey = "3.0.0"
+stwo.workspace = true
+stwo-constraint-framework.workspace = true
+tracing = { version = "0.1", default-features = false, features = ["max_level_off", "release_max_level_off"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

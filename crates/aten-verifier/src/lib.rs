@@ -1,6 +1,5 @@
 extern crate alloc;
 
-pub mod profile;
 pub mod syscall_keccak;
 
 use bincode::Options;

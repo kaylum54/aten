@@ -7,6 +7,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
+aten-profile = { path = "../../programs/aten-profile", default-features = false, features = ["no-entrypoint"] }
 aten-verifier = { path = "../../crates/aten-verifier" }
 bincode = "1.3"
 litesvm = "0.18.2"
@@ -16,6 +17,7 @@ solana-address = "~2.7.0"
 solana-compute-budget = "~4.3.2"
 solana-compute-budget-interface = "3.1.0"
 solana-instruction = "~3.5.0"
+solana-instruction-error = "~2.5.0"
 solana-keypair = "3.1.2"
 solana-message = "4.2.4"
 solana-native-token = "3.0.0"
@@ -23,3 +25,6 @@ solana-signer = "3.0.1"
 solana-transaction = "4.1.5"
 solana-transaction-error = "~3.4.0"
 stwo = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28", default-features = false }
+
+[profile.release]
+overflow-checks = true

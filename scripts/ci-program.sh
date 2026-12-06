@@ -10,13 +10,17 @@ if [ "$(printf '%s\n' "1.97.1" "$rustc_ver" | sort -V | head -n1)" != "1.97.1" ]
   rustc --version
 fi
 
-echo "=== 1. Build Solana SBF program ==="
+echo "=== 1. Build Solana SBF programs (aten-spike and aten-profile) ==="
 cargo-build-sbf \
   --manifest-path programs/aten-spike/Cargo.toml \
   --sbf-out-dir target/deploy
+cargo-build-sbf \
+  --manifest-path programs/aten-profile/Cargo.toml \
+  --sbf-out-dir target/deploy
 
-ls -la target/deploy/aten_spike.so
+ls -la target/deploy/aten_spike.so target/deploy/aten_profile.so
 readelf -S -W target/deploy/aten_spike.so
+readelf -S -W target/deploy/aten_profile.so
 
 echo "=== 2. Run host verifier and LiteSVM VM tests ==="
 cargo test --release -p aten-verifier

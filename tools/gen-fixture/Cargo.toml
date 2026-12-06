@@ -15,3 +15,6 @@ serde_json = "1.0"
 stwo = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28", features = ["prover"] }
 stwo-constraint-framework = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28", features = ["prover"] }
 stwo-examples = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28" }
+
+[profile.release]
+overflow-checks = true

@@ -93,3 +93,21 @@ test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
 ```
 
 Restored `programs/aten-spike/src/lib.rs`, rebuilt `aten_spike.so`, and re-verified that all host and LiteSVM tests pass.
+
+### Control 3 (review fix round, Astra 5): make tag 2 verify the original valid fixture instead of the mutant
+
+Under the initial 1.4M CU cap, a broken tag-2 path that verified the valid fixture instead of the mutant would have run out of compute and falsely satisfied a generic failure assertion. After hardening every reject test to run under the same 500M CU passing budget and assert exact `InstructionError::Custom(4)` (`ERR_VERIFY`), temporarily changed only tag `2` in `programs/aten-spike/src/lib.rs` to verify `include_bytes!("../../../tests/fixtures/wide_fib_small.bincode")` instead of `&proof_bytes` (leaving native checks unchanged), rebuilt `aten_spike.so`, and ran `vm_measure_small_software_and_syscall` under `flock` and `prlimit --as=1800000000 --`.
+
+Observed failing output:
+
+```text
+  [small reject mutated_commitment_root] soft_err=Some(InstructionError(0, Custom(4))) (cu=460394), sys_err=None (cu=1840791)
+
+thread 'vm_measure_small_software_and_syscall' (1096) panicked at tests/spike_vm.rs:108:5:
+small syscall reject mutated_commitment_root: expected Custom(4), but transaction succeeded (cu=1840791)
+FAILED
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.11s
+```
+
+Restored `programs/aten-spike/src/lib.rs`, rebuilt `aten_spike.so`, and re-verified all 5 tests pass.

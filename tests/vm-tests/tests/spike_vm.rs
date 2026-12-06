@@ -3,7 +3,8 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use aten_verifier::profile::verify_wide_fibonacci_instrumented;
+use aten_profile::ERR_PROFILE_ONLY;
+use aten_profile::profile::profile_wide_fibonacci_phases;
 use aten_verifier::syscall_keccak::{
     SolanaKeccak256Channel, SolanaKeccak256Hasher, SolanaKeccak256MerkleChannel,
 };
@@ -17,11 +18,13 @@ use solana_address::Address;
 use solana_compute_budget::compute_budget::ComputeBudget;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_instruction::{AccountMeta, Instruction};
+use solana_instruction_error::InstructionError;
 use solana_keypair::Keypair;
 use solana_message::Message;
 use solana_native_token::LAMPORTS_PER_SOL;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
+use solana_transaction_error::TransactionError;
 use stwo::core::channel::{Channel, Keccak256Channel, MerkleChannel};
 use stwo::core::fields::m31::BaseField;
 use stwo::core::fields::qm31::SecureField;
@@ -30,17 +33,29 @@ use stwo::core::vcs_lifted::hasher::Hasher;
 use stwo::core::vcs_lifted::keccak256_merkle::{Keccak256MerkleChannel, Keccak256MerkleHasher};
 use stwo::core::vcs_lifted::merkle_hasher::MerkleHasherLifted;
 
+const ERR_DECODE: u32 = 1;
+const ERR_VERIFY: u32 = 4;
+const SUFFICIENT_CU_BUDGET: u64 = 500_000_000;
+const MAX_SOLANA_HEAP: u32 = 256 * 1024;
+
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../fixtures")
         .join(name)
 }
 
-fn program_so_path() -> PathBuf {
+fn spike_so_path() -> PathBuf {
     if let Ok(p) = env::var("ATEN_SPIKE_SO") {
         return PathBuf::from(p);
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deploy/aten_spike.so")
+}
+
+fn profile_so_path() -> PathBuf {
+    if let Ok(p) = env::var("ATEN_PROFILE_SO") {
+        return PathBuf::from(p);
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deploy/aten_profile.so")
 }
 
 fn load_fixture(name: &str) -> Vec<u8> {
@@ -48,12 +63,12 @@ fn load_fixture(name: &str) -> Vec<u8> {
     fs::read(&path).unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", path.display()))
 }
 
-fn load_program_so() -> Vec<u8> {
-    let path = program_so_path();
+fn load_so(path: PathBuf, env_hint: &str) -> Vec<u8> {
     fs::read(&path).unwrap_or_else(|e| {
         panic!(
-            "failed to read SBF program {} (set ATEN_SPIKE_SO or build with cargo-build-sbf): {e}",
-            path.display()
+            "failed to read SBF program {} (set {} or build with cargo-build-sbf): {e}",
+            path.display(),
+            env_hint
         )
     })
 }
@@ -85,8 +100,24 @@ fn mutate_merkle_witness(proof_bytes: &[u8]) -> Vec<u8> {
 struct VmRunOutcome {
     succeeded: bool,
     compute_units: u64,
-    err: Option<String>,
+    err: Option<TransactionError>,
     logs: Vec<String>,
+}
+
+fn assert_custom_error(outcome: &VmRunOutcome, expected_code: u32, context: &str) {
+    assert!(
+        !outcome.succeeded,
+        "{context}: expected Custom({expected_code}), but transaction succeeded (cu={})",
+        outcome.compute_units
+    );
+    match &outcome.err {
+        Some(TransactionError::InstructionError(_, InstructionError::Custom(code)))
+            if *code == expected_code => {}
+        other => panic!(
+            "{context}: expected InstructionError::Custom({expected_code}), got {other:?} (cu={})",
+            outcome.compute_units
+        ),
+    }
 }
 
 fn run_in_litesvm(
@@ -157,7 +188,7 @@ fn run_in_litesvm(
         Err(failed) => VmRunOutcome {
             succeeded: false,
             compute_units: failed.meta.compute_units_consumed,
-            err: Some(format!("{:?}", failed.err)),
+            err: Some(failed.err),
             logs: failed.meta.logs,
         },
     }
@@ -460,10 +491,12 @@ fn syscall_hasher_byte_identical_to_upstream() {
         );
     }
 
-    // Both channels accept valid fixtures and reject mutated fixtures identically.
     for (name, cfg) in [
         ("wide_fib_small.bincode", StatementConfig::small()),
-        ("wide_fib_cairo_defaults.bincode", StatementConfig::cairo_defaults()),
+        (
+            "wide_fib_cairo_defaults.bincode",
+            StatementConfig::cairo_defaults(),
+        ),
     ] {
         let bytes = load_fixture(name);
         verify_wide_fibonacci(&bytes, cfg).expect("upstream must accept");
@@ -501,7 +534,7 @@ fn native_hash_counts_per_phase() {
         reset_counts();
         let mut last = snapshot_counts();
         let mut rows: Vec<(&'static str, HashCounts)> = Vec::new();
-        let summary = verify_wide_fibonacci_instrumented::<CountingKeccakMerkleChannel, _>(
+        let summary = profile_wide_fibonacci_phases::<CountingKeccakMerkleChannel, _>(
             &bytes,
             cfg,
             |phase| {
@@ -512,7 +545,7 @@ fn native_hash_counts_per_phase() {
                 last = now;
             },
         )
-        .expect("instrumented native verification must accept valid fixture");
+        .expect("native phase profiling must complete on valid fixture");
 
         let total = snapshot_counts();
         println!("\n=== Native Hash Counts: {label} ({} bytes) ===", bytes.len());
@@ -550,95 +583,90 @@ fn native_hash_counts_per_phase() {
 
 #[test]
 fn vm_measure_small_software_and_syscall() {
-    let program_bytes = load_program_so();
+    let spike_bytes = load_so(spike_so_path(), "ATEN_SPIKE_SO");
+    let profile_bytes = load_so(profile_so_path(), "ATEN_PROFILE_SO");
     let proof_bytes = load_fixture("wide_fib_small.bincode");
     println!(
-        "\n=== VM Measurements: small (program={} bytes, proof={} bytes) ===",
-        program_bytes.len(),
+        "\n=== VM Measurements: small (aten_spike={} B, aten_profile={} B, proof={} B) ===",
+        spike_bytes.len(),
+        profile_bytes.len(),
         proof_bytes.len()
     );
 
-    // 1. Software Keccak (tag 0)
-    let soft_capped = run_in_litesvm(&program_bytes, &proof_bytes, 0, 1_400_000, 256 * 1024);
+    // 1. Software Keccak (tag 0): check 1.4M CU cap, then verify under SUFFICIENT_CU_BUDGET.
+    let soft_capped = run_in_litesvm(&spike_bytes, &proof_bytes, 0, 1_400_000, MAX_SOLANA_HEAP);
     println!(
         "[small software, 1.4M CU, 256 KiB] ok={} cu={} err={:?}",
         soft_capped.succeeded, soft_capped.compute_units, soft_capped.err
     );
-    let soft_uncapped = run_in_litesvm(&program_bytes, &proof_bytes, 0, 500_000_000, 256 * 1024);
-    assert!(soft_uncapped.succeeded, "small software must verify when CU uncapped");
-    println!(
-        "[small software, uncapped CU, 256 KiB] ok={} cu={}",
-        soft_uncapped.succeeded, soft_uncapped.compute_units
+    let soft_valid = run_in_litesvm(
+        &spike_bytes,
+        &proof_bytes,
+        0,
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
     );
-    for l in &soft_uncapped.logs {
+    assert!(
+        soft_valid.succeeded,
+        "small software must verify under SUFFICIENT_CU_BUDGET: {:?}",
+        soft_valid.err
+    );
+    println!(
+        "[small software, {} CU, 256 KiB] ok={} cu={}",
+        SUFFICIENT_CU_BUDGET, soft_valid.succeeded, soft_valid.compute_units
+    );
+    for l in &soft_valid.logs {
         if l.contains("heap:") || l.contains("consumed") {
             println!("  {l}");
         }
     }
 
-    // Probe minimum heap for software Keccak (uncapped CU).
-    for heap_kib in [32u32, 64, 96, 128] {
-        let r = run_in_litesvm(&program_bytes, &proof_bytes, 0, 500_000_000, heap_kib * 1024);
-        println!(
-            "  [small software heap probe {} KiB] ok={} err={:?}",
-            heap_kib, r.succeeded, r.err
-        );
-        if r.succeeded {
-            break;
-        }
-    }
-
-    // 2. Syscall Keccak (tag 2) — probe minimum heap under REAL 1.4M CU cap!
-    let mut syscall_1_4m_ok = false;
-    for heap_kib in [32u32, 64, 96, 128, 160, 192, 224, 256] {
-        let r = run_in_litesvm(&program_bytes, &proof_bytes, 2, 1_400_000, heap_kib * 1024);
-        println!(
-            "[small syscall, 1.4M CU, {} KiB] ok={} cu={} err={:?}",
-            heap_kib, r.succeeded, r.compute_units, r.err
-        );
-        if r.succeeded {
-            syscall_1_4m_ok = true;
-            for l in &r.logs {
-                if l.contains("heap:") || l.contains("consumed") {
-                    println!("  {l}");
-                }
-            }
-            break;
-        }
-    }
-    let sys_uncapped = run_in_litesvm(&program_bytes, &proof_bytes, 2, 500_000_000, 256 * 1024);
-    assert!(sys_uncapped.succeeded, "small syscall must verify");
+    // 2. Syscall Keccak (tag 2): check 1.4M CU cap, then verify under SUFFICIENT_CU_BUDGET.
+    let sys_capped = run_in_litesvm(&spike_bytes, &proof_bytes, 2, 1_400_000, MAX_SOLANA_HEAP);
     println!(
-        "[small syscall, uncapped CU, 256 KiB] ok={} cu={} (fits_1.4M={})",
-        sys_uncapped.succeeded, sys_uncapped.compute_units, syscall_1_4m_ok
+        "[small syscall, 1.4M CU, 256 KiB] ok={} cu={} err={:?}",
+        sys_capped.succeeded, sys_capped.compute_units, sys_capped.err
     );
-    for l in &sys_uncapped.logs {
+    let sys_valid = run_in_litesvm(
+        &spike_bytes,
+        &proof_bytes,
+        2,
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert!(
+        sys_valid.succeeded,
+        "small syscall must verify under SUFFICIENT_CU_BUDGET: {:?}",
+        sys_valid.err
+    );
+    println!(
+        "[small syscall, {} CU, 256 KiB] ok={} cu={}",
+        SUFFICIENT_CU_BUDGET, sys_valid.succeeded, sys_valid.compute_units
+    );
+    for l in &sys_valid.logs {
         if l.contains("heap:") || l.contains("consumed") {
             println!("  {l}");
         }
     }
-    for heap_kib in [32u32, 64, 96, 128] {
-        let r = run_in_litesvm(&program_bytes, &proof_bytes, 2, 500_000_000, heap_kib * 1024);
-        println!(
-            "  [small syscall heap probe {} KiB] ok={} err={:?}",
-            heap_kib, r.succeeded, r.err
-        );
-        if r.succeeded {
-            break;
-        }
-    }
 
-    // 3. Per-phase CU breakdown (tags 4 = software, 6 = syscall)
-    for (mode, tag) in [("software", 4u8), ("syscall", 6u8)] {
-        let r = run_in_litesvm(&program_bytes, &proof_bytes, tag, 500_000_000, 256 * 1024);
-        assert!(r.succeeded, "small {mode} instrumented must succeed");
-        println!("  --- small per-phase CU ({mode}) ---");
+    // 3. Per-phase CU breakdown via separate `aten_profile.so` (must ALWAYS return ERR_PROFILE_ONLY).
+    for (mode, tag) in [("software", 0u8), ("syscall", 2u8)] {
+        let r = run_in_litesvm(
+            &profile_bytes,
+            &proof_bytes,
+            tag,
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        assert_custom_error(&r, ERR_PROFILE_ONLY, &format!("small profile {mode}"));
+        println!("  --- small per-phase CU via aten-profile ({mode}) ---");
         for (phase, delta) in parse_phase_cus(&r.logs) {
             println!("    {:<26} {:>10} CU", phase, delta);
         }
     }
 
-    // 4. Reject tests in VM for BOTH software (tag 0) and syscall (tag 2)
+    // 4. Reject tests run under the SAME budget (SUFFICIENT_CU_BUDGET, MAX_SOLANA_HEAP) that
+    //    the valid proof just passed under, asserting the exact ERR_VERIFY (4) code.
     for (mut_name, mutated) in [
         ("mutated_commitment_root", mutate_commitment_root(&proof_bytes)),
         ("mutated_oods_pow", mutate_oods_pow(&proof_bytes)),
@@ -648,91 +676,231 @@ fn vm_measure_small_software_and_syscall() {
         assert!(verify_wide_fibonacci(&mutated, StatementConfig::small()).is_err());
         assert!(verify_wide_fibonacci_syscall(&mutated, StatementConfig::small()).is_err());
 
-        let r_soft = run_in_litesvm(&program_bytes, &mutated, 0, 500_000_000, 256 * 1024);
-        let r_sys = run_in_litesvm(&program_bytes, &mutated, 2, 1_400_000, 256 * 1024);
+        let r_soft = run_in_litesvm(
+            &spike_bytes,
+            &mutated,
+            0,
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        let r_sys = run_in_litesvm(
+            &spike_bytes,
+            &mutated,
+            2,
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
         println!(
             "  [small reject {mut_name}] soft_err={:?} (cu={}), sys_err={:?} (cu={})",
             r_soft.err, r_soft.compute_units, r_sys.err, r_sys.compute_units
         );
-        assert!(!r_soft.succeeded, "VM software must reject {mut_name}");
-        assert!(!r_sys.succeeded, "VM syscall must reject {mut_name}");
+        assert_custom_error(&r_soft, ERR_VERIFY, &format!("small software reject {mut_name}"));
+        assert_custom_error(&r_sys, ERR_VERIFY, &format!("small syscall reject {mut_name}"));
     }
+
+    // Truncated proof must return ERR_DECODE (1), distinct from ERR_VERIFY (4).
+    let truncated = &proof_bytes[..proof_bytes.len() / 2];
+    let r_trunc = run_in_litesvm(
+        &spike_bytes,
+        truncated,
+        2,
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(&r_trunc, ERR_DECODE, "small syscall truncated decode");
 }
 
 #[test]
 fn vm_measure_cairo_defaults_software_and_syscall() {
-    let program_bytes = load_program_so();
+    let spike_bytes = load_so(spike_so_path(), "ATEN_SPIKE_SO");
+    let profile_bytes = load_so(profile_so_path(), "ATEN_PROFILE_SO");
     let proof_bytes = load_fixture("wide_fib_cairo_defaults.bincode");
     println!(
-        "\n=== VM Measurements: cairo-defaults (proof={} bytes) ===",
+        "\n=== VM Measurements: cairo-defaults (proof={} B) ===",
         proof_bytes.len()
     );
 
     // 1. Software Keccak (tag 1)
-    let soft_capped = run_in_litesvm(&program_bytes, &proof_bytes, 1, 1_400_000, 256 * 1024);
+    let soft_capped = run_in_litesvm(&spike_bytes, &proof_bytes, 1, 1_400_000, MAX_SOLANA_HEAP);
     println!(
         "[cairo-defaults software, 1.4M CU, 256 KiB] ok={} cu={} err={:?}",
         soft_capped.succeeded, soft_capped.compute_units, soft_capped.err
     );
-    let soft_uncapped = run_in_litesvm(&program_bytes, &proof_bytes, 1, 500_000_000, 256 * 1024);
-    assert!(soft_uncapped.succeeded, "cairo-defaults software must verify uncapped");
-    println!(
-        "[cairo-defaults software, uncapped CU, 256 KiB] ok={} cu={}",
-        soft_uncapped.succeeded, soft_uncapped.compute_units
+    let soft_valid = run_in_litesvm(
+        &spike_bytes,
+        &proof_bytes,
+        1,
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
     );
-    for l in &soft_uncapped.logs {
+    assert!(
+        soft_valid.succeeded,
+        "cairo-defaults software must verify under SUFFICIENT_CU_BUDGET: {:?}",
+        soft_valid.err
+    );
+    println!(
+        "[cairo-defaults software, {} CU, 256 KiB] ok={} cu={}",
+        SUFFICIENT_CU_BUDGET, soft_valid.succeeded, soft_valid.compute_units
+    );
+    for l in &soft_valid.logs {
         if l.contains("heap:") || l.contains("consumed") {
             println!("  {l}");
         }
     }
 
     // 2. Syscall Keccak (tag 3)
-    let sys_capped = run_in_litesvm(&program_bytes, &proof_bytes, 3, 1_400_000, 256 * 1024);
+    let sys_capped = run_in_litesvm(&spike_bytes, &proof_bytes, 3, 1_400_000, MAX_SOLANA_HEAP);
     println!(
         "[cairo-defaults syscall, 1.4M CU, 256 KiB] ok={} cu={} err={:?}",
         sys_capped.succeeded, sys_capped.compute_units, sys_capped.err
     );
-    let sys_uncapped = run_in_litesvm(&program_bytes, &proof_bytes, 3, 500_000_000, 256 * 1024);
-    assert!(sys_uncapped.succeeded, "cairo-defaults syscall must verify uncapped");
-    println!(
-        "[cairo-defaults syscall, uncapped CU, 256 KiB] ok={} cu={}",
-        sys_uncapped.succeeded, sys_uncapped.compute_units
+    let sys_valid = run_in_litesvm(
+        &spike_bytes,
+        &proof_bytes,
+        3,
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
     );
-    for l in &sys_uncapped.logs {
+    assert!(
+        sys_valid.succeeded,
+        "cairo-defaults syscall must verify under SUFFICIENT_CU_BUDGET: {:?}",
+        sys_valid.err
+    );
+    println!(
+        "[cairo-defaults syscall, {} CU, 256 KiB] ok={} cu={}",
+        SUFFICIENT_CU_BUDGET, sys_valid.succeeded, sys_valid.compute_units
+    );
+    for l in &sys_valid.logs {
         if l.contains("heap:") || l.contains("consumed") {
             println!("  {l}");
         }
     }
 
-    // Probe minimum heap for cairo-defaults syscall (uncapped CU).
-    for heap_kib in [128u32, 160, 192, 224, 256] {
-        let r = run_in_litesvm(&program_bytes, &proof_bytes, 3, 500_000_000, heap_kib * 1024);
-        println!(
-            "  [cairo-defaults syscall heap probe {} KiB] ok={} err={:?}",
-            heap_kib, r.succeeded, r.err
+    // 3. Per-phase CU breakdown via separate `aten_profile.so` (must ALWAYS return ERR_PROFILE_ONLY).
+    for (mode, tag) in [("software", 1u8), ("syscall", 3u8)] {
+        let r = run_in_litesvm(
+            &profile_bytes,
+            &proof_bytes,
+            tag,
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
         );
-        if r.succeeded {
-            break;
-        }
-    }
-
-    // 3. Per-phase CU breakdown (tags 5 = software, 7 = syscall)
-    for (mode, tag) in [("software", 5u8), ("syscall", 7u8)] {
-        let r = run_in_litesvm(&program_bytes, &proof_bytes, tag, 500_000_000, 256 * 1024);
-        assert!(r.succeeded, "cairo-defaults {mode} instrumented must succeed");
-        println!("  --- cairo-defaults per-phase CU ({mode}) ---");
+        assert_custom_error(
+            &r,
+            ERR_PROFILE_ONLY,
+            &format!("cairo-defaults profile {mode}"),
+        );
+        println!("  --- cairo-defaults per-phase CU via aten-profile ({mode}) ---");
         for (phase, delta) in parse_phase_cus(&r.logs) {
             println!("    {:<26} {:>10} CU", phase, delta);
         }
     }
 
-    // 4. Reject mutated cairo-defaults proof in VM (syscall)
+    // 4. Reject mutated cairo-defaults proof under the SAME passing budget, asserting ERR_VERIFY (4).
     let mut_merkle = mutate_merkle_witness(&proof_bytes);
     assert!(verify_wide_fibonacci_syscall(&mut_merkle, StatementConfig::cairo_defaults()).is_err());
-    let r_mut = run_in_litesvm(&program_bytes, &mut_merkle, 3, 500_000_000, 256 * 1024);
+    let r_mut = run_in_litesvm(
+        &spike_bytes,
+        &mut_merkle,
+        3,
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
     println!(
         "  [cairo-defaults reject mutated_merkle_witness] sys_err={:?} (cu={})",
         r_mut.err, r_mut.compute_units
     );
-    assert!(!r_mut.succeeded, "VM syscall must reject mutated cairo-defaults proof");
+    assert_custom_error(
+        &r_mut,
+        ERR_VERIFY,
+        "cairo-defaults syscall reject mutated_merkle_witness",
+    );
+}
+
+/// Confirms that requesting a heap frame smaller than the workload's peak heap
+/// fails closed (aborts the transaction via VM access violation), while the
+/// 32 KiB upper-bound frame succeeds under the same CU budget.
+#[test]
+fn vm_rejects_too_small_heap_frame() {
+    let spike_bytes = load_so(spike_so_path(), "ATEN_SPIKE_SO");
+
+    let small_proof = load_fixture("wide_fib_small.bincode");
+    for (label, tag) in [("small software", 0u8), ("small syscall", 2u8)] {
+        for small_kib in [32u32, 64] {
+            let r = run_in_litesvm(
+                &spike_bytes,
+                &small_proof,
+                tag,
+                SUFFICIENT_CU_BUDGET,
+                small_kib * 1024,
+            );
+            println!(
+                "  [heap check {label} {} KiB] ok={} err={:?}",
+                small_kib, r.succeeded, r.err
+            );
+            assert!(
+                !r.succeeded,
+                "{label}: {small_kib} KiB heap frame must fail closed"
+            );
+            assert!(
+                matches!(
+                    r.err,
+                    Some(TransactionError::InstructionError(
+                        _,
+                        InstructionError::ProgramFailedToComplete
+                    ))
+                ),
+                "{label}: expected ProgramFailedToComplete on {small_kib} KiB heap, got {:?}",
+                r.err
+            );
+        }
+        let ok = run_in_litesvm(
+            &spike_bytes,
+            &small_proof,
+            tag,
+            SUFFICIENT_CU_BUDGET,
+            96 * 1024,
+        );
+        assert!(ok.succeeded, "{label}: 96 KiB heap frame must succeed");
+    }
+
+    let cairo_proof = load_fixture("wide_fib_cairo_defaults.bincode");
+    for (label, tag) in [("cairo software", 1u8), ("cairo syscall", 3u8)] {
+        for small_kib in [128u32, 160] {
+            let r = run_in_litesvm(
+                &spike_bytes,
+                &cairo_proof,
+                tag,
+                SUFFICIENT_CU_BUDGET,
+                small_kib * 1024,
+            );
+            println!(
+                "  [heap check {label} {} KiB] ok={} err={:?}",
+                small_kib, r.succeeded, r.err
+            );
+            assert!(
+                !r.succeeded,
+                "{label}: {small_kib} KiB heap frame must fail closed"
+            );
+            assert!(
+                matches!(
+                    r.err,
+                    Some(TransactionError::InstructionError(
+                        _,
+                        InstructionError::ProgramFailedToComplete
+                    ))
+                ),
+                "{label}: expected ProgramFailedToComplete on {small_kib} KiB heap, got {:?}",
+                r.err
+            );
+        }
+        let ok = run_in_litesvm(
+            &spike_bytes,
+            &cairo_proof,
+            tag,
+            SUFFICIENT_CU_BUDGET,
+            192 * 1024,
+        );
+        assert!(ok.succeeded, "{label}: 192 KiB heap frame must succeed");
+    }
 }
