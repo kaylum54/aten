@@ -2,20 +2,16 @@
 //!
 //! This module is used exclusively by `programs/aten-profile` (whose SBF
 //! entrypoint always returns `ERR_PROFILE_ONLY` and never returns a passing
-//! verdict) and by host hash-counting benchmarks. It mirrors the phases of
-//! upstream `verify_ex` and `CommitmentSchemeVerifier::verify_values` to log
-//! per-phase compute units and hash counts; it is not a verifier and must never
-//! be used to produce a proof verdict.
+//! verdict) and by host hash-counting benchmarks. It is not a verifier.
 
 use alloc::vec;
 use alloc::vec::Vec;
 use core::iter::zip;
 
 use aten_verifier::{
-    FIB_SEQUENCE_LENGTH, StatementConfig, VerifierError, WideFibonacciComponent, WideFibonacciEval,
-    decode_proof,
+    ProofShape, Statement, VerifierError, bind_transcript, decode_checked,
 };
-use num_traits::Zero;
+use bincode::Options;
 use stwo::core::air::{Component, Components};
 use stwo::core::channel::{Channel, MerkleChannel};
 use stwo::core::circle::CirclePoint;
@@ -27,7 +23,6 @@ use stwo::core::pcs::utils::{TreeVec, prepare_preprocessed_query_positions};
 use stwo::core::proof::StarkProof;
 use stwo::core::proof_of_work::OODS_POW_BITS;
 use stwo::core::verifier::{COMPOSITION_LOG_SPLIT, PREPROCESSED_TRACE_IDX, VerificationError};
-use stwo_constraint_framework::TraceLocationAllocator;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PhaseSummary {
@@ -64,11 +59,13 @@ fn extract_composition_oods_eval<H: stwo::core::vcs_lifted::merkle_hasher::Merkl
     Some(left_eval + oods_point.repeated_double(max_log_degree_bound - 1).x * right_eval)
 }
 
-/// Runs the verification phases while invoking `on_phase(label)` at each phase
-/// boundary for measurement. Never used as a verdict path.
-pub fn profile_wide_fibonacci_phases<MC, F>(
+/// Runs verification phases while invoking `on_phase(label)` at each phase boundary,
+/// including separate `after_raw_bincode` and `after_decode_checked` markers to
+/// measure the exact CU cost added by `decode_checked`. Never used as a verdict path.
+pub fn profile_phases<MC, S, F>(
     proof_bytes: &[u8],
-    statement: StatementConfig,
+    statement: &S,
+    shape: &ProofShape,
     mut on_phase: F,
 ) -> Result<PhaseSummary, VerifierError>
 where
@@ -76,44 +73,38 @@ where
     MC::C: Default,
     MC::H: serde::de::DeserializeOwned,
     StarkProof<MC::H>: serde::de::DeserializeOwned,
+    S: Statement,
     F: FnMut(&'static str),
 {
+    // Measure raw strict bincode decode vs full `decode_checked`.
     on_phase("start");
-    let proof: StarkProof<MC::H> = decode_proof(proof_bytes)?;
-    if proof.config != statement.pcs_config {
-        return Err(VerifierError::ConfigMismatch);
+    {
+        let _raw: StarkProof<MC::H> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize(proof_bytes)?;
     }
-    if proof.commitments.len() != 3 {
-        return Err(VerifierError::UnexpectedCommitmentCount(
-            proof.commitments.len(),
-        ));
-    }
-    if proof.0.decommitments.len() != 3 || proof.0.queried_values.len() != 3 {
-        return Err(VerificationError::InvalidStructure(
-            alloc::string::ToString::to_string(&"Unexpected decommitments or queried_values count"),
-        )
-        .into());
-    }
-    on_phase("after_decode");
+    on_phase("after_raw_bincode");
 
+    let proof: StarkProof<MC::H> = decode_checked(proof_bytes, shape)?;
+    on_phase("after_decode_checked");
+
+    let config = shape.pcs_config();
+    let statement_id = statement.id();
     let n_fri_inner_layers = proof.0.fri_proof.inner_layers.len();
     let n_tree1_decommit_hashes = proof.0.decommitments[1].hash_witness.len();
     let n_tree2_decommit_hashes = proof.0.decommitments[2].hash_witness.len();
 
-    let component = WideFibonacciComponent::<FIB_SEQUENCE_LENGTH>::new(
-        &mut TraceLocationAllocator::default(),
-        WideFibonacciEval::<FIB_SEQUENCE_LENGTH> {
-            log_n_rows: statement.log_n_instances,
-        },
-        SecureField::zero(),
-    );
+    let component = statement.component();
+    let sizes = statement.trace_log_degree_bounds();
 
     let mut channel = MC::C::default();
-    let mut commitment_scheme = CommitmentSchemeVerifier::<MC>::new(statement.pcs_config);
-    let sizes = component.trace_log_degree_bounds();
+    bind_transcript(&mut channel, statement_id, config);
 
-    commitment_scheme.commit(proof.commitments[0], &sizes[0], &mut channel);
-    commitment_scheme.commit(proof.commitments[1], &sizes[1], &mut channel);
+    let mut commitment_scheme = CommitmentSchemeVerifier::<MC>::new(config);
+    for (commitment, col_sizes) in proof.commitments.0[..sizes.len()].iter().zip(sizes.0.iter()) {
+        commitment_scheme.commit(*commitment, col_sizes, &mut channel);
+    }
 
     let n_preprocessed_columns =
         commitment_scheme.trees[PREPROCESSED_TRACE_IDX].column_log_sizes.len();

@@ -1,5 +1,5 @@
 [package]
-name = "aten-spike"
+name = "aten"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,7 @@ custom-heap = []
 custom-panic = []
 
 [dependencies]
+# Note: `test-params` is NEVER enabled by `programs/aten`.
 aten-verifier = { path = "../../crates/aten-verifier" }
 solana-account-info = "3.1.1"
 solana-msg = "3.1.0"

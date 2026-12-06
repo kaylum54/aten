@@ -6,7 +6,9 @@ pub mod statement;
 pub mod syscall_keccak;
 pub mod transcript;
 
-pub use config::{MIN_PRODUCTION_SECURITY_BITS, SECURITY_CAIRO_DEFAULT, SecurityConfig, config_id};
+pub use config::{
+    MIN_PRODUCTION_SECURITY_BITS, SECURITY_CAIRO_DEFAULT, SecurityConfig, config_id,
+};
 #[cfg(any(test, feature = "test-params"))]
 pub use config::SECURITY_TEST_SMALL;
 pub use decode::decode_checked;
@@ -16,55 +18,50 @@ pub use statement::{
 };
 pub use transcript::{TRANSCRIPT_DOMAIN_WORDS, bind_transcript};
 
-use bincode::Options;
-use num_traits::Zero;
-use stwo::core::air::Component;
-use stwo::core::channel::{Keccak256Channel, MerkleChannel};
+use stwo::core::channel::{Channel, MerkleChannel};
+use stwo::core::circle::CirclePoint;
 use stwo::core::fields::qm31::SecureField;
-use stwo::core::fri::FriParams;
+use stwo::core::fri::FriVerificationError;
 use stwo::core::pcs::{CommitmentSchemeVerifier, PcsConfig};
 use stwo::core::proof::StarkProof;
-use stwo::core::vcs_lifted::keccak256_merkle::{Keccak256MerkleChannel, Keccak256MerkleHasher};
-use stwo::core::verifier::{VerificationError, verify};
-use stwo_constraint_framework::TraceLocationAllocator;
+use stwo::core::proof_of_work::OODS_POW_BITS;
+use stwo::core::queries::{Queries, draw_queries};
+use stwo::core::vcs_lifted::keccak256_merkle::Keccak256MerkleChannel;
+use stwo::core::verifier::{VerificationError, verify as stwo_verify};
 use thiserror::Error;
 
-/// Fixed statement and security configuration for the WideFibonacci spike proof.
+use crate::syscall_keccak::{SolanaKeccak256MerkleChannel, keccak256v};
+
+/// Proof verification verdict bound to the exact proof bytes, statement, and configuration (D2, D5).
+///
+/// Fields are private and there is no public constructor; the only way to obtain
+/// a `Verdict` is through `verify*` after full upstream S-two verification succeeds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StatementConfig {
-    pub log_n_instances: u32,
-    pub pcs_config: PcsConfig,
+pub struct Verdict {
+    proof_hash: [u8; 32],
+    statement_id: [u8; 32],
+    config_id: [u8; 32],
 }
 
-impl StatementConfig {
-    /// Smallest size used in upstream `wide_fibonacci` tests (`log_n_instances = 4`, `FriParams::test_params()`).
-    pub fn small() -> Self {
-        let log_n_instances = 4;
-        let fri_params = FriParams::test_params();
+impl Verdict {
+    const fn new(proof_hash: [u8; 32], statement_id: [u8; 32], config_id: [u8; 32]) -> Self {
         Self {
-            log_n_instances,
-            pcs_config: PcsConfig {
-                fri_params,
-                trace_lifting_log_size: log_n_instances + fri_params.log_blowup_factor,
-                preprocessed_lifting_log_size: 0,
-            },
+            proof_hash,
+            statement_id,
+            config_id,
         }
     }
 
-    /// Upstream Cairo prover default FRI security parameters:
-    /// 70 queries, 26 PoW bits, blowup factor 2 (`log_blowup_factor = 1`), 96 bits conjectured soundness.
-    /// Uses `log_n_instances = 10` (extended domain 2048) so 70 queries sample distinct positions.
-    pub fn cairo_defaults() -> Self {
-        let log_n_instances = 10;
-        let fri_params = FriParams::new(26, 0, 1, 70, 1);
-        Self {
-            log_n_instances,
-            pcs_config: PcsConfig {
-                fri_params,
-                trace_lifting_log_size: log_n_instances + fri_params.log_blowup_factor,
-                preprocessed_lifting_log_size: 0,
-            },
-        }
+    pub const fn proof_hash(&self) -> &[u8; 32] {
+        &self.proof_hash
+    }
+
+    pub const fn statement_id(&self) -> &[u8; 32] {
+        &self.statement_id
+    }
+
+    pub const fn config_id(&self) -> &[u8; 32] {
+        &self.config_id
     }
 }
 
@@ -102,79 +99,411 @@ pub enum VerifierError {
     Verify(#[from] VerificationError),
 }
 
-/// Decode a `bincode` 1.x `StarkProof` strictly (rejecting trailing bytes).
-pub fn decode_proof<H>(proof_bytes: &[u8]) -> Result<StarkProof<H>, VerifierError>
-where
-    H: serde::de::DeserializeOwned + stwo::core::vcs_lifted::merkle_hasher::MerkleHasherLifted,
-    StarkProof<H>: serde::de::DeserializeOwned,
-{
-    let proof = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .reject_trailing_bytes()
-        .deserialize(proof_bytes)?;
-    Ok(proof)
+impl VerifierError {
+    /// Stable non-zero custom error code per error variant for on-chain Solana programs.
+    pub const fn error_code(&self) -> u32 {
+        match self {
+            VerifierError::Decode(_) => 1,
+            VerifierError::ConfigMismatch => 2,
+            VerifierError::CommitmentCountMismatch { .. } => 3,
+            VerifierError::Verify(_) => 4,
+            VerifierError::InvalidStatement => 5,
+            VerifierError::ProofTooLarge { .. } => 6,
+            VerifierError::SampledValuesShapeMismatch => 7,
+            VerifierError::DecommitmentShapeMismatch => 8,
+            VerifierError::QueriedValuesShapeMismatch => 9,
+            VerifierError::PreprocessedNotEmpty => 10,
+            VerifierError::FriInnerLayerCountMismatch { .. } => 11,
+            VerifierError::LastLayerPolyShapeMismatch => 12,
+            VerifierError::QueryDependentLengthExceeded => 13,
+            VerifierError::NonCanonicalFieldElement => 14,
+            VerifierError::QueriedValuesCountMismatch { .. } => 15,
+        }
+    }
 }
 
-/// Generic verification helper over any `MerkleChannel`.
-pub fn verify_wide_fibonacci_with_channel<MC>(
-    proof_bytes: &[u8],
-    statement: StatementConfig,
+/// Derives the exact deduplicated FRI query count from the Fiat-Shamir transcript
+/// and checks that every non-empty column in `proof.queried_values` has that exact
+/// length before calling upstream `verify`. This prevents the upstream `assert_eq!`
+/// panic at `core/vcs_lifted/verifier.rs:119` and `core/pcs/quotients.rs:124`
+/// without altering or bypassing upstream `verify`.
+fn check_exact_queried_value_counts<MC: MerkleChannel>(
+    proof: &StarkProof<MC::H>,
+    statement_id: [u8; 32],
+    config: PcsConfig,
+    shape: &ProofShape,
 ) -> Result<(), VerifierError>
+where
+    MC::C: Default,
+{
+    let mut channel = MC::C::default();
+    bind_transcript(&mut channel, statement_id, config);
+
+    // Preprocessed + trace commitments (all trees except the last composition tree).
+    for commitment in &proof.commitments.0[..shape.n_trees - 1] {
+        MC::mix_hash(&mut channel, *commitment);
+    }
+    let _random_coeff = channel.draw_secure_felt();
+
+    // Composition commitment.
+    MC::mix_hash(&mut channel, *proof.commitments.last().unwrap());
+
+    // OODS PoW + OODS point.
+    if !channel.verify_pow_nonce(OODS_POW_BITS, proof.oods_proof_of_work) {
+        return Err(VerificationError::OodsProofOfWork.into());
+    }
+    channel.mix_u64(proof.oods_proof_of_work);
+    let _oods_point = CirclePoint::<SecureField>::get_random_point(&mut channel);
+
+    // Sampled values + FRI commitments + last-layer poly.
+    channel.mix_felts(&proof.sampled_values.clone().flatten_cols());
+    let _fri_random_coeff = channel.draw_secure_felt();
+
+    MC::mix_hash(&mut channel, proof.fri_proof.first_layer.commitment);
+    let _first_alpha = channel.draw_secure_felt();
+    for layer in &proof.fri_proof.inner_layers {
+        MC::mix_hash(&mut channel, layer.commitment);
+        let _inner_alpha = channel.draw_secure_felt();
+    }
+    channel.mix_felts(&proof.fri_proof.last_layer_poly);
+
+    // FRI PoW + query sampling.
+    if !channel.verify_pow_nonce(config.fri_params.pow_bits, proof.fri_proof.proof_of_work) {
+        return Err(VerificationError::Fri(FriVerificationError::ProofOfWork).into());
+    }
+    channel.mix_u64(proof.fri_proof.proof_of_work);
+
+    let unsorted = draw_queries(
+        &mut channel,
+        config.trace_lifting_log_size,
+        config.fri_params.n_queries,
+    );
+    let query_positions = Queries::new(&unsorted, config.trace_lifting_log_size).positions;
+    let expected_trace_q_len = query_positions.len();
+
+    for (tree_idx, tree_vals) in proof.queried_values.iter().enumerate() {
+        if tree_idx == 0 && shape.preprocessed_empty {
+            continue;
+        }
+        let expected_len = if tree_idx == 0 {
+            stwo::core::pcs::utils::prepare_preprocessed_query_positions(
+                &query_positions,
+                config.trace_lifting_log_size,
+                config.preprocessed_lifting_log_size,
+            )
+            .len()
+        } else {
+            expected_trace_q_len
+        };
+        for col_vals in tree_vals {
+            if col_vals.len() != expected_len {
+                return Err(VerifierError::QueriedValuesCountMismatch {
+                    expected: expected_len,
+                    actual: col_vals.len(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Core sound verification routine. Runs `decode_checked`, post-sampling query
+/// count validation, transcript binding, and full upstream `stwo::core::verifier::verify`.
+fn verify_inner<MC, S>(
+    bytes: &[u8],
+    statement: &S,
+    security: &SecurityConfig,
+) -> Result<Verdict, VerifierError>
 where
     MC: MerkleChannel,
     MC::C: Default,
     MC::H: serde::de::DeserializeOwned,
     StarkProof<MC::H>: serde::de::DeserializeOwned,
+    S: Statement,
 {
-    let proof: StarkProof<MC::H> = decode_proof(proof_bytes)?;
+    let shape = ProofShape::for_statement(statement, security)?;
+    let proof: StarkProof<MC::H> = decode_checked(bytes, &shape)?;
+    let statement_id = statement.id();
+    let config = shape.pcs_config();
 
-    if proof.config != statement.pcs_config {
-        return Err(VerifierError::ConfigMismatch);
-    }
-    if proof.commitments.len() != 3 {
-        return Err(VerifierError::CommitmentCountMismatch {
-            expected: 3,
-            actual: proof.commitments.len(),
-        });
-    }
+    check_exact_queried_value_counts::<MC>(&proof, statement_id, config, &shape)?;
 
-    let component = WideFibonacciComponent::<FIB_SEQUENCE_LENGTH>::new(
-        &mut TraceLocationAllocator::default(),
-        WideFibonacciEval::<FIB_SEQUENCE_LENGTH> {
-            log_n_rows: statement.log_n_instances,
-        },
-        SecureField::zero(),
-    );
-
+    let component = statement.component();
+    let sizes = statement.trace_log_degree_bounds();
     let mut channel = MC::C::default();
-    let mut commitment_scheme = CommitmentSchemeVerifier::<MC>::new(statement.pcs_config);
-    let sizes = component.trace_log_degree_bounds();
+    bind_transcript(&mut channel, statement_id, config);
 
-    commitment_scheme.commit(proof.commitments[0], &sizes[0], &mut channel);
-    commitment_scheme.commit(proof.commitments[1], &sizes[1], &mut channel);
+    let mut commitment_scheme = CommitmentSchemeVerifier::<MC>::new(config);
+    for (commitment, col_sizes) in proof.commitments.0[..sizes.len()].iter().zip(sizes.0.iter()) {
+        commitment_scheme.commit(*commitment, col_sizes, &mut channel);
+    }
 
-    verify(&[&component], &mut channel, &mut commitment_scheme, proof)?;
-    Ok(())
+    stwo_verify(&[&component], &mut channel, &mut commitment_scheme, proof)?;
+
+    let proof_hash = keccak256v(&[bytes]).0;
+    Ok(Verdict::new(proof_hash, statement_id, config_id(config)))
 }
 
-/// Verify a WideFibonacci proof using upstream `Keccak256MerkleChannel` (software `sha3`).
-pub fn verify_wide_fibonacci(
-    proof_bytes: &[u8],
-    statement: StatementConfig,
-) -> Result<(), VerifierError> {
-    // Explicit concrete type check for Keccak256Channel / Keccak256MerkleHasher.
-    let _: fn() -> Keccak256Channel = Keccak256Channel::default;
-    let _: fn() -> Keccak256MerkleHasher = Keccak256MerkleHasher::default;
-    verify_wide_fibonacci_with_channel::<Keccak256MerkleChannel>(proof_bytes, statement)
+/// Verify `bytes` against `statement` using upstream software Keccak (`Keccak256MerkleChannel`)
+/// and the pinned production security configuration (`SECURITY_CAIRO_DEFAULT`, >= 96 bits).
+pub fn verify<S: Statement>(bytes: &[u8], statement: &S) -> Result<Verdict, VerifierError> {
+    verify_inner::<Keccak256MerkleChannel, S>(bytes, statement, &SECURITY_CAIRO_DEFAULT)
 }
 
-/// Verify a WideFibonacci proof using `SolanaKeccak256MerkleChannel` (`sol_keccak256` syscall on SBF).
-pub fn verify_wide_fibonacci_syscall(
-    proof_bytes: &[u8],
-    statement: StatementConfig,
-) -> Result<(), VerifierError> {
-    verify_wide_fibonacci_with_channel::<syscall_keccak::SolanaKeccak256MerkleChannel>(
-        proof_bytes,
-        statement,
-    )
+/// Verify `bytes` against `statement` using `SolanaKeccak256MerkleChannel` (`sol_keccak256` on SBF,
+/// `sha3` on host) and the pinned production security configuration (`SECURITY_CAIRO_DEFAULT`, >= 96 bits).
+pub fn verify_syscall<S: Statement>(bytes: &[u8], statement: &S) -> Result<Verdict, VerifierError> {
+    verify_inner::<SolanaKeccak256MerkleChannel, S>(bytes, statement, &SECURITY_CAIRO_DEFAULT)
+}
+
+/// Test-only verification under `SECURITY_TEST_SMALL` using software Keccak.
+/// Unavailable in production program builds (never enable `test-params` in `programs/aten`).
+#[cfg(any(test, feature = "test-params"))]
+pub fn verify_test_small<S: Statement>(
+    bytes: &[u8],
+    statement: &S,
+) -> Result<Verdict, VerifierError> {
+    verify_inner::<Keccak256MerkleChannel, S>(bytes, statement, &SECURITY_TEST_SMALL)
+}
+
+/// Test-only verification under `SECURITY_TEST_SMALL` using `SolanaKeccak256MerkleChannel`.
+/// Unavailable in production program builds (never enable `test-params` in `programs/aten`).
+#[cfg(any(test, feature = "test-params"))]
+pub fn verify_syscall_test_small<S: Statement>(
+    bytes: &[u8],
+    statement: &S,
+) -> Result<Verdict, VerifierError> {
+    verify_inner::<SolanaKeccak256MerkleChannel, S>(bytes, statement, &SECURITY_TEST_SMALL)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use bincode::Options;
+    use stwo::core::fields::cm31::CM31;
+    use stwo::core::fields::m31::{BaseField, M31, P};
+    use stwo::core::fields::qm31::QM31;
+    use stwo::core::vcs_lifted::keccak256_merkle::Keccak256MerkleHasher;
+    use stwo::core::vcs_lifted::verifier::MerkleDecommitmentLifted;
+
+    use super::*;
+
+    fn small_bytes() -> &'static [u8] {
+        include_bytes!("../../../tests/fixtures/wide_fib_small.bincode")
+    }
+
+    fn cairo_log5_bytes() -> &'static [u8] {
+        include_bytes!("../../../tests/fixtures/wide_fib_cairo_log5.bincode")
+    }
+
+    fn cairo_defaults_bytes() -> &'static [u8] {
+        include_bytes!("../../../tests/fixtures/wide_fib_cairo_defaults.bincode")
+    }
+
+    fn serialize(proof: &StarkProof<Keccak256MerkleHasher>) -> Vec<u8> {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(proof)
+            .unwrap()
+    }
+
+    #[test]
+    fn verify_accepts_bound_fixtures_and_returns_consistent_verdict() {
+        let s4 = WideFibonacciStatement::new(4).unwrap();
+        let v_soft = verify_test_small(small_bytes(), &s4).unwrap();
+        let v_sys = verify_syscall_test_small(small_bytes(), &s4).unwrap();
+        assert_eq!(v_soft, v_sys);
+        assert_eq!(*v_soft.proof_hash(), keccak256v(&[small_bytes()]).0);
+        assert_eq!(*v_soft.statement_id(), s4.id());
+        assert_eq!(*v_soft.config_id(), config_id(s4.pcs_config_test_small()));
+
+        let s5 = WideFibonacciStatement::new(5).unwrap();
+        let v5_soft = verify(cairo_log5_bytes(), &s5).unwrap();
+        let v5_sys = verify_syscall(cairo_log5_bytes(), &s5).unwrap();
+        assert_eq!(v5_soft, v5_sys);
+        assert_eq!(*v5_soft.statement_id(), s5.id());
+        assert_eq!(*v5_soft.config_id(), config_id(s5.pcs_config_default()));
+
+        let s10 = WideFibonacciStatement::new(10).unwrap();
+        let v10_soft = verify(cairo_defaults_bytes(), &s10).unwrap();
+        let v10_sys = verify_syscall(cairo_defaults_bytes(), &s10).unwrap();
+        assert_eq!(v10_soft, v10_sys);
+        assert_eq!(*v10_soft.statement_id(), s10.id());
+        assert_eq!(*v10_soft.config_id(), config_id(s10.pcs_config_default()));
+    }
+
+    #[test]
+    fn binding_rejects_unbound_wrong_statement_and_altered_configs() {
+        let s4 = WideFibonacciStatement::new(4).unwrap();
+        let s5 = WideFibonacciStatement::new(5).unwrap();
+
+        // 1. Proof made without bind_transcript is rejected by verification (same config/shape).
+        let unbound = include_bytes!("../../../tests/fixtures/wide_fib_small_unbound.bincode");
+        assert!(matches!(
+            verify_test_small(unbound, &s4),
+            Err(VerifierError::Verify(_))
+        ));
+        assert!(matches!(
+            verify_syscall_test_small(unbound, &s4),
+            Err(VerifierError::Verify(_))
+        ));
+
+        // 2. Proof made with a different statement_id is rejected by verification.
+        let wrong_id = include_bytes!("../../../tests/fixtures/wide_fib_small_wrong_stmt_id.bincode");
+        assert!(matches!(
+            verify_test_small(wrong_id, &s4),
+            Err(VerifierError::Verify(_))
+        ));
+
+        // 3. Valid proof verified under a different statement (row count) is rejected.
+        assert!(verify_test_small(small_bytes(), &s5).is_err());
+        assert!(verify(cairo_log5_bytes(), &WideFibonacciStatement::new(10).unwrap()).is_err());
+
+        // 4. Proofs generated under configs differing in any one field are rejected.
+        let bad_configs: [(&str, &[u8]); 5] = [
+            (
+                "pow_bits=0",
+                include_bytes!("../../../tests/fixtures/wide_fib_small_pow0.bincode"),
+            ),
+            (
+                "n_queries=4",
+                include_bytes!("../../../tests/fixtures/wide_fib_small_nqueries4.bincode"),
+            ),
+            (
+                "log_blowup=2",
+                include_bytes!("../../../tests/fixtures/wide_fib_small_blowup2.bincode"),
+            ),
+            (
+                "log_last_layer=1",
+                include_bytes!("../../../tests/fixtures/wide_fib_small_lastlayer1.bincode"),
+            ),
+            (
+                "fold_step=2",
+                include_bytes!("../../../tests/fixtures/wide_fib_small_fold2.bincode"),
+            ),
+        ];
+        for (label, bytes) in bad_configs {
+            // Even if someone also rewrites the proof's embedded `config` header to match
+            // `SECURITY_TEST_SMALL` (coordinated config mutant), transcript binding rejects it!
+            assert!(
+                matches!(verify_test_small(bytes, &s4), Err(VerifierError::ConfigMismatch)),
+                "{label}: raw proof must fail ConfigMismatch"
+            );
+
+            let mut decoded: StarkProof<Keccak256MerkleHasher> = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .deserialize(bytes)
+                .unwrap();
+            decoded.0.config = s4.pcs_config_test_small();
+            let patched = serialize(&decoded);
+            assert!(
+                verify_test_small(&patched, &s4).is_err(),
+                "{label}: coordinated config rewrite must still be rejected by transcript binding/shape"
+            );
+        }
+    }
+
+    /// Regression tests for every upstream panic location recorded in
+    /// `NOTES-0.1b.md` and `REVIEW-0.1-spike.astra.md`:
+    /// - `core/fields/m31.rs:82` (`Add` overflow on non-canonical M31)
+    /// - `core/fields/m31.rs:98` (`Sub` overflow on non-canonical M31)
+    /// - `core/vcs_lifted/verifier.rs:119` (`assert_eq!(values.len(), query_positions.len())`)
+    /// - `core/poly/line.rs:146` (`LinePoly::len` shift overflow / `debug_assert_eq!`)
+    /// - `core/pcs/verifier.rs:99-101` (`zip_eq` on extra decommitment tree)
+    #[test]
+    fn no_upstream_panic_on_known_reproducers() {
+        let s4 = WideFibonacciStatement::new(4).unwrap();
+        let shape = ProofShape::for_test_small(&s4).unwrap();
+        let base = decode_checked::<Keccak256MerkleHasher>(small_bytes(), &shape).unwrap();
+
+        // 1. m31.rs:82 & m31.rs:98 (non-canonical M31 >= P in sampled_values).
+        let mut p_m31_add = base.clone();
+        p_m31_add.0.sampled_values.0[2][0][0] = QM31(
+            CM31(M31(P + 7), M31(0)),
+            CM31(M31(0), M31(0)),
+        );
+        assert!(matches!(
+            verify_test_small(&serialize(&p_m31_add), &s4),
+            Err(VerifierError::NonCanonicalFieldElement)
+        ));
+
+        let mut p_m31_sub = base.clone();
+        p_m31_sub.0.sampled_values.0[1][0][0] = QM31(
+            CM31(M31(u32::MAX), M31(0)),
+            CM31(M31(0), M31(0)),
+        );
+        assert!(matches!(
+            verify_test_small(&serialize(&p_m31_sub), &s4),
+            Err(VerifierError::NonCanonicalFieldElement)
+        ));
+
+        // 2. vcs_lifted/verifier.rs:119 (`values.len() != query_positions.len()` while still <= n_queries).
+        // Shorten every non-empty column's queried_values by 1 so it passes `decode_checked`
+        // (1 <= q_len <= n_queries and uniform across columns) and would panic at line 119
+        // without post-sampling exact length validation.
+        let mut p_short_q = base.clone();
+        for tree in &mut p_short_q.0.queried_values.0[1..] {
+            for col in tree {
+                assert!(col.len() >= 2, "fixture must have >= 2 distinct queries");
+                col.pop();
+            }
+        }
+        assert!(matches!(
+            verify_test_small(&serialize(&p_short_q), &s4),
+            Err(VerifierError::QueriedValuesCountMismatch { .. })
+        ));
+
+        // 3. core/poly/line.rs:146 (`last_layer_poly.log_size >= 64`).
+        let mut p_line_panic = small_bytes().to_vec();
+        let off = p_line_panic.len() - 8 - 4;
+        p_line_panic[off..off + 4].copy_from_slice(&64u32.to_le_bytes());
+        assert!(matches!(
+            verify_test_small(&p_line_panic, &s4),
+            Err(VerifierError::LastLayerPolyShapeMismatch)
+        ));
+
+        // 4. core/pcs/verifier.rs `zip_eq` (extra decommitment entry appended).
+        let mut p_extra_decomm = base;
+        p_extra_decomm
+            .0
+            .decommitments
+            .0
+            .push(MerkleDecommitmentLifted {
+                hash_witness: vec![],
+            });
+        assert!(matches!(
+            verify_test_small(&serialize(&p_extra_decomm), &s4),
+            Err(VerifierError::DecommitmentShapeMismatch)
+        ));
+
+        // Ensure BaseField import is exercised.
+        assert_eq!(BaseField::from_u32_unchecked(1).0, 1);
+    }
+
+    /// D5 exhaustive single-bit flip coverage on the small fixture:
+    /// flipping ANY single bit of ANY byte of `wide_fib_small.bincode` must be rejected
+    /// with an ordinary error (0 acceptances, 0 panics).
+    #[test]
+    fn exhaustive_single_bit_flips_on_small_fixture_all_rejected() {
+        let s4 = WideFibonacciStatement::new(4).unwrap();
+        let orig = small_bytes();
+        let mut buf = orig.to_vec();
+        let mut total_flips = 0usize;
+        for byte_idx in 0..orig.len() {
+            for bit in 0..8u8 {
+                buf[byte_idx] ^= 1u8 << bit;
+                let res = verify_test_small(&buf, &s4);
+                assert!(
+                    res.is_err(),
+                    "single-bit flip at byte {byte_idx} bit {bit} was unexpectedly accepted"
+                );
+                buf[byte_idx] ^= 1u8 << bit;
+                total_flips += 1;
+            }
+        }
+        assert_eq!(total_flips, orig.len() * 8);
+    }
 }

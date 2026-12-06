@@ -10,9 +10,9 @@
 //!
 //! Because SBF programs cannot query the transaction's requested heap frame size
 //! at runtime, bounds are checked against the fixed 256 KiB ceiling and callers
-//! must request a sufficient fixed heap frame (at least 96 KiB for `small` and
-//! 192 KiB for `cairo-defaults`, measured as upper bounds in 32 KiB steps). If
-//! a transaction requests a smaller heap frame, any write past the mapped region
+//! must request a sufficient fixed heap frame (e.g. 192 KiB for Cairo-default
+//! WideFibonacci proofs, measured as an upper bound in 32 KiB steps). If a
+//! transaction requests a smaller heap frame, any write past the mapped region
 //! triggers a Solana VM access violation and aborts the transaction (fails closed).
 
 #[cfg(target_os = "solana")]
@@ -67,7 +67,6 @@ mod sbf_alloc {
         hdr
     }
 
-    /// Snapshot of heap usage for spike measurements.
     #[derive(Clone, Copy, Debug)]
     pub struct HeapStats {
         pub peak_bump_bytes: usize,
@@ -94,7 +93,6 @@ mod sbf_alloc {
             let align = layout.align().max(16);
             let size = layout.size().max(1);
 
-            // 1. First-fit search in the address-sorted free list.
             let mut prev_ptr: *mut usize = &mut hdr.free_head as *mut usize;
             let mut cur = hdr.free_head;
             while cur != 0 {
@@ -149,7 +147,6 @@ mod sbf_alloc {
                 cur = node_next;
             }
 
-            // 2. Bump upward from `hdr.bump`.
             let raw_start = align_up(hdr.bump, 16);
             let user_start = align_up(raw_start + META_SIZE, align);
             let raw_end = match user_start.checked_add(size) {
@@ -195,7 +192,6 @@ mod sbf_alloc {
             let mut size = meta.raw_size;
             hdr.live_bytes = hdr.live_bytes.saturating_sub(size);
 
-            // Insert into address-sorted free list and coalesce with neighbors.
             let mut prev: usize = 0;
             let mut cur = hdr.free_head;
             while cur != 0 && cur < start {
@@ -203,7 +199,6 @@ mod sbf_alloc {
                 cur = unsafe { (*(cur as *const FreeNode)).next };
             }
 
-            // Coalesce with next block if adjacent.
             let mut next = cur;
             if next != 0 && start + size == next {
                 let next_node = unsafe { &*(next as *const FreeNode) };
@@ -211,16 +206,13 @@ mod sbf_alloc {
                 next = next_node.next;
             }
 
-            // Coalesce with prev block if adjacent.
             if prev != 0 {
                 let prev_node = unsafe { &mut *(prev as *mut FreeNode) };
                 if prev + prev_node.size == start {
                     prev_node.size += size;
                     prev_node.next = next;
-                    // Also reclaim trailing free block back into bump pointer.
                     if next == 0 && prev + prev_node.size == hdr.bump {
                         hdr.bump = prev;
-                        // Unlink prev from the tail of the list.
                         let mut p: *mut usize = &mut hdr.free_head as *mut usize;
                         while unsafe { *p } != 0 && unsafe { *p } != prev {
                             p = unsafe { &mut (*(*p as *mut FreeNode)).next as *mut usize };
@@ -233,13 +225,11 @@ mod sbf_alloc {
                 }
             }
 
-            // If this freed block sits right at the bump frontier, shrink bump directly.
             if next == 0 && start + size == hdr.bump {
                 hdr.bump = start;
                 return;
             }
 
-            // Otherwise link new FreeNode.
             unsafe {
                 *(start as *mut FreeNode) = FreeNode { size, next };
             }
