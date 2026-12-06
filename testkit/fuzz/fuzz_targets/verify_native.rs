@@ -1,6 +1,6 @@
-//! Arbitrary bytes as a proof, checked by the bare oracle under every fixture's statement and
-//! parameters. Upstream panics are caught and count as rejections. The only crash is acceptance
-//! of bytes that differ from a fixture outside its ignored `config` field.
+//! Arbitrary bytes as a proof, checked by raw upstream (transcript bound, no other check) under every
+//! base fixture's statement and parameters. Upstream panics are caught and count as rejections. The
+//! only crash is acceptance of bytes that differ from a fixture outside its ignored `config` field.
 #![no_main]
 
 mod common;

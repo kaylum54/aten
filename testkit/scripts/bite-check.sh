@@ -2,11 +2,18 @@
 # For CI or a machine with more than 8 GB of memory only. It builds upstream three times and has no
 # memory cap, so AGENTS.md forbids running it on the shared WSL host.
 #
-# Bite check for the rejection corpus. Clones upstream at the pinned commit, makes one copy per
-# disabled check, and runs the corpus test against each copy through cargo's `--config` patch
-# override. Exits 0 only if the corpus test passes on the unpatched copy and fails, by accepting
-# mutants, on every patched copy. Nothing in the repository is modified: testkit and fixtures are
-# copied into a temp folder, because the patch rewrites Cargo.lock.
+# Bite check for the step 0.2 gate (tests/corpus.rs and tests/coverage.rs). Clones upstream at the
+# pinned commit, makes one copy per disabled check, and runs both test files against each copy
+# through cargo's `--config` patch override, which reaches the sound core's upstream too. Exits 0 only
+# if the tests pass on the unpatched copy and fail in each broken configuration, for the expected reason:
+# - no-pow (FRI proof-of-work check off upstream): COUNT DRIFT. The sound core replays both
+#   proof-of-work checks itself before upstream runs, so its verdicts should not change; raw upstream's
+#   rejections of the changed nonces move from Fri(ProofOfWork) to later checks.
+# - no-merkle (trace-tree Merkle check off upstream): GATE FAILURE, the sound core accepts mutants.
+# - raw-as-core (feature `raw-as-core`, unpatched upstream): raw upstream stands in for the sound core,
+#   so the gate assertions must fail with GATE FAILURE.
+# Nothing in the repository is modified: the tracked files are copied into a temp folder, because the
+# patch rewrites Cargo.lock.
 # Usage (clean Ubuntu runner with rustup and git): testkit/scripts/bite-check.sh
 set -euo pipefail
 
@@ -17,9 +24,9 @@ WORK=$(mktemp -d)
 export CARGO_TARGET_DIR="$WORK/target"
 echo "work dir: $WORK"
 
+# The test kit needs the sound core (crates/aten-verifier and the root manifest it inherits from) and tests/fixtures.
 mkdir -p "$WORK/repo"
-cp -r "$REPO/fixtures" "$WORK/repo/fixtures"
-(cd "$REPO/testkit" && tar --exclude=./target --exclude=./fuzz -cf - .) | (mkdir -p "$WORK/repo/testkit" && tar -xf - -C "$WORK/repo/testkit")
+(cd "$REPO" && git ls-files -z | tar --null -T - -cf -) | tar -xf - -C "$WORK/repo"
 
 git clone -q "$UPSTREAM" "$WORK/clean"
 git -C "$WORK/clean" -c advice.detachedHead=false checkout -q "$REV"
@@ -46,39 +53,47 @@ make_copy no-merkle pcs/verifier.rs \
     '.collect::<Result<(), _>>()?;' \
     '.collect::<Result<(), _>>().unwrap_or(());'
 
-# run_corpus COPY: corpus test against upstream copy COPY; output in $WORK/COPY.log; returns cargo's status.
-run_corpus() {
-    local copy=$1 key="patch.\"$UPSTREAM\""
-    (cd "$WORK/repo/testkit" && cargo test -j 2 --release --test corpus \
+# run_gate LOG COPY [CARGO ARGS]: both gate test files against upstream copy COPY; output in $WORK/LOG.log.
+run_gate() {
+    local log=$1 copy=$2 key="patch.\"$UPSTREAM\""
+    shift 2
+    (cd "$WORK/repo/testkit" && cargo test -j 2 --release --test corpus --test coverage "$@" \
         --config "$key.stwo.path=\"$WORK/$copy/crates/stwo\"" \
         --config "$key.stwo-constraint-framework.path=\"$WORK/$copy/crates/constraint-framework\"" \
-        -- --test-threads 1) >"$WORK/$copy.log" 2>&1
+        -- --nocapture) >"$WORK/$log.log" 2>&1
 }
 
 status=0
-if run_corpus clean; then
-    echo "clean: corpus test passes (expected)"
+if run_gate clean clean; then
+    echo "clean: gate tests pass (expected)"
 else
-    echo "clean: corpus test FAILED on unpatched upstream; see $WORK/clean.log"
-    tail -40 "$WORK/clean.log"
+    echo "clean: gate tests FAILED on unpatched upstream; see $WORK/clean.log"
+    grep -E "GATE FAILURE|COUNT DRIFT|panicked at|error(\[|:)" "$WORK/clean.log" | head -40 || true
     status=1
 fi
 
-for copy in no-pow no-merkle; do
-    if run_corpus "$copy"; then
-        echo "$copy: corpus test PASSED with the check disabled: the corpus does not bite"
+# expect_failure LOG MARKER STATUS: the run (exit STATUS) must have failed, and its log must contain MARKER.
+expect_failure() {
+    local log=$1 marker=$2 ran=$3
+    if [ "$ran" = 0 ]; then
+        echo "$log: gate tests PASSED with the check disabled: the corpus does not bite"
         status=1
-    elif grep -q "ACCEPTED: wf-" "$WORK/$copy.log"; then
-        echo "$copy: corpus test fails (expected). Mutant classes that caught it:"
-        # Accepted labels, with fixture names and byte offsets folded so each class shows once.
-        grep -oE "(UNEXPLAINED|STRICT) ACCEPTED: wf-[^:]+: .*" "$WORK/$copy.log" \
-            | sed -E 's/: wf-[^:]+: /: /; s/[0-9]+\.[0-9]/N.b/; s/(zero|truncate to) [0-9.]+/\1 N/' \
-            | sort | uniq -c | sed 's/^/    /'
+    elif grep -q "$marker" "$WORK/$log.log"; then
+        echo "$log: gate tests fail with $marker (expected). By class:"
+        # The detail after ' | ' (byte offsets, indices) is folded so each class shows once.
+        grep -oE "($marker): .*" "$WORK/$log.log" | sed -E 's/ \| [^:]*:/:/' | sort | uniq -c | head -60 | sed 's/^/    /' || true
     else
-        echo "$copy: corpus test failed without accepting a mutant (build or other error); see $WORK/$copy.log"
-        tail -40 "$WORK/$copy.log"
+        echo "$log: gate tests failed without $marker (build or other error); see $WORK/$log.log"
+        tail -40 "$WORK/$log.log"
         status=1
     fi
-done
+}
+
+ran=0; run_gate no-pow no-pow || ran=$?
+expect_failure no-pow "COUNT DRIFT" "$ran"
+ran=0; run_gate no-merkle no-merkle || ran=$?
+expect_failure no-merkle "GATE FAILURE" "$ran"
+ran=0; run_gate raw-as-core clean --features raw-as-core || ran=$?
+expect_failure raw-as-core "GATE FAILURE" "$ran"
 
 exit $status
