@@ -8,15 +8,61 @@
 //! implementation.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use bincode::Options;
-use stwo::core::fields::m31::P;
+use stwo::core::fields::m31::{BaseField, P};
+use stwo::core::fields::qm31::SecureField;
+use stwo::core::fri::FriLayerProof;
 use stwo::core::proof::StarkProof;
+use stwo::core::vcs::keccak256_hash::Keccak256Hash;
+use stwo::core::vcs_lifted::hasher::Hasher;
+use stwo::core::vcs_lifted::keccak256_merkle::Keccak256MerkleHasher;
 use stwo::core::vcs_lifted::merkle_hasher::MerkleHasherLifted;
+use stwo::core::vcs_lifted::verifier::MerkleDecommitmentLifted;
 
 use crate::VerifierError;
 use crate::statement::ProofShape;
+use crate::syscall_keccak::SolanaKeccak256Hasher;
 
-/// Byte offsets of every top-level region in a validated bincode-encoded `StarkProof`.
+/// Serialized and in-memory byte width of `Keccak256Hash` (`[u8; 32]`).
+pub const KECCAK_HASH_BYTES: usize = 32;
+
+/// Maximum combined byte size of all `Vec` allocations that `bincode::deserialize`
+/// may perform for a single decoded `StarkProof` in the one-transaction SBF path.
+///
+/// Measured in LiteSVM inside a 256 KiB (`262,144` B) heap frame: across all four
+/// worst-case padded-witness families on `wide_fib_cairo_defaults`, peak heap follows
+/// `peak_bump = decode_alloc_bytes + 106,072` B (hard OOM cliff at `156,072` B).
+/// `147,456` B (`144 KiB`) leaves `8,616` B of headroom at the budget (accommodating
+/// 70 distinct queries and up to 19 FRI inner layers) while allowing valid 70-query
+/// proofs up through `log_n_rows = 14` (`144,024` B).
+pub const MAX_DECODE_ALLOC_BYTES: usize = 144 * 1024;
+
+const VEC_HEADER_BYTES: usize = core::mem::size_of::<Vec<u8>>();
+const QM31_BYTES: usize = core::mem::size_of::<SecureField>();
+const M31_BYTES: usize = core::mem::size_of::<BaseField>();
+const DECOMMITMENT_BYTES: usize =
+    core::mem::size_of::<MerkleDecommitmentLifted<Keccak256MerkleHasher>>();
+const FRI_LAYER_PROOF_BYTES: usize =
+    core::mem::size_of::<FriLayerProof<Keccak256MerkleHasher>>();
+
+// Compile-time fact: both concrete hashers use `Keccak256Hash` of exact width 32 bytes
+// (matching its fixed-size `[u8; 32]` bincode wire representation) and matching struct layouts.
+const _: () = {
+    assert!(core::mem::size_of::<Keccak256Hash>() == KECCAK_HASH_BYTES);
+    assert!(core::mem::size_of::<<Keccak256MerkleHasher as Hasher>::Hash>() == KECCAK_HASH_BYTES);
+    assert!(core::mem::size_of::<<SolanaKeccak256Hasher as Hasher>::Hash>() == KECCAK_HASH_BYTES);
+    assert!(
+        core::mem::size_of::<MerkleDecommitmentLifted<SolanaKeccak256Hasher>>()
+            == DECOMMITMENT_BYTES
+    );
+    assert!(
+        core::mem::size_of::<FriLayerProof<SolanaKeccak256Hasher>>() == FRI_LAYER_PROOF_BYTES
+    );
+};
+
+/// Byte offsets of every top-level region in a validated bincode-encoded `StarkProof`,
+/// plus the total byte size of all heap `Vec` buffers that full deserialization allocates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProofRegionOffsets {
     pub config: usize,
@@ -30,6 +76,35 @@ pub struct ProofRegionOffsets {
     pub fri_last_layer_poly: usize,
     pub fri_proof_of_work: usize,
     pub total_bytes: usize,
+    pub decode_alloc_bytes: usize,
+}
+
+#[inline]
+fn add_alloc(
+    alloc_bytes: &mut usize,
+    len: usize,
+    elem_bytes: usize,
+) -> Result<(), VerifierError> {
+    let added = len
+        .checked_mul(elem_bytes)
+        .ok_or(VerifierError::AllocBudgetExceeded {
+            alloc_bytes: usize::MAX,
+            max: MAX_DECODE_ALLOC_BYTES,
+        })?;
+    let next = alloc_bytes
+        .checked_add(added)
+        .ok_or(VerifierError::AllocBudgetExceeded {
+            alloc_bytes: usize::MAX,
+            max: MAX_DECODE_ALLOC_BYTES,
+        })?;
+    if next > MAX_DECODE_ALLOC_BYTES {
+        return Err(VerifierError::AllocBudgetExceeded {
+            alloc_bytes: next,
+            max: MAX_DECODE_ALLOC_BYTES,
+        });
+    }
+    *alloc_bytes = next;
+    Ok(())
 }
 
 #[inline]
@@ -130,6 +205,7 @@ pub fn validate_proof_bytes_zero_alloc(
     }
 
     let mut cur = BincodeCursor::new(bytes);
+    let mut alloc_bytes: usize = 0;
 
     // 2. config: PcsConfig (32 bytes fixint: FriParams + two lifting log sizes).
     let config_offset = cur.pos;
@@ -162,6 +238,7 @@ pub fn validate_proof_bytes_zero_alloc(
             actual: usize::try_from(n_comm).unwrap_or(usize::MAX),
         });
     }
+    add_alloc(&mut alloc_bytes, shape.n_trees, hash_bytes)?;
     let comm_bytes = shape
         .n_trees
         .checked_mul(hash_bytes)
@@ -178,16 +255,19 @@ pub fn validate_proof_bytes_zero_alloc(
     if sv_trees != shape.n_trees as u64 {
         return Err(VerifierError::SampledValuesShapeMismatch);
     }
+    add_alloc(&mut alloc_bytes, shape.n_trees, VEC_HEADER_BYTES)?;
     for expected_tree_cols in &shape.sampled_values_lens {
         let sv_cols = cur.read_u64()?;
         if sv_cols != expected_tree_cols.len() as u64 {
             return Err(VerifierError::SampledValuesShapeMismatch);
         }
+        add_alloc(&mut alloc_bytes, expected_tree_cols.len(), VEC_HEADER_BYTES)?;
         for &expected_pts in expected_tree_cols {
             let sv_pts = cur.read_u64()?;
             if sv_pts != expected_pts as u64 {
                 return Err(VerifierError::SampledValuesShapeMismatch);
             }
+            add_alloc(&mut alloc_bytes, expected_pts, QM31_BYTES)?;
             let m31_words = expected_pts.checked_mul(4).ok_or_else(decode_eof_err)?;
             cur.check_m31_words(m31_words)?;
         }
@@ -203,6 +283,7 @@ pub fn validate_proof_bytes_zero_alloc(
     if dc_trees != shape.n_trees as u64 {
         return Err(VerifierError::DecommitmentShapeMismatch);
     }
+    add_alloc(&mut alloc_bytes, shape.n_trees, DECOMMITMENT_BYTES)?;
     for tree_idx in 0..shape.n_trees {
         let n_hashes = cur.read_u64()?;
         if tree_idx == 0 && shape.preprocessed_empty {
@@ -214,7 +295,9 @@ pub fn validate_proof_bytes_zero_alloc(
         if n_hashes > max_trace_witness as u64 {
             return Err(VerifierError::QueryDependentLengthExceeded);
         }
-        let skip_bytes = (n_hashes as usize)
+        let n_hashes_usize = n_hashes as usize;
+        add_alloc(&mut alloc_bytes, n_hashes_usize, hash_bytes)?;
+        let skip_bytes = n_hashes_usize
             .checked_mul(hash_bytes)
             .ok_or_else(decode_eof_err)?;
         cur.skip(skip_bytes)?;
@@ -226,6 +309,7 @@ pub fn validate_proof_bytes_zero_alloc(
     if qv_trees != shape.n_trees as u64 {
         return Err(VerifierError::QueriedValuesShapeMismatch);
     }
+    add_alloc(&mut alloc_bytes, shape.n_trees, VEC_HEADER_BYTES)?;
     let mut shared_query_len: Option<usize> = None;
     for (tree_idx, &expected_cols) in shape.queried_column_counts.iter().enumerate() {
         let qv_cols = cur.read_u64()?;
@@ -238,6 +322,7 @@ pub fn validate_proof_bytes_zero_alloc(
         if qv_cols != expected_cols as u64 {
             return Err(VerifierError::QueriedValuesShapeMismatch);
         }
+        add_alloc(&mut alloc_bytes, expected_cols, VEC_HEADER_BYTES)?;
         for _ in 0..expected_cols {
             let n_vals = cur.read_u64()?;
             if n_vals == 0 || n_vals > n_queries as u64 {
@@ -253,6 +338,7 @@ pub fn validate_proof_bytes_zero_alloc(
                     Some(_) => {}
                 }
             }
+            add_alloc(&mut alloc_bytes, n_vals_usize, M31_BYTES)?;
             cur.check_m31_words(n_vals_usize)?;
         }
     }
@@ -270,7 +356,9 @@ pub fn validate_proof_bytes_zero_alloc(
     if first_fw > max_fri_witness as u64 {
         return Err(VerifierError::QueryDependentLengthExceeded);
     }
-    let first_fw_words = (first_fw as usize)
+    let first_fw_usize = first_fw as usize;
+    add_alloc(&mut alloc_bytes, first_fw_usize, QM31_BYTES)?;
+    let first_fw_words = first_fw_usize
         .checked_mul(4)
         .ok_or_else(decode_eof_err)?;
     cur.check_m31_words(first_fw_words)?;
@@ -279,7 +367,9 @@ pub fn validate_proof_bytes_zero_alloc(
     if first_hw > max_first_layer_hashes as u64 {
         return Err(VerifierError::QueryDependentLengthExceeded);
     }
-    let first_hw_bytes = (first_hw as usize)
+    let first_hw_usize = first_hw as usize;
+    add_alloc(&mut alloc_bytes, first_hw_usize, hash_bytes)?;
+    let first_hw_bytes = first_hw_usize
         .checked_mul(hash_bytes)
         .ok_or_else(decode_eof_err)?;
     cur.skip(first_hw_bytes)?;
@@ -294,8 +384,10 @@ pub fn validate_proof_bytes_zero_alloc(
             actual: usize::try_from(n_layers).unwrap_or(usize::MAX),
         });
     }
+    add_alloc(&mut alloc_bytes, shape.n_fri_inner_layers, FRI_LAYER_PROOF_BYTES)?;
     for layer_idx in 0..shape.n_fri_inner_layers {
-        let layer_height = trace_height.saturating_sub((layer_idx + 1).saturating_mul(fold_step_usize));
+        let layer_height =
+            trace_height.saturating_sub((layer_idx + 1).saturating_mul(fold_step_usize));
         let max_layer_hashes = n_queries
             .saturating_mul(group_size)
             .saturating_mul(layer_height);
@@ -304,14 +396,18 @@ pub fn validate_proof_bytes_zero_alloc(
         if fw > max_fri_witness as u64 {
             return Err(VerifierError::QueryDependentLengthExceeded);
         }
-        let fw_words = (fw as usize).checked_mul(4).ok_or_else(decode_eof_err)?;
+        let fw_usize = fw as usize;
+        add_alloc(&mut alloc_bytes, fw_usize, QM31_BYTES)?;
+        let fw_words = fw_usize.checked_mul(4).ok_or_else(decode_eof_err)?;
         cur.check_m31_words(fw_words)?;
 
         let hw = cur.read_u64()?;
         if hw > max_layer_hashes as u64 {
             return Err(VerifierError::QueryDependentLengthExceeded);
         }
-        let hw_bytes = (hw as usize)
+        let hw_usize = hw as usize;
+        add_alloc(&mut alloc_bytes, hw_usize, hash_bytes)?;
+        let hw_bytes = hw_usize
             .checked_mul(hash_bytes)
             .ok_or_else(decode_eof_err)?;
         cur.skip(hw_bytes)?;
@@ -326,6 +422,7 @@ pub fn validate_proof_bytes_zero_alloc(
     if n_coeffs != shape.last_layer_len as u64 {
         return Err(VerifierError::LastLayerPolyShapeMismatch);
     }
+    add_alloc(&mut alloc_bytes, shape.last_layer_len, QM31_BYTES)?;
     let last_words = shape
         .last_layer_len
         .checked_mul(4)
@@ -357,18 +454,22 @@ pub fn validate_proof_bytes_zero_alloc(
         fri_last_layer_poly: fri_last_layer_poly_offset,
         fri_proof_of_work: fri_pow_offset,
         total_bytes: cur.pos,
+        decode_alloc_bytes: alloc_bytes,
     })
 }
 
 /// Strictly decode `bytes` into a `StarkProof<H>` after zero-allocation
-/// validation of every shape, config, query-bound, and canonical-M31 invariant
-/// implied by `shape`.
+/// validation of every shape, config, query-bound, allocation-budget, and
+/// canonical-M31 invariant implied by `shape`.
+///
+/// Constrained to `H::Hash = Keccak256Hash` so the 32-byte serialized hash width
+/// is a compile-time fact.
 pub fn decode_checked<H>(bytes: &[u8], shape: &ProofShape) -> Result<StarkProof<H>, VerifierError>
 where
-    H: serde::de::DeserializeOwned + MerkleHasherLifted,
+    H: serde::de::DeserializeOwned + MerkleHasherLifted<Hash = Keccak256Hash>,
     StarkProof<H>: serde::de::DeserializeOwned,
 {
-    let _offsets = validate_proof_bytes_zero_alloc(bytes, shape, core::mem::size_of::<H::Hash>())?;
+    let _offsets = validate_proof_bytes_zero_alloc(bytes, shape, KECCAK_HASH_BYTES)?;
     let proof: StarkProof<H> = bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .with_limit(bytes.len() as u64)
@@ -862,5 +963,79 @@ mod tests {
                 ));
             }
         }
+    }
+
+    /// Re-review E2 finding 1 & 4: Astra's combined-witness case (each witness within its
+    /// individual bound, combined allocation > `MAX_DECODE_ALLOC_BYTES`) must fail with
+    /// `AllocBudgetExceeded` before any heap allocation, while a padded-witness proof just
+    /// under `MAX_DECODE_ALLOC_BYTES` passes `decode_checked`. Also verifies serialized
+    /// `Keccak256Hash` width equals `KECCAK_HASH_BYTES`.
+    #[test]
+    fn rejects_combined_witness_alloc_budget_and_checks_hash_wire_width() {
+        let encoded_hash = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(&Keccak256Hash([0xab; 32]))
+            .unwrap();
+        assert_eq!(encoded_hash.len(), KECCAK_HASH_BYTES);
+
+        let s10 = WideFibonacciStatement::new(10).unwrap();
+        let shape10 = ProofShape::for_default(&s10).unwrap();
+        let valid10 = cairo_defaults_fixture_bytes();
+        let base = decode_checked::<Keccak256MerkleHasher>(valid10, &shape10).unwrap();
+        let base_alloc = validate_proof_bytes_zero_alloc(valid10, &shape10, KECCAK_HASH_BYTES)
+            .unwrap()
+            .decode_alloc_bytes;
+        assert!(base_alloc < MAX_DECODE_ALLOC_BYTES);
+
+        // 1. Astra's combined-witness case: first FRI hash witness = 1,540 zero hashes,
+        //    inner layer i = 140 * (10 - i) zero hashes (346,908 B <= 392,704 B cap).
+        let mut astra = base.clone();
+        astra.0.fri_proof.first_layer.decommitment.hash_witness =
+            vec![Keccak256Hash([0; 32]); 1540];
+        for (i, layer) in astra.0.fri_proof.inner_layers.iter_mut().enumerate() {
+            layer.decommitment.hash_witness = vec![Keccak256Hash([0; 32]); 140 * (10 - i)];
+        }
+        let astra_bytes = serialize(&astra);
+        assert_eq!(astra_bytes.len(), 346_908);
+        assert!(astra_bytes.len() <= shape10.max_proof_bytes());
+        assert!(matches!(
+            validate_proof_bytes_zero_alloc(&astra_bytes, &shape10, KECCAK_HASH_BYTES),
+            Err(VerifierError::AllocBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            decode_checked::<Keccak256MerkleHasher>(&astra_bytes, &shape10),
+            Err(VerifierError::AllocBudgetExceeded { .. })
+        ));
+
+        // 2. Padded-witness proof just under `MAX_DECODE_ALLOC_BYTES` passes `decode_checked`.
+        let mut near_cap = base;
+        let mut rem_hashes = (MAX_DECODE_ALLOC_BYTES - base_alloc) / KECCAK_HASH_BYTES;
+        let max_first = 70 * 2 * 11;
+        let add_first = rem_hashes.min(
+            max_first - near_cap.0.fri_proof.first_layer.decommitment.hash_witness.len(),
+        );
+        near_cap
+            .0
+            .fri_proof
+            .first_layer
+            .decommitment
+            .hash_witness
+            .extend(vec![Keccak256Hash([0; 32]); add_first]);
+        rem_hashes -= add_first;
+        for (i, layer) in near_cap.0.fri_proof.inner_layers.iter_mut().enumerate() {
+            let max_h = 70 * 2 * (11 - (i + 1));
+            let add = rem_hashes.min(max_h - layer.decommitment.hash_witness.len());
+            layer
+                .decommitment
+                .hash_witness
+                .extend(vec![Keccak256Hash([0; 32]); add]);
+            rem_hashes -= add;
+        }
+        let near_bytes = serialize(&near_cap);
+        let near_off =
+            validate_proof_bytes_zero_alloc(&near_bytes, &shape10, KECCAK_HASH_BYTES).unwrap();
+        assert!(near_off.decode_alloc_bytes <= MAX_DECODE_ALLOC_BYTES);
+        assert!(near_off.decode_alloc_bytes + KECCAK_HASH_BYTES > MAX_DECODE_ALLOC_BYTES);
+        assert!(decode_checked::<Keccak256MerkleHasher>(&near_bytes, &shape10).is_ok());
     }
 }

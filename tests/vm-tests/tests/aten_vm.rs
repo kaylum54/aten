@@ -11,7 +11,8 @@ use aten_verifier::syscall_keccak::{
     SolanaKeccak256Channel, SolanaKeccak256Hasher, SolanaKeccak256MerkleChannel,
 };
 use aten_verifier::{
-    ProofShape, Verdict, VerifierError, WideFibonacciStatement, decode_checked, verify,
+    KECCAK_HASH_BYTES, MAX_DECODE_ALLOC_BYTES, ProofShape, Verdict, VerifierError,
+    WideFibonacciStatement, decode_checked, validate_proof_bytes_zero_alloc, verify,
     verify_syscall, verify_syscall_test_small, verify_test_small,
 };
 use bincode::Options;
@@ -761,7 +762,7 @@ fn vm_profile_phases_and_decode_checked_overhead() {
             .expect("missing after_decode_checked phase");
         let sum_without_raw: u64 = phases
             .iter()
-            .filter(|(p, _)| p != "after_raw_bincode")
+            .filter(|(p, _)| p != "after_raw_bincode" && p != "after_zero_alloc_walk")
             .map(|(_, c)| *c)
             .sum();
 
@@ -1473,5 +1474,263 @@ fn vm_profile_rejects_shortened_queried_values_without_panic() {
     println!(
         "  [aten_profile shortened queried_values] native=Custom(15) vm=Custom(15) cu={}",
         r.compute_units
+    );
+}
+
+/// Re-review E2 finding 1: enforces the decode allocation budget (`MAX_DECODE_ALLOC_BYTES`)
+/// on Astra's 346,908-byte combined-witness case (`Custom(16)`) and verifies that proofs
+/// padded right under the budget across the worst-case witness families still return an
+/// ordinary error (`Custom(4)`) inside a 256 KiB heap frame without OOM-aborting.
+#[test]
+fn vm_enforces_decode_alloc_budget_for_astra_and_at_budget_proofs() {
+    let aten_bytes = load_so(aten_so_path(), "ATEN_SO");
+    let s10 = WideFibonacciStatement::new(10).unwrap();
+    let shape10 = ProofShape::for_default(&s10).unwrap();
+    let valid10 = load_fixture("wide_fib_cairo_defaults.bincode");
+    let base = decode_checked::<Keccak256MerkleHasher>(&valid10, &shape10).unwrap();
+    let base_alloc = validate_proof_bytes_zero_alloc(&valid10, &shape10, KECCAK_HASH_BYTES)
+        .unwrap()
+        .decode_alloc_bytes;
+
+    // 1. Astra's combined-witness case: first FRI hash witness = 1,540 zero hashes,
+    //    inner layer i = 140 * (10 - i) zero hashes (346,908 B <= 392,704 B byte cap).
+    let mut astra = base.clone();
+    astra.0.fri_proof.first_layer.decommitment.hash_witness = vec![Keccak256Hash([0; 32]); 1540];
+    for (i, layer) in astra.0.fri_proof.inner_layers.iter_mut().enumerate() {
+        layer.decommitment.hash_witness = vec![Keccak256Hash([0; 32]); 140 * (10 - i)];
+    }
+    let astra_bytes = serialize_fixint(&astra);
+    assert_eq!(astra_bytes.len(), 346_908);
+    assert!(astra_bytes.len() <= shape10.max_proof_bytes());
+    let native_astra_err = verify_syscall(&astra_bytes, &s10)
+        .expect_err("native verify_syscall must reject Astra combined-witness case");
+    assert_eq!(native_astra_err.error_code(), 16);
+
+    let vm_astra = run_in_litesvm(
+        &aten_bytes,
+        &astra_bytes,
+        &[10],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(
+        &vm_astra,
+        16,
+        "aten.so Astra combined-witness alloc budget",
+    );
+    println!(
+        "  [astra combined-witness ({} B)] native=Custom(16) vm=Custom(16) cu={}",
+        astra_bytes.len(),
+        vm_astra.compute_units
+    );
+
+    // 2. Padded-witness proof right under MAX_DECODE_ALLOC_BYTES (first_layer maxed to 1,540
+    //    hashes, remaining budget in inner-layer hash witnesses) returns Custom(4), not OOM.
+    let mut near_a = base.clone();
+    let mut rem_hashes = (MAX_DECODE_ALLOC_BYTES - base_alloc) / KECCAK_HASH_BYTES;
+    let max_first = 70 * 2 * 11;
+    let add_first = rem_hashes
+        .min(max_first - near_a.0.fri_proof.first_layer.decommitment.hash_witness.len());
+    near_a
+        .0
+        .fri_proof
+        .first_layer
+        .decommitment
+        .hash_witness
+        .extend(vec![Keccak256Hash([0; 32]); add_first]);
+    rem_hashes -= add_first;
+    for (i, layer) in near_a.0.fri_proof.inner_layers.iter_mut().enumerate() {
+        let max_h = 70 * 2 * (11 - (i + 1));
+        let add = rem_hashes.min(max_h - layer.decommitment.hash_witness.len());
+        layer
+            .decommitment
+            .hash_witness
+            .extend(vec![Keccak256Hash([0; 32]); add]);
+        rem_hashes -= add;
+    }
+    let near_a_bytes = serialize_fixint(&near_a);
+    let near_a_off =
+        validate_proof_bytes_zero_alloc(&near_a_bytes, &shape10, KECCAK_HASH_BYTES).unwrap();
+    assert!(near_a_off.decode_alloc_bytes <= MAX_DECODE_ALLOC_BYTES);
+    assert!(near_a_off.decode_alloc_bytes + KECCAK_HASH_BYTES > MAX_DECODE_ALLOC_BYTES);
+    assert_eq!(verify_syscall(&near_a_bytes, &s10).unwrap_err().error_code(), 4);
+    let vm_near_a = run_in_litesvm(
+        &aten_bytes,
+        &near_a_bytes,
+        &[10],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(
+        &vm_near_a,
+        4,
+        "at-budget padded FRI hash-witness proof inside 256 KiB heap",
+    );
+    let heap_a = vm_near_a
+        .logs
+        .iter()
+        .find(|l| l.contains("aten heap:"))
+        .cloned()
+        .unwrap_or_default();
+    println!(
+        "  [at-budget FRI hash-witness (alloc={} / {}, bytes={})] vm=Custom(4) cu={} {heap_a}",
+        near_a_off.decode_alloc_bytes,
+        MAX_DECODE_ALLOC_BYTES,
+        near_a_bytes.len(),
+        vm_near_a.compute_units
+    );
+
+    // 3. Padded-witness proof right under MAX_DECODE_ALLOC_BYTES maximizing FRI value witnesses
+    //    first (16 B steps), then FRI hash witnesses, returns Custom(4), not OOM.
+    let mut near_d = base;
+    let mut rem_bytes = MAX_DECODE_ALLOC_BYTES - base_alloc;
+    let add_f = (rem_bytes / 16).min(70 - near_d.0.fri_proof.first_layer.fri_witness.len());
+    near_d
+        .0
+        .fri_proof
+        .first_layer
+        .fri_witness
+        .extend(vec![SecureField::from_u32_unchecked(1, 0, 0, 0); add_f]);
+    rem_bytes -= add_f * 16;
+    for layer in &mut near_d.0.fri_proof.inner_layers {
+        let add_i = (rem_bytes / 16).min(70 - layer.fri_witness.len());
+        layer
+            .fri_witness
+            .extend(vec![SecureField::from_u32_unchecked(1, 0, 0, 0); add_i]);
+        rem_bytes -= add_i * 16;
+    }
+    let mut rh = rem_bytes / KECCAK_HASH_BYTES;
+    let add_first_d = rh
+        .min(max_first - near_d.0.fri_proof.first_layer.decommitment.hash_witness.len());
+    near_d
+        .0
+        .fri_proof
+        .first_layer
+        .decommitment
+        .hash_witness
+        .extend(vec![Keccak256Hash([0; 32]); add_first_d]);
+    rh -= add_first_d;
+    for (i, layer) in near_d.0.fri_proof.inner_layers.iter_mut().enumerate() {
+        let max_h = 70 * 2 * (11 - (i + 1));
+        let add = rh.min(max_h - layer.decommitment.hash_witness.len());
+        layer
+            .decommitment
+            .hash_witness
+            .extend(vec![Keccak256Hash([0; 32]); add]);
+        rh -= add;
+    }
+    let near_d_bytes = serialize_fixint(&near_d);
+    let near_d_off =
+        validate_proof_bytes_zero_alloc(&near_d_bytes, &shape10, KECCAK_HASH_BYTES).unwrap();
+    assert!(near_d_off.decode_alloc_bytes <= MAX_DECODE_ALLOC_BYTES);
+    assert!(near_d_off.decode_alloc_bytes + KECCAK_HASH_BYTES > MAX_DECODE_ALLOC_BYTES);
+    assert_eq!(verify_syscall(&near_d_bytes, &s10).unwrap_err().error_code(), 4);
+    let vm_near_d = run_in_litesvm(
+        &aten_bytes,
+        &near_d_bytes,
+        &[10],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(
+        &vm_near_d,
+        4,
+        "at-budget padded FRI val+hash witness proof inside 256 KiB heap",
+    );
+    let heap_d = vm_near_d
+        .logs
+        .iter()
+        .find(|l| l.contains("aten heap:"))
+        .cloned()
+        .unwrap_or_default();
+    println!(
+        "  [at-budget FRI val+hash witness (alloc={} / {}, bytes={})] vm=Custom(4) cu={} {heap_d}",
+        near_d_off.decode_alloc_bytes,
+        MAX_DECODE_ALLOC_BYTES,
+        near_d_bytes.len(),
+        vm_near_d.compute_units
+    );
+}
+
+/// Re-review E2 finding 2: `aten-profile` must run the zero-allocation walk BEFORE raw
+/// bincode deserialization, so Astra's 12,000-column case returns `Custom(7)` and the
+/// 346,908-byte combined-witness case returns `Custom(16)` without exhausting the heap.
+#[test]
+fn vm_profile_rejects_malformed_before_raw_decode() {
+    let profile_bytes = load_so(profile_so_path(), "ATEN_PROFILE_SO");
+
+    // 1. Astra's 12,000-column case on `wide_fib_cairo_log5` (`[3, 5]`) -> Custom(7).
+    let valid5 = load_fixture("wide_fib_cairo_log5.bincode");
+    let s5 = WideFibonacciStatement::new(5).unwrap();
+    let shape5 = ProofShape::for_default(&s5).unwrap();
+    let mut astra_12000 = Vec::with_capacity(valid5.len() + 12_000 * 8);
+    astra_12000.extend_from_slice(&valid5[..152]);
+    astra_12000.extend_from_slice(&12_000u64.to_le_bytes());
+    astra_12000.resize(astra_12000.len() + 12_000 * 8, 0u8);
+    astra_12000.extend_from_slice(&valid5[160..]);
+    assert_eq!(astra_12000.len(), 119_788);
+
+    let native_err5 = profile_phases::<SolanaKeccak256MerkleChannel, _>(
+        &astra_12000,
+        &s5,
+        &shape5,
+        |_| {},
+    )
+    .expect_err("native profile_phases must reject Astra 12,000-col case");
+    assert_eq!(native_err5.error_code(), 7);
+
+    let vm_r5 = run_in_litesvm(
+        &profile_bytes,
+        &astra_12000,
+        &[3, 5],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(
+        &vm_r5,
+        7,
+        "aten_profile Astra 12,000-col case before raw bincode",
+    );
+    println!(
+        "  [aten_profile Astra 12,000-col case] native=Custom(7) vm=Custom(7) cu={}",
+        vm_r5.compute_units
+    );
+
+    // 2. Astra's 346,908-byte combined-witness case on `wide_fib_cairo_defaults` (`[3, 10]`) -> Custom(16).
+    let valid10 = load_fixture("wide_fib_cairo_defaults.bincode");
+    let s10 = WideFibonacciStatement::new(10).unwrap();
+    let shape10 = ProofShape::for_default(&s10).unwrap();
+    let mut astra_comb = decode_checked::<Keccak256MerkleHasher>(&valid10, &shape10).unwrap();
+    astra_comb.0.fri_proof.first_layer.decommitment.hash_witness =
+        vec![Keccak256Hash([0; 32]); 1540];
+    for (i, layer) in astra_comb.0.fri_proof.inner_layers.iter_mut().enumerate() {
+        layer.decommitment.hash_witness = vec![Keccak256Hash([0; 32]); 140 * (10 - i)];
+    }
+    let astra_comb_bytes = serialize_fixint(&astra_comb);
+
+    let native_err10 = profile_phases::<SolanaKeccak256MerkleChannel, _>(
+        &astra_comb_bytes,
+        &s10,
+        &shape10,
+        |_| {},
+    )
+    .expect_err("native profile_phases must reject Astra combined-witness case");
+    assert_eq!(native_err10.error_code(), 16);
+
+    let vm_r10 = run_in_litesvm(
+        &profile_bytes,
+        &astra_comb_bytes,
+        &[3, 10],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(
+        &vm_r10,
+        16,
+        "aten_profile Astra combined-witness case before raw bincode",
+    );
+    println!(
+        "  [aten_profile Astra combined-witness case] native=Custom(16) vm=Custom(16) cu={}",
+        vm_r10.compute_units
     );
 }
