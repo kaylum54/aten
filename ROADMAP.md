@@ -14,7 +14,7 @@ Scope: the generic S-two verifier. No Cairo yet.
 |---|---|---|---|
 | 0.1 Spike | Build the upstream `stwo` verifier for SBF and verify a proof inside the Solana VM. | A written result: use upstream as is, with patches, or port. | Done. Upstream builds unpatched. See the measurements below. |
 | 0.2 Sound core | One implementation of the verification rules: the proof is bound to its statement and configuration, every malformed input is rejected with an ordinary error, and a verdict exists only after the full verification. | Every class in the rejection corpus's gap list is rejected, and no upstream panic is reachable. | In progress. |
-| 0.3 Proof upload | Chunked upload of a proof into a buffer account, bound to its uploader and to a hash of the full proof. | Upload tests pass, including out-of-order, repeated and truncated chunks. | |
+| 0.3 Proof upload | Chunked upload of a proof into a buffer account, bound to its uploader and to a hash of the full proof. | Upload tests pass, including out-of-order, repeated and truncated chunks. | The buffer rules are merged as a pure library (`crates/aten-buffer`) with a model test and a mutation check. Wiring into the program comes after 0.2. |
 | 0.4 Split verification | A resumable state machine that verifies one proof across several transactions, and a proof format that needs no full decode. | Any interleaving of steps reaches the same verdict as the native verifier. | |
 | 0.5 Devnet | Deploy to devnet and verify a proof end to end. | Transaction signatures and compute units recorded in the repo. | |
 

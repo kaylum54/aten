@@ -118,6 +118,6 @@ jobs:
       - if: steps.has.outputs.yes
         name: Proof buffer tests
         run: bash scripts/ci-buffer.sh
-      - if: steps.has.outputs.yes && github.event.inputs.bite == 'true'
+      - if: steps.has.outputs.yes
         name: Proof buffer mutation check
         run: test -f scripts/bite-buffer.sh && bash scripts/bite-buffer.sh
