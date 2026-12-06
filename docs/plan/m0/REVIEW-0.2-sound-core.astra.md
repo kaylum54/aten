@@ -44,3 +44,25 @@ Reviewed `t3/s-two-vm-spike`, `4ad21e3..f3a33c7`, including both fix commits. No
 **Walker audit:** against upstream `303c0167`, no unchecked length prefix, field-start disagreement, or reachable 32-/64-bit `usize` overflow was found for the sealed configurations and concrete Keccak hash types. Nested vector prefixes are checked before allocation; casts follow bounds, cursor arithmetic is checked, and shifts use pinned parameters. Returned offsets correctly identify region starts, including vector prefixes; independent fixture parsing reached exact EOF. However, [decode.rs:371](../../../crates/aten-verifier/src/decode.rs:371) assumes `size_of::<H::Hash>()` equals its serialized width: this conclusion does not extend to arbitrary public generic hash implementations. As the sole D5 boundary, the walker still lacks allocation-budget protection.
 
 **UNVERIFIED:** runtime reproductions, compile-fail execution and recorded mutation results were not rerun. Confirm the reported failures with capped host/VM tests; ordinary-error rejection remains incomplete.
+
+
+# Re-review E3: the second fix round (GPT Astra, read-only)
+
+Reviewed on 6 December 2026 by source inspection only, `f3a33c7..b33c6e3`. Item 1 (the heap bound of the whole verifier is measured, not proved) and item 5 (the budget also limits native verification) are accepted limits of the one-transaction path, recorded in `DECISIONS.md` D7.
+
+Reviewed `t3/s-two-vm-spike`, `f3a33c7..b33c6e3`. No files changed; checkout stayed on `main`. References use `b33c6e3` line numbers.
+
+1. **Allocation budget: partly fixed.** [decode.rs:82](../../../crates/aten-verifier/src/decode.rs:82) uses checked multiplication/addition and accounts for every decoded vector, including nested `Vec` headers and FRI-layer structures. The pinned serde implementation preallocates these bounded lengths exactly. The E2 combined-witness case is rejected before deserialization.
+   **The whole-verifier heap bound remains UNVERIFIED.** [decode.rs:33](../../../crates/aten-verifier/src/decode.rs:33) extrapolates from one statement/transcript. Upstream allocates query-dependent rows/maps, a depth-dependent FRI-verifier vector, and copies variable-length witnesses; allocator padding and fragmentation also sit outside the sum. The measured `+106,072` is not established as an input-independent upper bound. I did **not** establish an under-budget OOM reproducer.
+
+2. **Profiler ordering: fixed.** [profile.rs:86](../../../programs/aten-profile/src/profile.rs:86) completes the walk before raw bincode at line 90. Both E2 allocation reproducers now encounter validation first.
+
+3. **Count-checker indexing: fixed.** [lib.rs:196](../../../crates/aten-verifier/src/lib.rs:196) validates commitment count before slicing/indexing and validates queried-tree count. Clearing commitments returns `CommitmentCountMismatch`; the reported E2 panic is closed.
+
+4. **Keccak constraint: fixed.** [decode.rs:469](../../../crates/aten-verifier/src/decode.rs:469) requires `Hash = Keccak256Hash`; [line 51](../../../crates/aten-verifier/src/decode.rs:51) asserts hash width and concrete container sizes. Callers use the fixed wire width.
+
+5. **Severity 2, new native-verification regression.** [decode.rs:100](../../../crates/aten-verifier/src/decode.rs:100) applies the SBF budget unconditionally, including host `verify`.
+   **Steps:** generate a valid default-configuration size-15 proof and call native `verify` with `WideFibonacciStatement::new(15)`.
+   **Expected:** full verification for this accepted statement size. **Actual:** valid proofs exceeding the cap return `AllocBudgetExceeded`; the builder records such a proof in [NOTES-0.2.md:116](../../../docs/plan/m0/NOTES-0.2.md:116). The API still advertises sizes through 20. The SBF restriction is documented, but it also removes native support.
+
+Skipped builds, tests and runtime reproductions. Heap safety across admitted shapes and the recorded valid-proof measurements remain **UNVERIFIED**; check with capped VM shape sweeps and native verification of the size-15 fixture.
