@@ -28,6 +28,8 @@ The maintainer (Kay) is the human and owns deployments, keys, mainnet, public po
 - Run WSL commands by piping a script on stdin: `cat script.sh | wsl -d Ubuntu -- bash -l -s`. Reach the checkout through `/mnt/c/...`.
 - Set `CARGO_TARGET_DIR` to a folder inside WSL's own filesystem (for example `~/.cache/aten/target-<branch>`). Builds on `/mnt/c` are slow.
 - WSL has 4 GB of memory. Build with `-j 2`. Run one heavy build at a time: wrap it in `flock -w 7200 ~/.cache/aten/build.lock`.
+- Put a memory cap in front of every test and fuzz run: `prlimit --as=1800000000 --`. A test that passes 3 GB hangs the whole WSL VM and kills every other builder's work (it happened on 6 December). Tests over large corpora must stream: check one item, keep its verdict, drop its bytes.
+- Commit work in progress before any heavy command.
 - Each new test must be shown to bite. Break the code it guards, record the failing output in your notes file, then restore the code.
 
 ## Reports
