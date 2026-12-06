@@ -14,7 +14,21 @@ Gate totals, copied from the `GATE` lines of the log. No `GATE FAILURE` line app
 | `flips-small` | 46,560 | 0 | 0 |
 | `flips-cairo-log5` (one bit per byte) | 23,788 | 0 | 0 |
 
-`CRASH REPRODUCERS: 0`. The one-bit-per-byte run on `wide_fib_cairo_log5` took 7.2 s, so this commit makes it exhaustive (190,304 flips). Its expected file is a placeholder again until the next log.
+`CRASH REPRODUCERS: 0`. The one-bit-per-byte run on `wide_fib_cairo_log5` took 7.2 s, so the next commit made it exhaustive (190,304 flips).
+
+## Result of the second run
+
+CI run 47684769381 on merge commit `64da204` (the sound core with the main builder's second fix round: allocation budget, error code 16; log `gate-64da204.log`). `named`, `corpus`, `coverage` and `flips-small` passed with their class tables unchanged: the fix round moved no count, and no mutant is rejected with code 16. The exhaustive `wide_fib_cairo_log5` flips ran for the first time, in 87.8 s. No `GATE FAILURE` line appears.
+
+| Test | Mutants | Sound-core gate failures | Sound core n/a |
+|---|---:|---:|---:|
+| `named` | 12 | 0 | 5 |
+| `corpus` | 10,525 | 0 | 27 |
+| `coverage` | 2,585 | 0 | 18 |
+| `flips-small` | 46,560 | 0 | 0 |
+| `flips-cairo-log5` (exhaustive) | 190,304 | 0 | 0 |
+
+Its class table is now `testkit/tests/expected/flips-cairo-log5.md`, copied from this log; the mutant column sums to 190,304. Raw upstream accepts the 256 `config` flips and panics on 419 (26 at `core/poly/line.rs:147`, 1 at `core/fields/m31.rs:82`, 392 at `:98`); the sound core rejects all 190,304 with an ordinary error.
 
 ## What changed
 
@@ -76,7 +90,7 @@ The gate cannot see a broken upstream PoW check, because the sound core does not
 
 ## Tables
 
-The full class tables are `testkit/tests/expected/{named,corpus,coverage,flips-small}.md`, copied from the log line for line; each fixture's mutant column sums to the total the log printed for it. Below: the summary by group for every test and fixture, the `named` and `flips-small` class tables, and the one-bit-per-byte `flips-cairo-log5` class table, whose expected file this commit replaces.
+The full class tables are `testkit/tests/expected/*.md`, copied from the logs line for line; each fixture's mutant column sums to the total the log printed for it. Below: the summary by group for every test and fixture, the `named` and `flips-small` class tables, the one-bit-per-byte `flips-cairo-log5` class table from the first run, and the exhaustive one from the second.
 
 #### named: wide_fib_small by group
 
@@ -194,3 +208,20 @@ The full class tables are `testkit/tests/expected/{named,corpus,coverage,flips-s
 | flip:[oods_proof_of_work] | 8 | 0 | 0 | OodsProofOfWork x8 | 4 Verify(OodsProofOfWork) x8 |
 | flip:[queried_values] | 19040 | 0 | 0 | Decode(Io(Kind(UnexpectedEof))) x896; Merkle(RootMismatch) x18144 | 10 PreprocessedNotEmpty x8; 13 QueryDependentLengthExceeded x757; 14 NonCanonicalFieldElement x2268; 4 Verify(Merkle(RootMismatch)) x15876; 9 QueriedValuesShapeMismatch x131 |
 | flip:[sampled_values] | 2624 | 0 | 197 | Decode(Io(Kind(UnexpectedEof))) x896; OodsNotMatching x1531; panicked at core/fields/m31.rs:82 x1; panicked at core/fields/m31.rs:98 x196 | 14 NonCanonicalFieldElement x216; 4 Verify(Fri(ProofOfWork)) x1512; 7 SampledValuesShapeMismatch x896 |
+
+#### flips-cairo-log5: wide_fib_cairo_log5 (190304 mutants, exhaustive, run 47684769381)
+
+| class | mutants | raw accepted | raw panicked | raw rejected by | sound core |
+|---|---:|---:|---:|---|---|
+| flip:[commitments] | 832 | 0 | 0 | Decode(Io(Kind(UnexpectedEof))) x64; OodsProofOfWork x768 | 3 CommitmentCountMismatch x64; 4 Verify(OodsProofOfWork) x768 |
+| flip:[config] | 256 | 256 | 0 | - | 2 ConfigMismatch x256 |
+| flip:[decommitments] | 10496 | 0 | 0 | Decode(Io(Kind(UnexpectedEof))) x256; Merkle(RootMismatch) x10240 | 10 PreprocessedNotEmpty x64; 13 QueryDependentLengthExceeded x118; 4 Verify(Merkle(RootMismatch)) x10240; 8 DecommitmentShapeMismatch x64; 9 QueriedValuesShapeMismatch x10 |
+| flip:[fri.first_layer.commitment] | 256 | 0 | 0 | Fri(ProofOfWork) x256 | 4 Verify(Fri(ProofOfWork)) x256 |
+| flip:[fri.first_layer.decommitment] | 576 | 0 | 0 | Decode(Io(Kind(UnexpectedEof))) x64; Fri(FirstLayerCommitmentInvalid) x512 | 1 Decode(SizeLimit) x6; 11 FriInnerLayerCountMismatch x4; 13 QueryDependentLengthExceeded x54; 4 Verify(Fri(FirstLayerCommitmentInvalid)) x512 |
+| flip:[fri.first_layer.fri_witness] | 2368 | 0 | 0 | Decode(Io(Kind(UnexpectedEof))) x64; Fri(FirstLayerCommitmentInvalid) x2304 | 1 Decode(SizeLimit) x1; 13 QueryDependentLengthExceeded x60; 14 NonCanonicalFieldElement x75; 4 Verify(Fri(FirstLayerCommitmentInvalid)) x2232 |
+| flip:[fri.inner_layers] | 1856 | 0 | 0 | Decode(Custom()) x1; Decode(Io(Kind(UnexpectedEof))) x575; Fri(InnerLayerCommitmentInvalid) x256; Fri(ProofOfWork) x1024 | 1 Decode(SizeLimit) x45; 11 FriInnerLayerCountMismatch x64; 13 QueryDependentLengthExceeded x454; 14 NonCanonicalFieldElement x21; 4 Verify(Fri(InnerLayerCommitmentInvalid)) x248; 4 Verify(Fri(ProofOfWork)) x1024 |
+| flip:[fri.last_layer_poly] | 224 | 0 | 26 | Decode(Custom()) x1; Decode(Io(Kind(UnexpectedEof))) x63; Fri(LastLayerDegreeInvalid) x6; Fri(ProofOfWork) x128; panicked at core/poly/line.rs:147 x26 | 12 LastLayerPolyShapeMismatch x96; 14 NonCanonicalFieldElement x4; 4 Verify(Fri(ProofOfWork)) x124 |
+| flip:[fri.proof_of_work] | 64 | 0 | 0 | Fri(ProofOfWork) x64 | 4 Verify(Fri(ProofOfWork)) x64 |
+| flip:[oods_proof_of_work] | 64 | 0 | 0 | OodsProofOfWork x64 | 4 Verify(OodsProofOfWork) x64 |
+| flip:[queried_values] | 152320 | 0 | 0 | Decode(Io(Kind(UnexpectedEof))) x7168; Merkle(RootMismatch) x145152 | 10 PreprocessedNotEmpty x64; 13 QueryDependentLengthExceeded x6270; 14 NonCanonicalFieldElement x4536; 4 Verify(Merkle(RootMismatch)) x140616; 9 QueriedValuesShapeMismatch x834 |
+| flip:[sampled_values] | 20992 | 0 | 393 | Decode(Io(Kind(UnexpectedEof))) x7168; OodsNotMatching x13431; panicked at core/fields/m31.rs:82 x1; panicked at core/fields/m31.rs:98 x392 | 14 NonCanonicalFieldElement x432; 4 Verify(Fri(ProofOfWork)) x13392; 7 SampledValuesShapeMismatch x7168 |
