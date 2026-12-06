@@ -1,6 +1,7 @@
 extern crate alloc;
 
 pub mod config;
+pub mod decode;
 pub mod statement;
 pub mod syscall_keccak;
 pub mod transcript;
@@ -8,6 +9,7 @@ pub mod transcript;
 pub use config::{MIN_PRODUCTION_SECURITY_BITS, SECURITY_CAIRO_DEFAULT, SecurityConfig, config_id};
 #[cfg(any(test, feature = "test-params"))]
 pub use config::SECURITY_TEST_SMALL;
+pub use decode::decode_checked;
 pub use statement::{
     FIB_SEQUENCE_LENGTH, ProofShape, Statement, WIDE_FIB_MAX_LOG_N_ROWS, WIDE_FIB_MIN_LOG_N_ROWS,
     WideFibonacciComponent, WideFibonacciEval, WideFibonacciStatement,
@@ -70,12 +72,32 @@ impl StatementConfig {
 pub enum VerifierError {
     #[error("invalid statement parameters")]
     InvalidStatement,
+    #[error("proof length {len} exceeds maximum allowed {max} bytes")]
+    ProofTooLarge { len: usize, max: usize },
     #[error("failed to decode proof bytes: {0}")]
     Decode(#[from] bincode::Error),
-    #[error("proof config does not match expected statement config")]
+    #[error("proof config does not match pinned configuration")]
     ConfigMismatch,
-    #[error("unexpected number of commitment trees: expected 3, got {0}")]
-    UnexpectedCommitmentCount(usize),
+    #[error("unexpected commitment root count: expected {expected}, got {actual}")]
+    CommitmentCountMismatch { expected: usize, actual: usize },
+    #[error("sampled values shape does not match statement")]
+    SampledValuesShapeMismatch,
+    #[error("decommitments shape does not match statement")]
+    DecommitmentShapeMismatch,
+    #[error("queried values shape does not match statement")]
+    QueriedValuesShapeMismatch,
+    #[error("empty preprocessed tree must have empty queried values and witness")]
+    PreprocessedNotEmpty,
+    #[error("unexpected FRI inner layer count: expected {expected}, got {actual}")]
+    FriInnerLayerCountMismatch { expected: usize, actual: usize },
+    #[error("FRI last-layer polynomial length or log_size does not match configuration")]
+    LastLayerPolyShapeMismatch,
+    #[error("query-dependent vector length exceeds bound for n_queries")]
+    QueryDependentLengthExceeded,
+    #[error("non-canonical M31 field element (>= 2^31 - 1)")]
+    NonCanonicalFieldElement,
+    #[error("queried values count {actual} does not match sampled query count {expected}")]
+    QueriedValuesCountMismatch { expected: usize, actual: usize },
     #[error("stwo verification failed: {0}")]
     Verify(#[from] VerificationError),
 }
@@ -110,7 +132,10 @@ where
         return Err(VerifierError::ConfigMismatch);
     }
     if proof.commitments.len() != 3 {
-        return Err(VerifierError::UnexpectedCommitmentCount(proof.commitments.len()));
+        return Err(VerifierError::CommitmentCountMismatch {
+            expected: 3,
+            actual: proof.commitments.len(),
+        });
     }
 
     let component = WideFibonacciComponent::<FIB_SEQUENCE_LENGTH>::new(

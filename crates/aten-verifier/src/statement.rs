@@ -28,29 +28,60 @@ pub const WIDE_FIB_MIN_LOG_N_ROWS: u32 = 4;
 pub const WIDE_FIB_MAX_LOG_N_ROWS: u32 = 20;
 
 /// Exact structural shape of a `StarkProof` fixed by a statement and security configuration.
+///
+/// Fields are private to prevent callers from constructing a shape with a
+/// weakened configuration; obtain one via `ProofShape::for_default` (or
+/// `ProofShape::for_test_small` under `test-params`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProofShape {
-    pub pcs_config: PcsConfig,
+    pub(crate) pcs_config: PcsConfig,
     /// Expected number of commitment trees (preprocessed + trace + composition).
-    pub n_trees: usize,
+    pub(crate) n_trees: usize,
     /// Expected mask sample counts: `sampled_values_lens[tree][col]`.
-    pub sampled_values_lens: Vec<Vec<usize>>,
+    pub(crate) sampled_values_lens: Vec<Vec<usize>>,
     /// Expected column counts in `queried_values[tree]`.
-    pub queried_column_counts: Vec<usize>,
+    pub(crate) queried_column_counts: Vec<usize>,
     /// True when tree 0 (preprocessed) has height 0 and 0 columns (so both
     /// `queried_values[0]` and `decommitments[0].hash_witness` must be empty).
-    pub preprocessed_empty: bool,
+    pub(crate) preprocessed_empty: bool,
     /// Expected number of FRI inner layers.
-    pub n_fri_inner_layers: usize,
+    pub(crate) n_fri_inner_layers: usize,
     /// Expected `log_size` of `fri_proof.last_layer_poly`.
-    pub last_layer_log_size: u32,
+    pub(crate) last_layer_log_size: u32,
     /// Expected number of coefficients in `fri_proof.last_layer_poly`.
-    pub last_layer_len: usize,
+    pub(crate) last_layer_len: usize,
     /// Maximum proof byte length allowed for this statement and configuration.
-    pub max_proof_bytes: usize,
+    pub(crate) max_proof_bytes: usize,
 }
 
 impl ProofShape {
+    /// Compute the exact proof shape for `statement` under `SECURITY_CAIRO_DEFAULT`.
+    pub fn for_default<S: Statement>(statement: &S) -> Result<Self, VerifierError> {
+        Self::for_statement(statement, &SECURITY_CAIRO_DEFAULT)
+    }
+
+    /// Compute the exact proof shape for `statement` under `SECURITY_TEST_SMALL`.
+    #[cfg(any(test, feature = "test-params"))]
+    pub fn for_test_small<S: Statement>(statement: &S) -> Result<Self, VerifierError> {
+        Self::for_statement(statement, &SECURITY_TEST_SMALL)
+    }
+
+    pub const fn pcs_config(&self) -> PcsConfig {
+        self.pcs_config
+    }
+
+    pub const fn n_trees(&self) -> usize {
+        self.n_trees
+    }
+
+    pub const fn n_fri_inner_layers(&self) -> usize {
+        self.n_fri_inner_layers
+    }
+
+    pub const fn max_proof_bytes(&self) -> usize {
+        self.max_proof_bytes
+    }
+
     /// Compute the exact proof shape for `statement` under `security`.
     pub(crate) fn for_statement<S: Statement>(
         statement: &S,
