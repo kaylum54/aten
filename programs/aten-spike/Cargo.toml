@@ -1,0 +1,22 @@
+[package]
+name = "aten-spike"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = ["custom-heap"]
+custom-heap = []
+custom-panic = []
+
+[dependencies]
+aten-verifier = { path = "../../crates/aten-verifier" }
+solana-account-info = "3.1.1"
+solana-msg = "3.1.0"
+solana-program-entrypoint = "3.1.1"
+solana-program-error = "3.0.1"
+solana-pubkey = "3.0.0"
+tracing = { version = "0.1", default-features = false, features = ["max_level_off", "release_max_level_off"] }

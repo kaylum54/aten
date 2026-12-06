@@ -1,0 +1,257 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use itertools::Itertools;
+use num_traits::{One, Zero};
+use serde::Serialize;
+use stwo::core::air::Component;
+use stwo::core::channel::Keccak256Channel;
+use stwo::core::fields::m31::BaseField;
+use stwo::core::fields::qm31::SecureField;
+use stwo::core::fri::FriParams;
+use stwo::core::pcs::{CommitmentSchemeVerifier, PcsConfig};
+use stwo::core::poly::circle::CanonicCoset;
+use stwo::core::proof_of_work::OODS_POW_BITS;
+use stwo::core::vcs_lifted::keccak256_merkle::Keccak256MerkleChannel;
+use stwo::core::verifier::verify;
+use stwo::prover::backend::simd::SimdBackend;
+use stwo::prover::poly::circle::PolyOps;
+use stwo::prover::{CommitmentSchemeProver, prove};
+use stwo_constraint_framework::TraceLocationAllocator;
+use stwo_examples::wide_fibonacci::{
+    FibInput, WideFibonacciComponent, WideFibonacciEval, generate_trace,
+};
+
+const FIB_SEQUENCE_LENGTH: usize = 100;
+
+#[derive(Debug, Serialize)]
+struct FixtureMetadata {
+    name: String,
+    upstream_repo: &'static str,
+    upstream_rev: &'static str,
+    channel: &'static str,
+    statement: &'static str,
+    fib_sequence_length: usize,
+    log_n_instances: u32,
+    oods_pow_bits: u32,
+    pow_bits: u32,
+    log_blowup_factor: u32,
+    log_last_layer_degree_bound: u32,
+    n_queries: usize,
+    fold_step: u32,
+    trace_lifting_log_size: u32,
+    preprocessed_lifting_log_size: u32,
+    security_bits: u32,
+    proof_file: String,
+    proof_bytes: usize,
+}
+
+fn generate_test_inputs(log_n_instances: u32) -> Vec<FibInput> {
+    (0..1 << log_n_instances)
+        .map(|i| FibInput {
+            a: BaseField::one(),
+            b: BaseField::from_u32_unchecked(i as u32),
+        })
+        .collect_vec()
+}
+
+struct Args {
+    name: String,
+    out_dir: PathBuf,
+    log_n_instances: u32,
+    fri_params: FriParams,
+}
+
+fn parse_args() -> Args {
+    let mut name = String::from("wide_fib_small");
+    let mut out_dir = PathBuf::from("tests/fixtures");
+    let mut log_n_instances: u32 = 4;
+    let mut fri_params = FriParams::test_params();
+
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--preset" => {
+                let preset = args.next().expect("missing value for --preset");
+                match preset.as_str() {
+                    "small" => {
+                        name = String::from("wide_fib_small");
+                        log_n_instances = 4;
+                        fri_params = FriParams::test_params();
+                    }
+                    "cairo-defaults" => {
+                        name = String::from("wide_fib_cairo_defaults");
+                        log_n_instances = 10;
+                        fri_params = FriParams::new(26, 0, 1, 70, 1);
+                    }
+                    other => panic!("unknown preset: {other} (expected 'small' or 'cairo-defaults')"),
+                }
+            }
+            "--name" => {
+                name = args.next().expect("missing value for --name");
+            }
+            "--out-dir" => {
+                out_dir = PathBuf::from(args.next().expect("missing value for --out-dir"));
+            }
+            "--log-n-instances" => {
+                log_n_instances = args
+                    .next()
+                    .expect("missing value for --log-n-instances")
+                    .parse()
+                    .expect("invalid u32 for --log-n-instances");
+            }
+            "--pow-bits" => {
+                fri_params.pow_bits = args
+                    .next()
+                    .expect("missing value for --pow-bits")
+                    .parse()
+                    .expect("invalid u32 for --pow-bits");
+            }
+            "--n-queries" => {
+                fri_params.n_queries = args
+                    .next()
+                    .expect("missing value for --n-queries")
+                    .parse()
+                    .expect("invalid usize for --n-queries");
+            }
+            "--log-blowup" => {
+                fri_params.log_blowup_factor = args
+                    .next()
+                    .expect("missing value for --log-blowup")
+                    .parse()
+                    .expect("invalid u32 for --log-blowup");
+            }
+            "--log-last-layer" => {
+                fri_params.log_last_layer_degree_bound = args
+                    .next()
+                    .expect("missing value for --log-last-layer")
+                    .parse()
+                    .expect("invalid u32 for --log-last-layer");
+            }
+            "--fold-step" => {
+                fri_params.fold_step = args
+                    .next()
+                    .expect("missing value for --fold-step")
+                    .parse()
+                    .expect("invalid u32 for --fold-step");
+            }
+            other => panic!("unknown argument: {other}"),
+        }
+    }
+
+    Args {
+        name,
+        out_dir,
+        log_n_instances,
+        fri_params,
+    }
+}
+
+fn main() {
+    let args = parse_args();
+    let config = PcsConfig {
+        fri_params: args.fri_params,
+        trace_lifting_log_size: args.log_n_instances + args.fri_params.log_blowup_factor,
+        // Preprocessed tree is empty, so it is not lifted.
+        preprocessed_lifting_log_size: 0,
+    };
+
+    let t0 = Instant::now();
+    let twiddles = SimdBackend::precompute_twiddles(
+        CanonicCoset::new(args.log_n_instances + 1 + config.fri_params.log_blowup_factor)
+            .circle_domain()
+            .half_coset,
+    );
+
+    // Setup protocol, matching upstream `test_wide_fib_prove_with_blake`.
+    let prover_channel = &mut Keccak256Channel::default();
+    let mut commitment_scheme =
+        CommitmentSchemeProver::<SimdBackend, Keccak256MerkleChannel>::new(config, &twiddles);
+
+    // Preprocessed trace (empty).
+    let mut tree_builder = commitment_scheme.tree_builder();
+    tree_builder.extend_evals(vec![]);
+    tree_builder.commit(prover_channel);
+
+    // Main trace.
+    let trace =
+        generate_trace::<FIB_SEQUENCE_LENGTH, _>(&generate_test_inputs(args.log_n_instances));
+    let mut tree_builder = commitment_scheme.tree_builder();
+    tree_builder.extend_evals(trace);
+    tree_builder.commit(prover_channel);
+
+    // Prove constraints.
+    let component = WideFibonacciComponent::new(
+        &mut TraceLocationAllocator::default(),
+        WideFibonacciEval::<FIB_SEQUENCE_LENGTH> {
+            log_n_rows: args.log_n_instances,
+        },
+        SecureField::zero(),
+    );
+
+    let proof = prove::<SimdBackend, Keccak256MerkleChannel>(
+        &[&component],
+        prover_channel,
+        commitment_scheme,
+    )
+    .expect("proving wide_fibonacci with Keccak256MerkleChannel failed");
+    let prove_elapsed = t0.elapsed();
+
+    // Serialize proof as bincode 1.x before verification consumes it.
+    let proof_bytes = bincode::serialize(&proof).expect("bincode serialization failed");
+
+    // Verify natively before writing.
+    let t_ver = Instant::now();
+    let decoded_proof = bincode::deserialize(&proof_bytes).expect("bincode deserialization failed");
+    let verifier_channel = &mut Keccak256Channel::default();
+    let verifier_scheme = &mut CommitmentSchemeVerifier::<Keccak256MerkleChannel>::new(config);
+    let sizes = component.trace_log_degree_bounds();
+    verifier_scheme.commit(proof.commitments[0], &sizes[0], verifier_channel);
+    verifier_scheme.commit(proof.commitments[1], &sizes[1], verifier_channel);
+    verify(&[&component], verifier_channel, verifier_scheme, decoded_proof)
+        .expect("native verification failed on freshly generated proof");
+    let verify_elapsed = t_ver.elapsed();
+
+    fs::create_dir_all(&args.out_dir).expect("failed to create output directory");
+    let proof_file_name = format!("{}.bincode", args.name);
+    let meta_file_name = format!("{}.json", args.name);
+    let proof_path = args.out_dir.join(&proof_file_name);
+    let meta_path = args.out_dir.join(&meta_file_name);
+
+    fs::write(&proof_path, &proof_bytes).expect("failed to write proof file");
+
+    let metadata = FixtureMetadata {
+        name: args.name.clone(),
+        upstream_repo: "https://github.com/starkware-libs/proving",
+        upstream_rev: "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28",
+        channel: "Keccak256MerkleChannel",
+        statement: "WideFibonacci<100>",
+        fib_sequence_length: FIB_SEQUENCE_LENGTH,
+        log_n_instances: args.log_n_instances,
+        oods_pow_bits: OODS_POW_BITS,
+        pow_bits: args.fri_params.pow_bits,
+        log_blowup_factor: args.fri_params.log_blowup_factor,
+        log_last_layer_degree_bound: args.fri_params.log_last_layer_degree_bound,
+        n_queries: args.fri_params.n_queries,
+        fold_step: args.fri_params.fold_step,
+        trace_lifting_log_size: config.trace_lifting_log_size,
+        preprocessed_lifting_log_size: config.preprocessed_lifting_log_size,
+        security_bits: args.fri_params.security_bits(),
+        proof_file: proof_file_name,
+        proof_bytes: proof_bytes.len(),
+    };
+    let meta_json = serde_json::to_string_pretty(&metadata).expect("json serialization failed");
+    fs::write(&meta_path, format!("{meta_json}\n")).expect("failed to write metadata file");
+
+    println!(
+        "Generated {} ({} bytes, security_bits={}) in {:.2?} (native verify: {:.2?})",
+        proof_path.display(),
+        proof_bytes.len(),
+        metadata.security_bits,
+        prove_elapsed,
+        verify_elapsed,
+    );
+    println!("Wrote metadata to {}", meta_path.display());
+}
