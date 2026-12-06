@@ -28,3 +28,23 @@ A verdict records: the hash of the proof bytes, an identifier of the statement (
 ## D3. Memory
 
 WSL has 4 GB. Tests run under `prlimit --as=1800000000`. Corpus tests stream. See `AGENTS.md`.
+
+## D4. Gate 0.1 result and the order of work (6 December 2026)
+
+Gate 0.1 is met. Upstream `stwo` at the pinned commit builds for SBF with no patches to `stwo` itself. CI run 47669533971 on a clean runner measured, for a `wide_fibonacci` proof under the Cairo prover's default parameters (70,076 bytes): 77,330,480 compute units with software Keccak, 10,986,106 with the `sol_keccak256` syscall, and a 192 KiB heap frame. Route: use upstream with the patches listed in `docs/UPSTREAM-PATCHES.md`.
+
+The order of work changes. The sound core comes before upload and split verification, because both reviews showed the spike verifier does not yet apply D1 and D2:
+
+- **0.2 Sound core.** One implementation in `crates/aten-verifier`, used by the program, the tests and the test kit.
+- **0.3 Proof upload.** Unchanged.
+- **0.4 Split verification.** Cuts through `fri_answers` (3.2M units) and `fri_decommit` (5.1M units), and replaces the bincode decode (1.1M units, most of the heap) with a format that needs no full decode.
+- **0.5 Devnet.**
+
+## D5. Shape of the sound core
+
+- `bind_transcript(channel, statement_id, config)`: mixes a domain tag, every field of the configuration and the 32-byte statement identifier into a fresh channel, in that order, before any commitment. Prover and verifier both call it. A proof made without it never verifies.
+- `decode_checked(bytes, shape)`: strict decode (no trailing bytes), every field element below the modulus, `config` equal to the program's constant, and every vector length equal to the value the statement and configuration fix. Where a length depends on the sampled query positions, it is bounded before verification and exact after sampling.
+- Security configuration: program constants with compile-time assertions (queries above zero, the pinned security level met). No caller-supplied configuration in the public API.
+- `verify(bytes, statement)` returns a verdict value holding the proof hash, the statement identifier and the configuration identifier. There is no other way to get a verdict.
+- No upstream panic is reachable on input that passed `decode_checked`. The corpus and both fuzz targets assert this.
+- Every byte of an accepted proof is covered by a check: flipping any single bit of a small fixture must be rejected (tested exhaustively on the small fixtures).
