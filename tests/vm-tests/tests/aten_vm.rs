@@ -7,13 +7,14 @@ use std::path::PathBuf;
 
 use aten_profile::ERR_PROFILE_ONLY;
 use aten_profile::profile::profile_phases;
+use aten_profile::split_profile::SplitStepCtx;
 use aten_verifier::syscall_keccak::{
     SolanaKeccak256Channel, SolanaKeccak256Hasher, SolanaKeccak256MerkleChannel,
 };
 use aten_verifier::{
-    KECCAK_HASH_BYTES, MAX_DECODE_ALLOC_BYTES, ProofShape, Verdict, VerifierError,
-    WideFibonacciStatement, decode_checked, validate_proof_bytes_zero_alloc, verify,
-    verify_syscall, verify_syscall_test_small, verify_test_small,
+    KECCAK_HASH_BYTES, MAX_DECODE_ALLOC_BYTES, ProofShape, Statement, Verdict, VerifierError,
+    WideFibonacciStatement, bind_transcript, decode_checked, validate_proof_bytes_zero_alloc,
+    verify, verify_syscall, verify_syscall_test_small, verify_test_small,
 };
 use bincode::Options;
 use litesvm::LiteSVM;
@@ -1732,5 +1733,740 @@ fn vm_profile_rejects_malformed_before_raw_decode() {
     println!(
         "  [aten_profile Astra combined-witness case] native=Custom(16) vm=Custom(16) cu={}",
         vm_r10.compute_units
+    );
+}
+
+// --- Step 0.4a split-step profiling harness (measurement only) ---
+
+fn run_in_litesvm_with_ctx(
+    program_bytes: &[u8],
+    proof_bytes: &[u8],
+    ctx_bytes: Option<&[u8]>,
+    ix_data: &[u8],
+    cu_limit: u64,
+    heap_bytes: u32,
+) -> VmRunOutcome {
+    let mut svm = LiteSVM::new();
+    let payer = Keypair::new();
+    let payer_addr = payer.pubkey();
+    svm.airdrop(&payer_addr, 10 * LAMPORTS_PER_SOL).unwrap();
+
+    let program_id = Address::new_unique();
+    svm.add_program(program_id, program_bytes)
+        .expect("add_program failed");
+
+    let proof_account_addr = Address::new_unique();
+    svm.set_account(
+        proof_account_addr,
+        Account {
+            lamports: LAMPORTS_PER_SOL,
+            data: proof_bytes.to_vec(),
+            owner: program_id,
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .expect("set_account proof failed");
+
+    let mut metas = vec![AccountMeta::new_readonly(proof_account_addr, false)];
+    if let Some(ctx) = ctx_bytes {
+        let ctx_addr = Address::new_unique();
+        svm.set_account(
+            ctx_addr,
+            Account {
+                lamports: LAMPORTS_PER_SOL,
+                data: ctx.to_vec(),
+                owner: program_id,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .expect("set_account ctx failed");
+        metas.push(AccountMeta::new_readonly(ctx_addr, false));
+    }
+
+    let use_custom_budget = cu_limit > 1_400_000;
+    if use_custom_budget {
+        let mut budget = ComputeBudget::new_with_defaults(false);
+        budget.compute_unit_limit = cu_limit;
+        budget.heap_size = heap_bytes;
+        svm = svm.with_compute_budget(budget);
+    }
+
+    let mut ixs = Vec::new();
+    if !use_custom_budget {
+        ixs.push(ComputeBudgetInstruction::set_compute_unit_limit(
+            cu_limit as u32,
+        ));
+        if heap_bytes > 32 * 1024 {
+            ixs.push(ComputeBudgetInstruction::request_heap_frame(heap_bytes));
+        }
+    }
+    ixs.push(Instruction {
+        program_id,
+        accounts: metas,
+        data: ix_data.to_vec(),
+    });
+
+    let tx = Transaction::new(
+        &[&payer],
+        Message::new(&ixs, Some(&payer_addr)),
+        svm.latest_blockhash(),
+    );
+
+    match svm.send_transaction(tx) {
+        Ok(meta) => VmRunOutcome {
+            succeeded: true,
+            compute_units: meta.compute_units_consumed,
+            err: None,
+            logs: meta.logs,
+        },
+        Err(failed) => VmRunOutcome {
+            succeeded: false,
+            compute_units: failed.meta.compute_units_consumed,
+            err: Some(failed.err),
+            logs: failed.meta.logs,
+        },
+    }
+}
+
+fn parse_heap_stats(logs: &[String]) -> Option<(usize, usize, usize, usize)> {
+    for l in logs {
+        if let Some(rest) = l.strip_prefix("Program log: aten-profile heap: ") {
+            let mut peak_bump = 0;
+            let mut peak_live = 0;
+            let mut total_alloc = 0;
+            let mut count = 0;
+            for tok in rest.split_whitespace() {
+                if let Some(v) = tok.strip_prefix("peak_bump=") {
+                    peak_bump = v.parse().ok()?;
+                } else if let Some(v) = tok.strip_prefix("peak_live=") {
+                    peak_live = v.parse().ok()?;
+                } else if let Some(v) = tok.strip_prefix("total_alloc=") {
+                    total_alloc = v.parse().ok()?;
+                } else if let Some(v) = tok.strip_prefix("count=") {
+                    count = v.parse().ok()?;
+                }
+            }
+            return Some((peak_bump, peak_live, total_alloc, count));
+        }
+    }
+    None
+}
+
+struct DetailedOffsets {
+    commitments: u32,
+    oods_pow: u32,
+    sampled_values: u32,
+    decommitments: [u32; 3],
+    queried_values: [u32; 3],
+    fri_first_layer: u32,
+    fri_inner_layers: Vec<u32>,
+    fri_last_layer_poly: u32,
+    fri_pow: u32,
+}
+
+fn scan_bincode_offsets(bytes: &[u8]) -> DetailedOffsets {
+    let mut pos = 32usize; // PcsConfig
+    let read_u64 = |p: &mut usize| -> usize {
+        let v = u64::from_le_bytes(bytes[*p..*p + 8].try_into().unwrap()) as usize;
+        *p += 8;
+        v
+    };
+    let commitments = pos as u32;
+    let n_comm = read_u64(&mut pos);
+    pos += n_comm * 32;
+
+    let oods_pow = pos as u32;
+    pos += 8;
+
+    let sampled_values = pos as u32;
+    let sv_trees = read_u64(&mut pos);
+    for _ in 0..sv_trees {
+        let sv_cols = read_u64(&mut pos);
+        for _ in 0..sv_cols {
+            let n_pts = read_u64(&mut pos);
+            pos += n_pts * 16;
+        }
+    }
+
+    let dc_trees = read_u64(&mut pos);
+    assert_eq!(dc_trees, 3);
+    let mut decommitments = [0u32; 3];
+    for t in 0..3 {
+        decommitments[t] = pos as u32;
+        let n_h = read_u64(&mut pos);
+        pos += n_h * 32;
+    }
+
+    let qv_trees = read_u64(&mut pos);
+    assert_eq!(qv_trees, 3);
+    let mut queried_values = [0u32; 3];
+    for t in 0..3 {
+        queried_values[t] = pos as u32;
+        let n_cols = read_u64(&mut pos);
+        for _ in 0..n_cols {
+            let n_vals = read_u64(&mut pos);
+            pos += n_vals * 4;
+        }
+    }
+
+    let fri_first_layer = pos as u32;
+    let fw0 = read_u64(&mut pos);
+    pos += fw0 * 16;
+    let hw0 = read_u64(&mut pos);
+    pos += hw0 * 32 + 32;
+
+    let n_inner = read_u64(&mut pos);
+    let mut fri_inner_layers = Vec::with_capacity(n_inner);
+    for _ in 0..n_inner {
+        fri_inner_layers.push(pos as u32);
+        let fw = read_u64(&mut pos);
+        pos += fw * 16;
+        let hw = read_u64(&mut pos);
+        pos += hw * 32 + 32;
+    }
+
+    let fri_last_layer_poly = pos as u32;
+    let n_coeffs = read_u64(&mut pos);
+    pos += n_coeffs * 16 + 4;
+
+    let fri_pow = pos as u32;
+    pos += 8;
+    assert_eq!(pos, bytes.len(), "offset scan must hit exact EOF");
+
+    DetailedOffsets {
+        commitments,
+        oods_pow,
+        sampled_values,
+        decommitments,
+        queried_values,
+        fri_first_layer,
+        fri_inner_layers,
+        fri_last_layer_poly,
+        fri_pow,
+    }
+}
+
+struct NativeSplitTrace {
+    random_coeff: SecureField,
+    oods_point: stwo::core::circle::CirclePoint<SecureField>,
+    quotient_coeff: SecureField,
+    fri_commit_digest: Keccak256Hash,
+    query_positions: Vec<usize>,
+    first_layer_queries: stwo::core::queries::Queries,
+    first_layer_evals: Vec<SecureField>,
+    inner_inputs: Vec<(stwo::core::queries::Queries, Vec<SecureField>)>,
+    last_layer_queries: stwo::core::queries::Queries,
+    last_layer_evals: Vec<SecureField>,
+}
+
+fn derive_native_split_trace(
+    valid_proof_bytes: &[u8],
+    statement: &WideFibonacciStatement,
+    shape: &ProofShape,
+) -> NativeSplitTrace {
+    use core::iter::zip;
+    use stwo::core::air::{Component, Components};
+    use stwo::core::circle::CirclePoint;
+    use stwo::core::fields::qm31::SECURE_EXTENSION_DEGREE;
+    use stwo::core::fri::{CirclePolyDegreeBound, FriVerifier};
+    use stwo::core::pcs::CommitmentSchemeVerifier;
+    use stwo::core::pcs::quotients::{PointSample, fri_answers};
+    use stwo::core::pcs::utils::TreeVec;
+    use stwo::core::proof_of_work::OODS_POW_BITS;
+    use stwo::core::verifier::COMPOSITION_LOG_SPLIT;
+
+    // Confirm valid proof passes full native syscall verifier.
+    verify_syscall(valid_proof_bytes, statement).expect("valid fixture must verify natively");
+
+    let proof: StarkProof<SolanaKeccak256Hasher> =
+        decode_checked(valid_proof_bytes, shape).expect("valid fixture must decode_checked");
+    let config = shape.pcs_config();
+    let statement_id = statement.id();
+    let component = statement.profile_component();
+    let sizes = statement.profile_trace_log_degree_bounds();
+
+    let mut channel = SolanaKeccak256Channel::default();
+    bind_transcript(&mut channel, statement_id, config);
+
+    let mut commitment_scheme =
+        CommitmentSchemeVerifier::<SolanaKeccak256MerkleChannel>::new(config);
+    for (commitment, col_sizes) in proof.commitments.0[..sizes.len()].iter().zip(sizes.0.iter()) {
+        commitment_scheme.commit(*commitment, col_sizes, &mut channel);
+    }
+    let components = Components {
+        components: vec![&component as &dyn Component],
+        n_preprocessed_columns: 0,
+    };
+    let split_composition_log_degree_bound =
+        components.composition_log_degree_bound() - COMPOSITION_LOG_SPLIT;
+    let lifting_log_size = config
+        .trace_lifting_log_size
+        .max(split_composition_log_degree_bound + config.fri_params.log_blowup_factor);
+    let max_log_degree_bound = lifting_log_size - config.fri_params.log_blowup_factor;
+
+    let random_coeff = channel.draw_secure_felt();
+    commitment_scheme.commit(
+        *proof.commitments.last().unwrap(),
+        &[max_log_degree_bound; 2 * SECURE_EXTENSION_DEGREE],
+        &mut channel,
+    );
+
+    assert!(channel.verify_pow_nonce(OODS_POW_BITS, proof.oods_proof_of_work));
+    channel.mix_u64(proof.oods_proof_of_work);
+    let oods_point = CirclePoint::<SecureField>::get_random_point(&mut channel);
+
+    let mut sample_points = components.mask_points(oods_point, max_log_degree_bound, false);
+    sample_points.push(vec![vec![oods_point]; 2 * SECURE_EXTENSION_DEGREE]);
+
+    let comp_eval = proof
+        .extract_composition_oods_eval(oods_point, max_log_degree_bound)
+        .unwrap();
+    assert_eq!(
+        comp_eval,
+        components.eval_composition_polynomial_at_point(
+            oods_point,
+            &proof.sampled_values,
+            random_coeff,
+            max_log_degree_bound,
+        )
+    );
+
+    let pcs_proof = proof.0;
+    channel.mix_felts(&pcs_proof.sampled_values.clone().flatten_cols());
+    let quotient_coeff = channel.draw_secure_felt();
+    let fri_commit_digest = channel.digest();
+
+    let bound = CirclePolyDegreeBound::new(max_log_degree_bound);
+    let mut fri_verifier = FriVerifier::<SolanaKeccak256MerkleChannel>::commit(
+        &mut channel,
+        config.fri_params,
+        pcs_proof.fri_proof,
+        bound,
+    )
+    .expect("FRI commit must succeed");
+    fri_verifier
+        .verify_proof_of_work(&mut channel)
+        .expect("FRI PoW must succeed");
+    let query_positions = fri_verifier.sample_query_positions(&mut channel);
+
+    let samples = sample_points
+        .zip_cols(pcs_proof.sampled_values)
+        .map_cols(|(pts, vals)| {
+            zip(pts, vals)
+                .map(|(point, value)| PointSample { point, value })
+                .collect::<Vec<_>>()
+        });
+    let column_log_sizes: TreeVec<Vec<u32>> = commitment_scheme
+        .trees
+        .as_ref()
+        .map(|tree| tree.column_log_sizes.clone());
+    let answers = fri_answers(
+        column_log_sizes,
+        samples,
+        quotient_coeff,
+        &query_positions,
+        pcs_proof.queried_values,
+        lifting_log_size,
+    )
+    .expect("fri_answers must succeed");
+
+    // Drive upstream vendored FRI layer code step by step in `FriVerifier::decommit` order.
+    let first_layer_queries = fri_verifier.queries.take().unwrap();
+    let first_layer_evals = answers.clone();
+    let sparse = fri_verifier
+        .first_layer
+        .verify(&first_layer_queries, answers)
+        .expect("first layer must verify");
+    let mut cur_queries = first_layer_queries.fold(fri_verifier.params.fold_step);
+    let mut cur_evals = sparse.fold_circle(
+        fri_verifier.first_layer.folding_alpha,
+        fri_verifier.first_layer.column_commitment_domain,
+        fri_verifier.params.fold_step,
+    );
+
+    let mut inner_inputs = Vec::with_capacity(fri_verifier.inner_layers.len());
+    for layer in &fri_verifier.inner_layers {
+        inner_inputs.push((cur_queries.clone(), cur_evals.clone()));
+        (cur_queries, cur_evals) = layer
+            .verify_and_fold(cur_queries, cur_evals)
+            .expect("inner layer must verify");
+    }
+    let last_layer_queries = cur_queries.clone();
+    let last_layer_evals = cur_evals.clone();
+    fri_verifier
+        .decommit_last_layer(cur_queries, cur_evals)
+        .expect("last layer must verify");
+
+    NativeSplitTrace {
+        random_coeff,
+        oods_point,
+        quotient_coeff,
+        fri_commit_digest,
+        query_positions,
+        first_layer_queries,
+        first_layer_evals,
+        inner_inputs,
+        last_layer_queries,
+        last_layer_evals,
+    }
+}
+
+fn make_ctx(
+    offsets: &DetailedOffsets,
+    trace: &NativeSplitTrace,
+    layer_queries: Option<&stwo::core::queries::Queries>,
+    layer_evals: Option<&[SecureField]>,
+) -> Vec<u8> {
+    let (lq_log, lq_pos, l_evals) = match (layer_queries, layer_evals) {
+        (Some(q), Some(e)) => (q.log_domain_size, q.positions.clone(), e.to_vec()),
+        _ => (0, Vec::new(), Vec::new()),
+    };
+    SplitStepCtx {
+        off_commitments: offsets.commitments,
+        off_oods_pow: offsets.oods_pow,
+        off_sampled_values: offsets.sampled_values,
+        off_decommitments: offsets.decommitments,
+        off_queried_values: offsets.queried_values,
+        off_fri_first_layer: offsets.fri_first_layer,
+        off_fri_inner_layers: offsets.fri_inner_layers.clone(),
+        off_fri_last_layer_poly: offsets.fri_last_layer_poly,
+        off_fri_pow: offsets.fri_pow,
+        random_coeff: trace.random_coeff,
+        oods_point: trace.oods_point,
+        quotient_coeff: trace.quotient_coeff,
+        fri_commit_digest: trace.fri_commit_digest,
+        query_positions: trace.query_positions.clone(),
+        layer_queries_log_domain_size: lq_log,
+        layer_queries_positions: lq_pos,
+        layer_evals: l_evals,
+    }
+    .to_bytes()
+}
+
+/// Step 0.4a Part 3: measure every would-be split step in LiteSVM with the syscall
+/// hasher across three inputs:
+/// 1. `wide_fib_cairo_defaults` (`log_n_rows = 10`)
+/// 2. `wide_fib_cairo_log14` (`log_n_rows = 14`, valid)
+/// 3. Malformed `log_n_rows = 14` with witnesses at the largest sizes admitted by the walk.
+#[test]
+fn vm_profile_split_steps_0_4a() {
+    let profile_bytes = load_so(profile_so_path(), "ATEN_PROFILE_SO");
+    println!(
+        "\n=== Step 0.4a Split-Step Profiling (aten_profile.so = {} B, syscall hasher, 256 KiB heap) ===",
+        profile_bytes.len()
+    );
+
+    let s10 = WideFibonacciStatement::new(10).unwrap();
+    let shape10 = ProofShape::for_default(&s10).unwrap();
+    let bytes10 = load_fixture("wide_fib_cairo_defaults.bincode");
+    let trace10 = derive_native_split_trace(&bytes10, &s10, &shape10);
+
+    let s14 = WideFibonacciStatement::new(14).unwrap();
+    let shape14 = ProofShape::for_default(&s14).unwrap();
+    let bytes14 = load_fixture("wide_fib_cairo_log14.bincode");
+    let trace14 = derive_native_split_trace(&bytes14, &s14, &shape14);
+
+    // Build Input 3A: malformed log_n_rows = 14 with EVERY witness padded to the exact
+    // per-layer upper bound admitted by the split walk (valid hashes kept first so
+    // Merkle verification executes every level and fails only at WitnessTooLong after
+    // cloning the full witness vector; fri_witness kept exact so verify reaches Merkle).
+    let base14 = decode_checked::<Keccak256MerkleHasher>(&bytes14, &shape14).unwrap();
+    let cfg14 = shape14.pcs_config();
+    let n_q = cfg14.fri_params.n_queries; // 70
+    let trace_h = cfg14.trace_lifting_log_size as usize; // 15
+    let fold_step = cfg14.fri_params.fold_step as usize; // 1
+    let group_size = 1usize << fold_step; // 2
+
+    let mut mal_split = base14.clone();
+    mal_split.0.decommitments[1]
+        .hash_witness
+        .resize(n_q * trace_h, Keccak256Hash([0x5a; 32]));
+    mal_split.0.decommitments[2]
+        .hash_witness
+        .resize(n_q * trace_h, Keccak256Hash([0x5a; 32]));
+    mal_split
+        .0
+        .fri_proof
+        .first_layer
+        .decommitment
+        .hash_witness
+        .resize(n_q * group_size * trace_h, Keccak256Hash([0x5a; 32]));
+    for (k, layer) in mal_split.0.fri_proof.inner_layers.iter_mut().enumerate() {
+        let layer_h = trace_h - (k + 1) * fold_step;
+        layer
+            .decommitment
+            .hash_witness
+            .resize(n_q * group_size * layer_h, Keccak256Hash([0x5a; 32]));
+    }
+    let bytes14_mal_split = serialize_fixint(&mal_split);
+    assert!(
+        bytes14_mal_split.len() <= shape14.max_proof_bytes(),
+        "malformed split-max proof {} exceeds max_proof_bytes {}",
+        bytes14_mal_split.len(),
+        shape14.max_proof_bytes()
+    );
+
+    // Also build Input 3B: malformed log_n_rows = 14 admitted EVEN BY THE ONE-TX WALK
+    // (with MAX_DECODE_ALLOC_BYTES = 147,456): first_layer padded to full 2,100 hashes
+    // (67,200 B), other witnesses cleared so total decode_alloc_bytes <= 147,456 B.
+    let mut mal_onetx_first = base14.clone();
+    mal_onetx_first.0.decommitments[1].hash_witness.clear();
+    mal_onetx_first.0.decommitments[2].hash_witness.clear();
+    mal_onetx_first
+        .0
+        .fri_proof
+        .first_layer
+        .decommitment
+        .hash_witness
+        .resize(n_q * group_size * trace_h, Keccak256Hash([0x5a; 32]));
+    for layer in &mut mal_onetx_first.0.fri_proof.inner_layers {
+        layer.decommitment.hash_witness.clear();
+    }
+    let bytes14_mal_onetx = serialize_fixint(&mal_onetx_first);
+    let off_onetx = validate_proof_bytes_zero_alloc(&bytes14_mal_onetx, &shape14, KECCAK_HASH_BYTES)
+        .expect("single-layer max first_layer (2,100 hashes) is admitted even by one-tx walk");
+    println!(
+        "  [Walk admission at log_n_rows=14] valid14: bytes={} decode_alloc={} B (max={}); \
+         mal_onetx_first (first_layer=2100 hashes=67200 B): bytes={} decode_alloc={} B (ADMITTED by one-tx walk!); \
+         mal_split_all_max: bytes={} (max_proof_bytes={}, rejected by one-tx walk as AllocBudgetExceeded, admitted by split walk without full-decode budget)",
+        bytes14.len(),
+        validate_proof_bytes_zero_alloc(&bytes14, &shape14, KECCAK_HASH_BYTES)
+            .unwrap()
+            .decode_alloc_bytes,
+        MAX_DECODE_ALLOC_BYTES,
+        bytes14_mal_onetx.len(),
+        off_onetx.decode_alloc_bytes,
+        bytes14_mal_split.len(),
+        shape14.max_proof_bytes(),
+    );
+
+    // Confirm one-tx walk rejects mal_split_all_max with Custom(16) and accepts mal_onetx_first.
+    assert!(matches!(
+        validate_proof_bytes_zero_alloc(&bytes14_mal_split, &shape14, KECCAK_HASH_BYTES),
+        Err(VerifierError::AllocBudgetExceeded { .. })
+    ));
+
+    let run_suite = |label: &str,
+                     log_n: u8,
+                     proof_bytes: &[u8],
+                     trace: &NativeSplitTrace,
+                     is_malformed: bool| {
+        let offsets = scan_bincode_offsets(proof_bytes);
+        let base_ctx = make_ctx(&offsets, trace, None, None);
+        println!(
+            "\n--- {label} (log_n_rows={log_n}, proof={} B, distinct_q={}, inner_layers={}) ---",
+            proof_bytes.len(),
+            trace.query_positions.len(),
+            offsets.fri_inner_layers.len()
+        );
+        println!(
+            "  {:<26} {:>10} {:>10} {:>10} {:>10} {:>12}  detail",
+            "step", "tx_cu", "peak_bump", "peak_live", "allocs", "outcome"
+        );
+
+        let report = |name: &str, r: &VmRunOutcome, expect_profile_ok: bool| {
+            let (pb, pl, _ta, cnt) = parse_heap_stats(&r.logs).unwrap_or((0, 0, 0, 0));
+            let err_str = match &r.err {
+                Some(TransactionError::InstructionError(_, InstructionError::Custom(c))) => {
+                    format!("Custom({c})")
+                }
+                other => format!("{other:?}"),
+            };
+            let phases = parse_phase_cus(&r.logs);
+            let detail = if phases.is_empty() {
+                String::new()
+            } else {
+                phases
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            println!(
+                "  {:<26} {:>10} {:>10} {:>10} {:>10} {:>12}  {}",
+                name, r.compute_units, pb, pl, cnt, err_str, detail
+            );
+            if expect_profile_ok {
+                assert_custom_error(r, ERR_PROFILE_ONLY, &format!("{label}/{name}"));
+            }
+        };
+
+        // 1. Zero-allocation walk (one-tx walk & split walk without decode budget)
+        let r_walk10 = run_in_litesvm_with_ctx(
+            &profile_bytes,
+            proof_bytes,
+            None,
+            &[10, log_n],
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        report("walk_one_tx", &r_walk10, !is_malformed);
+
+        let r_walk19 = run_in_litesvm_with_ctx(
+            &profile_bytes,
+            proof_bytes,
+            None,
+            &[19, log_n],
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        report("walk_split_no_budget", &r_walk19, true);
+
+        // 2. Transcript phase (P1+P2+P3+P5+P6+exact q check)
+        let r_tr = run_in_litesvm_with_ctx(
+            &profile_bytes,
+            proof_bytes,
+            Some(&base_ctx),
+            &[11, log_n],
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        report("transcript", &r_tr, true);
+
+        // 3. OODS check (P4)
+        let r_oods = run_in_litesvm_with_ctx(
+            &profile_bytes,
+            proof_bytes,
+            Some(&base_ctx),
+            &[12, log_n],
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        report("oods_check", &r_oods, true);
+
+        // 4. Each Merkle tree (0, 1, 2)
+        for t in 0..3u8 {
+            let r_m = run_in_litesvm_with_ctx(
+                &profile_bytes,
+                proof_bytes,
+                Some(&base_ctx),
+                &[13, log_n, t],
+                SUFFICIENT_CU_BUDGET,
+                MAX_SOLANA_HEAP,
+            );
+            report(
+                &format!("merkle_tree_{t}"),
+                &r_m,
+                !is_malformed || t == 0,
+            );
+        }
+
+        // 5. fri_answers for 1 row, 10 rows, and 14 rows
+        for n_rows in [1u8, 10, 14] {
+            let r_fa = run_in_litesvm_with_ctx(
+                &profile_bytes,
+                proof_bytes,
+                Some(&base_ctx),
+                &[14, log_n, 0, n_rows],
+                SUFFICIENT_CU_BUDGET,
+                MAX_SOLANA_HEAP,
+            );
+            report(&format!("fri_answers_{n_rows}row"), &r_fa, true);
+        }
+
+        // 6. Replay of FriVerifier::commit from stored digest
+        let r_rep = run_in_litesvm_with_ctx(
+            &profile_bytes,
+            proof_bytes,
+            Some(&base_ctx),
+            &[15, log_n],
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        report("fri_commit_replay", &r_rep, true);
+
+        // 7. First FRI layer (commit replay + first_layer.verify + fold_circle + queries.fold)
+        let ctx_first = make_ctx(
+            &offsets,
+            trace,
+            Some(&trace.first_layer_queries),
+            Some(&trace.first_layer_evals),
+        );
+        let r_f0 = run_in_litesvm_with_ctx(
+            &profile_bytes,
+            proof_bytes,
+            Some(&ctx_first),
+            &[16, log_n],
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        report("fri_first_layer", &r_f0, !is_malformed);
+
+        // 8. Each inner FRI layer (commit replay + inner_layers[k].verify_and_fold)
+        for (k, (iq, ie)) in trace.inner_inputs.iter().enumerate() {
+            let ctx_k = make_ctx(&offsets, trace, Some(iq), Some(ie));
+            let r_fk = run_in_litesvm_with_ctx(
+                &profile_bytes,
+                proof_bytes,
+                Some(&ctx_k),
+                &[17, log_n, k as u8],
+                SUFFICIENT_CU_BUDGET,
+                MAX_SOLANA_HEAP,
+            );
+            report(&format!("fri_inner_{k}"), &r_fk, !is_malformed);
+        }
+
+        // 9. Last-layer check (commit replay + decommit_last_layer)
+        let ctx_last = make_ctx(
+            &offsets,
+            trace,
+            Some(&trace.last_layer_queries),
+            Some(&trace.last_layer_evals),
+        );
+        let r_last = run_in_litesvm_with_ctx(
+            &profile_bytes,
+            proof_bytes,
+            Some(&ctx_last),
+            &[18, log_n],
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        report("fri_last_layer", &r_last, true);
+    };
+
+    run_suite("1. wide_fib_cairo_defaults", 10, &bytes10, &trace10, false);
+    run_suite("2. wide_fib_cairo_log14 (valid)", 14, &bytes14, &trace14, false);
+    run_suite(
+        "3. malformed_log14_max_witnesses",
+        14,
+        &bytes14_mal_split,
+        &trace14,
+        true,
+    );
+
+    // Also probe malformed_log14_onetx_first_layer specifically on walk_one_tx & fri_first_layer
+    // to show what the one-tx walk itself admits.
+    let off_mal1 = scan_bincode_offsets(&bytes14_mal_onetx);
+    let r_w1 = run_in_litesvm_with_ctx(
+        &profile_bytes,
+        &bytes14_mal_onetx,
+        None,
+        &[10, 14],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(&r_w1, ERR_PROFILE_ONLY, "mal_onetx_first walk_one_tx");
+    let ctx_f1 = make_ctx(
+        &off_mal1,
+        &trace14,
+        Some(&trace14.first_layer_queries),
+        Some(&trace14.first_layer_evals),
+    );
+    let r_f1 = run_in_litesvm_with_ctx(
+        &profile_bytes,
+        &bytes14_mal_onetx,
+        Some(&ctx_f1),
+        &[16, 14],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    let (pb_f1, pl_f1, _, cnt_f1) = parse_heap_stats(&r_f1.logs).unwrap_or((0, 0, 0, 0));
+    println!(
+        "\n--- 3b. mal_onetx_first (admitted by one-tx walk, first_layer=2100 hashes=67200 B) ---\n  \
+         walk_one_tx: cu={} err={:?}\n  \
+         fri_first_layer: cu={} peak_bump={} peak_live={} allocs={} err={:?}",
+        r_w1.compute_units, r_w1.err, r_f1.compute_units, pb_f1, pl_f1, cnt_f1, r_f1.err
     );
 }

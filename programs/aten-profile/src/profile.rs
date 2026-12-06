@@ -36,33 +36,6 @@ pub struct PhaseSummary {
     pub n_tree2_decommit_hashes: usize,
 }
 
-fn extract_composition_oods_eval<H: stwo::core::vcs_lifted::merkle_hasher::MerkleHasherLifted>(
-    proof: &StarkProof<H>,
-    oods_point: CirclePoint<SecureField>,
-    max_log_degree_bound: u32,
-) -> Option<SecureField> {
-    let [.., left_and_right_composition_mask] = &**proof.sampled_values else {
-        return None;
-    };
-    let left_and_right_coordinate_evals: [SecureField; 2 * SECURE_EXTENSION_DEGREE] =
-        left_and_right_composition_mask
-            .iter()
-            .map(|columns| {
-                let &[eval] = &columns[..] else {
-                    return None;
-                };
-                Some(eval)
-            })
-            .collect::<Option<Vec<_>>>()?
-            .try_into()
-            .ok()?;
-    let (left_coordinate_evals, right_coordinate_evals) =
-        left_and_right_coordinate_evals.split_at(SECURE_EXTENSION_DEGREE);
-    let left_eval = SecureField::from_partial_evals(left_coordinate_evals.try_into().ok()?);
-    let right_eval = SecureField::from_partial_evals(right_coordinate_evals.try_into().ok()?);
-    Some(left_eval + oods_point.repeated_double(max_log_degree_bound - 1).x * right_eval)
-}
-
 /// Runs verification phases while invoking `on_phase(label)` at each phase boundary,
 /// including separate `after_raw_bincode` and `after_decode_checked` markers to
 /// measure the exact CU cost added by `decode_checked`. Never used as a verdict path.
@@ -152,9 +125,9 @@ where
     let mut sample_points = components.mask_points(oods_point, max_log_degree_bound, false);
     sample_points.push(vec![vec![oods_point]; 2 * SECURE_EXTENSION_DEGREE]);
 
-    let composition_oods_eval =
-        extract_composition_oods_eval(&proof, oods_point, max_log_degree_bound).ok_or_else(
-            || {
+    let composition_oods_eval = proof
+        .extract_composition_oods_eval(oods_point, max_log_degree_bound)
+        .ok_or_else(|| {
                 VerificationError::InvalidStructure(alloc::string::ToString::to_string(
                     &"Unexpected sampled_values structure",
                 ))
