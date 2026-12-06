@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stwo::core::air::Component;
 use stwo::core::channel::Keccak256Channel;
+use stwo::core::fields::m31::P;
 use stwo::core::fields::qm31::SecureField;
 use stwo::core::fri::FriParams;
 use stwo::core::pcs::{CommitmentSchemeVerifier, PcsConfig};
@@ -138,6 +139,39 @@ fn verify_unguarded(statement: &Statement, fri_params: &FriParams, proof_bytes: 
     commitment_scheme.commit(preprocessed, &sizes[0], channel);
     commitment_scheme.commit(trace, &sizes[1], channel);
     verify(&[&component], channel, commitment_scheme, proof).map_err(|e| e.to_string())
+}
+
+/// Commitment roots in a wide_fibonacci proof: preprocessed, trace, composition.
+pub const N_COMMITMENTS: usize = 3;
+
+/// The checks from DECISIONS.md D1 that can be made on the bytes alone, before `verify_native`:
+/// strict decoding (no trailing bytes), the proof's `config` field equal to the verifier's, exactly
+/// [`N_COMMITMENTS`] roots, and every field element canonical (below P = 2^31 - 1).
+/// Upstream leaves these to the caller; the on-chain program must apply the same rules.
+pub fn precheck(statement: &Statement, fri_params: &FriParams, proof_bytes: &[u8]) -> Result<(), String> {
+    let proof = decode(proof_bytes)?;
+    if proof.config != pcs_config(statement, fri_params) {
+        return Err("precheck: config field differs from the verifier's".into());
+    }
+    if proof.commitments.len() != N_COMMITMENTS {
+        return Err(format!("precheck: {} commitment roots, expected {N_COMMITMENTS}", proof.commitments.len()));
+    }
+    let p = &proof.0;
+    let f = &p.fri_proof;
+    let base = p.queried_values.iter().flatten().flatten().copied();
+    let secure = p
+        .sampled_values
+        .iter()
+        .flatten()
+        .flatten()
+        .chain(&f.first_layer.fri_witness)
+        .chain(f.inner_layers.iter().flat_map(|l| &l.fri_witness))
+        .chain(f.last_layer_poly.iter())
+        .flat_map(|v| v.to_m31_array());
+    if base.chain(secure).any(|x| x.0 >= P) {
+        return Err("precheck: non-canonical field element".into());
+    }
+    Ok(())
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

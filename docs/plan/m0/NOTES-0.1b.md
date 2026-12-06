@@ -97,6 +97,33 @@ Disabling the FRI proof-of-work check would not bite. The nonce is mixed into th
 
 UNVERIFIED: the target (`testkit/fuzz/fuzz_targets/verify_native.rs`) has never been compiled or run. The command is in `testkit/fuzz/README.md`. It runs 600 s with `-rss_limit_mb=1024`, `-fork=1 -ignore_crashes=1`, and writes crashing inputs to `fixtures/crashes/`. The target fails on any upstream panic, and on any accepted input that differs from a fixture outside its 32-byte `config` field.
 
+## CI results at 8ca4da5 (advisor's GitHub Actions run, 16 GB runner)
+
+- `cargo test --release` in `testkit/` passed. It printed: PROOFS ACCEPTED 4 of 4; MUTANTS CHECKED 14021; ACCEPTED 1049, all in the five known classes; REJECTED BY AN ERROR 12959; REJECTED BY AN UPSTREAM PANIC 13. All 13 panics are the `assert_eq!` at `vcs_lifted/verifier.rs:119`.
+- This settles the release question. The two `m31.rs` overflows do not panic in a release build, and those 40 mutants are rejected with an ordinary error (12,919 + 40 = 12,959).
+- Fuzz, empty corpus, 600 s: 1,165,901 runs, no crash, coverage 856. It never got past decoding.
+- Fuzz, seeded with the fixtures: it crashed after about 250 runs on the known `m31.rs:98` overflow. cargo-fuzz builds with overflow checks, and libfuzzer-sys aborts on any panic, even one that `verify_native` catches.
+
+## Changes after that run (commit after 8ca4da5)
+
+- Both fuzz targets now replace libfuzzer-sys's panic hook on the first input (`fuzz/fuzz_targets/common.rs`). A caught panic counts as a rejection, and each distinct location is printed once. The only crash left is a wrong acceptance, and it aborts explicitly.
+- `precheck` (`testkit/src/lib.rs`) holds the D1 checks that work on bytes alone, for the program builder to copy:
+  - strict decode with no trailing bytes;
+  - `config` field equal to `pcs_config(statement, fri_params)`;
+  - exactly 3 commitment roots;
+  - every M31 below P, across queried values, sampled values, FRI witnesses and last-layer coefficients.
+
+  Because the config field is compared with the verifier's own parameters, `precheck` also rejects the statement-level mutants.
+- New test `every_mutant_is_rejected_with_precheck`: with `precheck` in front of the oracle, no mutant may be accepted. New fuzz target `verify_strict`: accepted bytes must equal a fixture exactly. Neither has run yet: UNVERIFIED.
+- `testkit/scripts/bite-check.sh` replaces the manual bite check above. It clones upstream at the pinned commit and makes two copies:
+  - one with the FRI proof-of-work check disabled (`if false && ...` in `core/fri.rs`);
+  - one with the trace-tree Merkle checks ignored (`.unwrap_or(())` in `core/pcs/verifier.rs`).
+
+  It runs the corpus test against the clean copy and each patched copy through `--config patch...`. It exits 0 only if the clean copy passes and each patched copy fails by accepting mutants, and it prints the classes that caught each patch. Not run yet: UNVERIFIED.
+- Expected catches:
+  - The proof-of-work patch should be caught by `statement:pow_bits - 1` and `pow_bits / 2`. Nothing mixes `pow_bits` into the channel, so only the nonce check notices them.
+  - The Merkle patch should be caught by `struct:decommitments[t] ...` and by byte flips in `[decommitments]`.
+
 ## Against DECISIONS.md D1 (main at 488b435)
 
 The findings agree with every row. Three corrections:

@@ -1,11 +1,14 @@
-# Fuzz target: `verify_native`
+# Fuzz targets
 
-Arbitrary bytes are checked as a proof under every fixture's statement and parameters. Any upstream panic is a crash, and so is any accepted input that differs from a fixture outside its ignored `config` field. Crashing inputs land in `fixtures/crashes/`.
+Both targets check arbitrary bytes as a proof under every fixture's statement and parameters. A panic that `verify_native` catches counts as a rejection; each distinct panic location is printed once to stderr. The only crash is an accepted proof that should not be accepted.
 
-Ten-minute run, from `testkit/`, seeded with the fixtures (needs `cargo install cargo-fuzz`; the toolchain comes from `testkit/rust-toolchain.toml`):
+- `verify_native`: the bare oracle. Crash if it accepts bytes that differ from a fixture outside its `config` field, which upstream ignores (a known finding).
+- `verify_strict`: `precheck` (the D1 byte-level rules) and then the oracle. Crash if it accepts anything but a fixture's exact bytes.
+
+Ten-minute run of each, from `testkit/`, seeded with the fixtures (needs `cargo install cargo-fuzz`; the toolchain comes from `testkit/rust-toolchain.toml`):
 
 ```sh
-mkdir -p fuzz/corpus/verify_native ../fixtures/crashes && cp ../fixtures/*.proof fuzz/corpus/verify_native/ && cargo fuzz run verify_native -- -max_total_time=600 -rss_limit_mb=1024 -max_len=65536 -fork=1 -ignore_crashes=1 -artifact_prefix="$PWD/../fixtures/crashes/"
+for t in verify_native verify_strict; do mkdir -p fuzz/corpus/$t ../fixtures/crashes && cp ../fixtures/*.proof fuzz/corpus/$t/ && cargo fuzz run $t -- -max_total_time=600 -rss_limit_mb=1024 -max_len=65536 -fork=1 -ignore_crashes=1 -artifact_prefix="$PWD/../fixtures/crashes/$t-"; done
 ```
 
-`-fork=1 -ignore_crashes=1` keeps fuzzing after a crash, so one run collects every distinct crash. The final `#... DONE` line gives the execution count.
+The final `#... DONE` line of each run gives the execution count.

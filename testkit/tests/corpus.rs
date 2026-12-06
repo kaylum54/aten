@@ -74,6 +74,8 @@ fn every_fixture_is_accepted() {
     for f in &fixtures {
         verify_native(&f.meta.statement, &f.meta.fri_params, &f.proof)
             .unwrap_or_else(|e| panic!("{}: rejected: {e}", f.meta.name));
+        precheck(&f.meta.statement, &f.meta.fri_params, &f.proof)
+            .unwrap_or_else(|e| panic!("{}: fails precheck: {e}", f.meta.name));
         report!("accepted {} ({} bytes)", f.meta.name, f.proof.len());
     }
     report!("PROOFS ACCEPTED: {} of {}", fixtures.len(), fixtures.len());
@@ -144,6 +146,39 @@ fn every_mutant_is_rejected() {
     assert!(unexplained.is_empty(), "{} accepted mutants not explained in KNOWN_ACCEPTED", unexplained.len());
     let stale: Vec<_> = KNOWN_ACCEPTED.iter().zip(&hits).filter(|(_, n)| **n == 0).map(|(k, _)| k.0).collect();
     assert!(stale.is_empty(), "KNOWN_ACCEPTED entries that no mutant hits any more: {stale:?}");
+}
+
+/// With the D1 byte-level checks (`precheck`) in front of the oracle, no mutant may be accepted:
+/// those checks close every class in `KNOWN_ACCEPTED`.
+#[test]
+fn every_mutant_is_rejected_with_precheck() {
+    let (mut total, mut by_precheck, mut by_verify, mut panics) = (0, 0, 0, 0);
+    let mut accepted = Vec::new();
+    quietly(|| {
+        for f in &load_fixtures() {
+            for_each_mutant(&f.meta.statement, &f.meta.fri_params, &f.proof, |m| {
+                total += 1;
+                if precheck(&m.statement, &m.fri_params, &m.bytes).is_err() {
+                    by_precheck += 1;
+                    return;
+                }
+                match verify_native(&m.statement, &m.fri_params, &m.bytes) {
+                    Ok(()) => accepted.push(format!("{}: {}", f.meta.name, m.label)),
+                    Err(e) if e.starts_with(PANIC_PREFIX) => panics += 1,
+                    Err(_) => by_verify += 1,
+                }
+            })
+        }
+    });
+    report!("STRICT MUTANTS CHECKED: {total}");
+    report!("STRICT REJECTED BY PRECHECK: {by_precheck}");
+    report!("STRICT REJECTED BY AN ERROR AFTER PRECHECK: {by_verify}");
+    report!("STRICT REJECTED BY AN UPSTREAM PANIC AFTER PRECHECK: {panics}");
+    report!("STRICT ACCEPTED: {}", accepted.len());
+    for a in &accepted {
+        report!("  STRICT ACCEPTED: {a}");
+    }
+    assert!(accepted.is_empty(), "{} mutants pass precheck and verify", accepted.len());
 }
 
 /// Why `decode` rejects trailing bytes: plain `bincode::deserialize` accepts them.

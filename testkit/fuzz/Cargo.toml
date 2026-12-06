@@ -19,5 +19,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "verify_strict"
+path = "fuzz_targets/verify_strict.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]
