@@ -1,0 +1,20 @@
+{
+  "name": "wide_fib_cairo_defaults",
+  "upstream_repo": "https://github.com/starkware-libs/proving",
+  "upstream_rev": "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28",
+  "channel": "Keccak256MerkleChannel",
+  "statement": "WideFibonacci<100>",
+  "fib_sequence_length": 100,
+  "log_n_instances": 10,
+  "oods_pow_bits": 16,
+  "pow_bits": 26,
+  "log_blowup_factor": 1,
+  "log_last_layer_degree_bound": 0,
+  "n_queries": 70,
+  "fold_step": 1,
+  "trace_lifting_log_size": 11,
+  "preprocessed_lifting_log_size": 0,
+  "security_bits": 96,
+  "proof_file": "wide_fib_cairo_defaults.bincode",
+  "proof_bytes": 70076
+}

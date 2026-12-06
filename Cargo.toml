@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aten-verifier",
+    "programs/aten-spike",
+]
+exclude = [
+    "crates/foldhash-patch",
+    "tools/gen-fixture",
+    "tests/vm-tests",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+bincode = "1.3"
+num-traits = { version = "0.2.19", default-features = false }
+serde = { version = "1.0.219", default-features = false }
+stwo = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28", default-features = false }
+stwo-constraint-framework = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28", default-features = false }
+thiserror = { version = "2.0.12", default-features = false }
+
+[profile.release]
+overflow-checks = true
+
+[patch.crates-io]
+foldhash = { path = "crates/foldhash-patch" }
