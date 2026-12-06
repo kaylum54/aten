@@ -1,0 +1,29 @@
+{
+  "name": "wf-keccak-small-log8",
+  "statement": {
+    "log_n_rows": 8
+  },
+  "fib_sequence_length": 100,
+  "fri_params": {
+    "pow_bits": 10,
+    "log_blowup_factor": 1,
+    "log_last_layer_degree_bound": 0,
+    "n_queries": 3,
+    "fold_step": 1
+  },
+  "pcs_config": {
+    "fri_params": {
+      "pow_bits": 10,
+      "log_blowup_factor": 1,
+      "log_last_layer_degree_bound": 0,
+      "n_queries": 3,
+      "fold_step": 1
+    },
+    "trace_lifting_log_size": 9,
+    "preprocessed_lifting_log_size": 0
+  },
+  "channel": "Keccak256MerkleChannel",
+  "format": "bincode 1.x (fixint, little endian, no trailing bytes) of StarkProof<Keccak256MerkleHasher>",
+  "size_bytes": 8796,
+  "sha256": "d4f833b89be0e22ce7c44e9b60ca760ce89daf0b588ea0a158f013cf3887d168"
+}

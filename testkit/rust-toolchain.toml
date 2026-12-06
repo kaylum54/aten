@@ -1,0 +1,4 @@
+# Upstream's prover needs nightly (`portable_simd`). Same pin as upstream at the commit in FACTS.md.
+[toolchain]
+channel = "nightly-2026-01-15"
+profile = "minimal"
