@@ -4,6 +4,18 @@ Date: 6 December 2026
 Branch: `t3/s-two-vm-spike`
 Upstream pin: `starkware-libs/proving@303c0167b2cfaab57d1e4eb9e22bb76b605a6e28` (`stwo 2.4.0`, `stwo-constraint-framework 2.4.0`)
 
+## Build and test on clean Ubuntu (CI commands)
+
+Requires Ubuntu with Solana CLI 3.1.10 (`cargo-build-sbf` / platform-tools v1.52) and host Rust stable (`>= 1.97.1` for `litesvm 0.18.3`). Run from the repository root:
+
+```bash
+# 1. Build the Solana SBF program into target/deploy/aten_spike.so
+cargo-build-sbf --manifest-path programs/aten-spike/Cargo.toml --sbf-out-dir target/deploy
+
+# 2. Run host verifier checks and the LiteSVM VM test and measurement suite
+cargo test --release -p aten-verifier && (cd tests/vm-tests && cargo test --release -- --nocapture --test-threads=1)
+```
+
 ## Verdict and recommendation
 
 **Recommendation: use upstream `stwo` with the minimal dependency patch and Cargo configuration listed in `docs/UPSTREAM-PATCHES.md`.**
@@ -109,15 +121,17 @@ Native (`aten_verifier::verify_wide_fibonacci` and `verify_wide_fibonacci_syscal
 
 Both native and in-VM reject tests were shown to fail when the verifier check was deliberately skipped; full outputs are recorded in `docs/plan/m0/NOTES-0.1.md`.
 
-## Security and proof-shape findings for Milestone 0
+## Alignment with `DECISIONS.md` Table D1 (commit `488b435`)
 
-Early findings from the parallel test kit against upstream `stwo` (relevant to Steps 0.3 to 0.5):
-- Upstream `verify` never reads `proof.config` and accepts an extra commitment root.
-- Upstream does not mix `FriParams` into the Fiat-Shamir channel in this setup (a verifier configured with `pow_bits = 0` accepts proofs regardless of the prover's PoW configuration).
-- Upstream can panic on some malformed proof inputs instead of returning `Err(VerificationError)`.
-- Plain `bincode::deserialize` ignores trailing bytes.
+`docs/plan/m0/DECISIONS.md` (D1) lists five bindings upstream `verify` leaves to the caller. Status in `crates/aten-verifier` as of this 0.1 spike:
 
-In this spike, `crates/aten-verifier` already pins `StatementConfig` in code (never trusting `proof.config` alone and rejecting `proof.config != statement.pcs_config`), requires `proof.commitments.len() == 3`, and decodes with `bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes()`. Step 0.5 and fuzzing must also validate full proof shape (vector lengths for `sampled_values`, `decommitments`, `queried_values`, and `fri_proof`) before calling upstream `verify` so malformed inputs return an error rather than panicking, and must keep all security parameters pinned in program constants.
+| D1 requirement | Status in `crates/aten-verifier` (0.1 spike) |
+|---|---|
+| Take configuration from program constants and reject `proof.config` mismatch (`core/proof.rs:75`) | **Done.** `StatementConfig` is fixed in code (`small()`, `cairo_defaults()`); `CommitmentSchemeVerifier::new(statement.pcs_config)` uses the constant config and rejects `proof.config != statement.pcs_config` (`VerifierError::ConfigMismatch`). |
+| Mix full configuration into the channel (`FriParams::mix_into`, `core/fri.rs:75`) on prover and verifier | **Not done in 0.1.** Follows upstream `test_wide_fib_prove_with_blake`, which does not call `mix_into`. Scheduled for Step 0.5 alongside D2 statement binding (both `gen-fixture` and `aten-verifier`). |
+| Require exact commitment root count (`core/verifier.rs:75`) and exact vector shapes | **Partially done.** Rejects `proof.commitments.len() != 3` (`VerifierError::UnexpectedCommitmentCount`). Full upfront shape checks for `sampled_values`, `decommitments`, `queried_values`, and `fri_proof` are deferred to Step 0.5. |
+| Decode strictly: reject trailing bytes and non-canonical encodings | **Trailing bytes done.** `decode_proof` uses `bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes()`. Non-canonical `M31` field-range checks (`< 2^31 - 1`) and custom wire layout are deferred to Steps 0.3 to 0.5. |
+| Guard against upstream panics on malformed inputs (`m31.rs:98`, `vcs_lifted/verifier.rs:119`) | **Not done up front.** Release builds set `overflow-checks = true` so panics abort the Solana transaction (safe reject in single-tx 0.1). Upfront shape and field-range checks so multi-tx verification cannot wedge are deferred to Steps 0.4 and 0.5. |
 
 ## Audit of `docs/plan/m0/FACTS.md`
 
