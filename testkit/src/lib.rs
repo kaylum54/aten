@@ -3,6 +3,7 @@
 pub mod mutate;
 pub mod wide_fibonacci;
 
+use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
@@ -172,6 +173,40 @@ pub fn precheck(statement: &Statement, fri_params: &FriParams, proof_bytes: &[u8
         return Err("precheck: non-canonical field element".into());
     }
     Ok(())
+}
+
+/// The sound core's verdict, the third column of `tests/coverage.rs`. `None` means not available yet.
+/// The integration step points this at `aten-verifier`, catching panics the way [`verify_native`]
+/// does; from then on every mutant must be rejected by an ordinary error, never a panic.
+pub fn verify_sound_core(_statement: &Statement, _fri_params: &FriParams, _proof_bytes: &[u8]) -> Option<Result<(), String>> {
+    None
+}
+
+thread_local! {
+    /// Location (`file:line`) of the last panic on this thread, once [`quietly`] has run.
+    pub static PANIC_AT: RefCell<String> = RefCell::default();
+    static QUIET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with this thread's panic messages silenced (the oracle catches upstream panics; thousands
+/// of them would flood the log). The location of the last panic on this thread is kept in `PANIC_AT`.
+/// The hook is installed once and is per thread, so tests running in parallel do not interfere.
+pub fn quietly<T>(f: impl FnOnce() -> T) -> T {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+            PANIC_AT.with(|p| *p.borrow_mut() = at);
+            if !QUIET.get() {
+                default(info);
+            }
+        }));
+    });
+    QUIET.set(true);
+    let out = f();
+    QUIET.set(false);
+    out
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

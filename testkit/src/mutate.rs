@@ -1,5 +1,7 @@
 //! Mutation engine: altered copies of a valid proof, each labelled with what was changed.
-//! Labels start with `byte:`, `struct:` or `statement:`. Byte-level labels name the proof region hit.
+//! [`for_each_mutant`] labels start with `byte:`, `struct:` or `statement:`; byte-level labels name the
+//! proof region hit. The sound core's coverage mutants ([`for_each_coverage_mutant`], [`for_each_bit_flip`])
+//! start with `shape:`, `value:`, `config:` or `flip:`.
 
 use std::ops::Range;
 
@@ -7,9 +9,11 @@ use serde::Serialize;
 use stwo::core::fields::m31::{M31, P};
 use stwo::core::fields::qm31::SecureField;
 use stwo::core::fri::{FriLayerProof, FriParams};
+use stwo::core::poly::line::LinePoly;
 use stwo::core::vcs_lifted::keccak256_merkle::Keccak256MerkleHasher;
+use stwo::core::vcs_lifted::verifier::MerkleDecommitmentLifted;
 
-use crate::{Proof, Statement, decode, encode};
+use crate::{Proof, Statement, decode, encode, pcs_config};
 
 pub struct Mutant {
     pub label: String,
@@ -76,6 +80,16 @@ fn bump_m31(x: &mut M31) {
 
 fn bump_qm31(x: &mut SecureField) {
     bump_m31(&mut x.0.0);
+}
+
+/// Limb `k` (0 to 3) of a QM31 value.
+pub fn limb(v: &mut SecureField, k: usize) -> &mut M31 {
+    match k {
+        0 => &mut v.0.0,
+        1 => &mut v.0.1,
+        2 => &mut v.1.0,
+        _ => &mut v.1.1,
+    }
 }
 
 /// FRI layer `i`: layer 0 is `first_layer`, layer i > 0 is `inner_layers[i - 1]`.
@@ -258,4 +272,217 @@ pub fn for_each_mutant(statement: &Statement, fri_params: &FriParams, bytes: &[u
     other("log_blowup_factor + 1", s, FriParams { log_blowup_factor: f.log_blowup_factor + 1, ..f });
     other("fold_step + 1", s, FriParams { fold_step: f.fold_step + 1, ..f });
     other("log_last_layer_degree_bound + 1", s, FriParams { log_last_layer_degree_bound: f.log_last_layer_degree_bound + 1, ..f });
+}
+
+/// Indices 0, len / 2 and len - 1, without repeats; none for an empty list.
+fn first_middle_last(len: usize) -> Vec<usize> {
+    let mut v = if len == 0 { vec![] } else { vec![0, len / 2, len - 1] };
+    v.dedup();
+    v
+}
+
+/// A last-layer polynomial with any coefficients and any claimed `log_size`. `LinePoly`'s fields are
+/// private and its constructor checks them, so this goes through its serde form: coeffs, then log_size.
+fn line_poly(coeffs: Vec<SecureField>, log_size: u32) -> LinePoly {
+    bincode::deserialize(&bincode::serialize(&(coeffs, log_size)).unwrap()).unwrap()
+}
+
+/// The sound core's acceptance mutants (docs/plan/m0/BRIEF-0.2b-coverage.md), one at a time:
+/// - `shape:` every vector of the proof emptied, shortened or lengthened, layers reordered, roots swapped;
+/// - `value:` one value changed in every column or layer, at its first, middle and last index, in every
+///   limb, and an interior node of every Merkle witness;
+/// - `config:` a parameter changed in the verifier's parameters and the proof's `config` field together,
+///   so `precheck`'s equality check passes.
+///
+/// A label is `<class>` or `<class> | <detail>`; the coverage test counts verdicts per class.
+pub fn for_each_coverage_mutant(statement: &Statement, fri_params: &FriParams, bytes: &[u8], mut visit: impl FnMut(Mutant)) {
+    let proof = decode(bytes).expect("mutants need a valid proof");
+    let p = &proof.0;
+    let f = &p.fri_proof;
+    let n_layers = 1 + f.inner_layers.len();
+    let n_queried = p.queried_values.iter().flatten().next().map_or(0, |col| col.len());
+    let coeffs = f.last_layer_poly.to_vec();
+    let log_size = f.last_layer_poly.len().ilog2();
+    let mut edit = |label: String, change: &dyn Fn(&mut Proof)| {
+        let mut q = proof.clone();
+        change(&mut q);
+        let mutated = encode(&q);
+        // An edit that changes nothing (emptying an empty tree) is not a mutant.
+        if mutated != bytes {
+            visit(Mutant { label, statement: *statement, fri_params: *fri_params, bytes: mutated });
+        }
+    };
+
+    // Shape.
+    for t in 0..p.sampled_values.len() {
+        edit(format!("shape:sampled_values[{t}] emptied"), &|q| q.0.sampled_values[t].clear());
+        edit(format!("shape:sampled_values[{t}] last column removed"), &|q| {
+            q.0.sampled_values[t].pop();
+        });
+        edit(format!("shape:sampled_values[{t}] column added"), &|q| {
+            q.0.sampled_values[t].push(vec![SecureField::default()])
+        });
+        if let Some(c) = p.sampled_values[t].iter().position(|col| !col.is_empty()) {
+            edit(format!("shape:sampled_values[{t}][{c}] shortened"), &|q| {
+                q.0.sampled_values[t][c].pop();
+            });
+            edit(format!("shape:sampled_values[{t}][{c}] lengthened"), &|q| {
+                q.0.sampled_values[t][c].push(SecureField::default())
+            });
+        }
+    }
+    for t in 0..p.queried_values.len() {
+        edit(format!("shape:queried_values[{t}] emptied"), &|q| q.0.queried_values[t].clear());
+        edit(format!("shape:queried_values[{t}] last column removed"), &|q| {
+            q.0.queried_values[t].pop();
+        });
+        edit(format!("shape:queried_values[{t}] column added"), &|q| {
+            q.0.queried_values[t].push(vec![M31(0); n_queried])
+        });
+        if let Some(c) = p.queried_values[t].iter().position(|col| !col.is_empty()) {
+            edit(format!("shape:queried_values[{t}][{c}] shortened"), &|q| {
+                q.0.queried_values[t][c].pop();
+            });
+            edit(format!("shape:queried_values[{t}][{c}] lengthened"), &|q| q.0.queried_values[t][c].push(M31(0)));
+        }
+    }
+    edit("shape:decommitments: empty entry appended".into(), &|q| {
+        q.0.decommitments.push(MerkleDecommitmentLifted::<Keccak256MerkleHasher>::empty())
+    });
+    edit("shape:decommitments: last entry removed".into(), &|q| {
+        q.0.decommitments.pop();
+    });
+    for t in 0..p.decommitments.len() {
+        // Only the preprocessed tree has an empty witness: it commits no columns.
+        if p.decommitments[t].hash_witness.is_empty() {
+            edit(format!("shape:decommitments[{t}] witness: 1 digest appended"), &|q| {
+                q.0.decommitments[t].hash_witness.push(Default::default())
+            });
+            edit(format!("shape:decommitments[{t}] witness: 1000 digests appended"), &|q| {
+                q.0.decommitments[t].hash_witness.resize(1000, Default::default())
+            });
+        }
+    }
+    if !f.inner_layers.is_empty() {
+        edit("shape:fri inner layer 0 removed".into(), &|q| {
+            q.0.fri_proof.inner_layers.remove(0);
+        });
+        edit("shape:fri inner layer 0 duplicated".into(), &|q| {
+            let layer = q.0.fri_proof.inner_layers[0].clone();
+            q.0.fri_proof.inner_layers.insert(0, layer)
+        });
+    }
+    for i in 1..f.inner_layers.len() {
+        edit(format!("shape:fri inner layers {} and {i} swapped", i - 1), &|q| q.0.fri_proof.inner_layers.swap(i - 1, i));
+    }
+    for i in 0..n_layers {
+        edit(format!("shape:fri layer {i} witness shortened"), &|q| {
+            fri_layer(q, i).fri_witness.pop();
+        });
+        edit(format!("shape:fri layer {i} witness lengthened"), &|q| fri_layer(q, i).fri_witness.push(SecureField::default()));
+    }
+    let mut longer = coeffs.clone();
+    longer.push(SecureField::default());
+    let last_layers = [
+        ("shortened", coeffs[..coeffs.len() - 1].to_vec(), log_size),
+        ("lengthened", longer, log_size),
+        ("emptied", vec![], log_size),
+        ("log_size + 1", coeffs.clone(), log_size + 1),
+        // 1 << 64 overflows in LinePoly::len (core/poly/line.rs:146).
+        ("log_size = 64", coeffs.clone(), 64),
+    ];
+    for (label, c, l) in last_layers {
+        let poly = line_poly(c, l);
+        edit(format!("shape:fri last_layer_poly {label}"), &|q| q.0.fri_proof.last_layer_poly = poly.clone());
+    }
+    for a in 0..p.commitments.len() {
+        for b in a + 1..p.commitments.len() {
+            edit(format!("shape:commitments {a} and {b} swapped"), &|q| q.0.commitments.swap(a, b));
+        }
+    }
+
+    // Values.
+    for t in 0..p.sampled_values.len() {
+        for c in 0..p.sampled_values[t].len() {
+            for i in first_middle_last(p.sampled_values[t][c].len()) {
+                for k in 0..4 {
+                    edit(format!("value:sampled_values[{t}] changed | [{c}][{i}] limb {k}"), &|q| {
+                        bump_m31(limb(&mut q.0.sampled_values[t][c][i], k))
+                    });
+                }
+            }
+        }
+    }
+    for t in 0..p.queried_values.len() {
+        for c in 0..p.queried_values[t].len() {
+            for i in first_middle_last(p.queried_values[t][c].len()) {
+                edit(format!("value:queried_values[{t}] changed | [{c}][{i}]"), &|q| {
+                    bump_m31(&mut q.0.queried_values[t][c][i])
+                });
+            }
+        }
+    }
+    for l in 0..n_layers {
+        let layer = if l == 0 { &f.first_layer } else { &f.inner_layers[l - 1] };
+        for j in first_middle_last(layer.fri_witness.len()) {
+            for k in 0..4 {
+                edit(format!("value:fri layer witness changed | layer {l} [{j}] limb {k}"), &|q| {
+                    bump_m31(limb(&mut fri_layer(q, l).fri_witness[j], k))
+                });
+            }
+        }
+        let nodes = layer.decommitment.hash_witness.len();
+        if nodes > 0 {
+            let j = nodes / 2;
+            edit(format!("value:fri layer decommitment interior node changed | layer {l} node {j}"), &|q| {
+                fri_layer(q, l).decommitment.hash_witness[j].0[0] ^= 1
+            });
+        }
+    }
+    for j in first_middle_last(coeffs.len()) {
+        for k in 0..4 {
+            edit(format!("value:fri last_layer_poly changed | [{j}] limb {k}"), &|q| {
+                bump_m31(limb(&mut q.0.fri_proof.last_layer_poly[j], k))
+            });
+        }
+    }
+    for t in 0..p.decommitments.len() {
+        let nodes = p.decommitments[t].hash_witness.len();
+        if nodes > 0 {
+            let j = nodes / 2;
+            edit(format!("value:decommitments[{t}] interior node changed | node {j}"), &|q| {
+                q.0.decommitments[t].hash_witness[j].0[0] ^= 1
+            });
+        }
+    }
+
+    // Configuration: the verifier's parameters and the proof's config field changed together.
+    let fp = *fri_params;
+    let retargets = [
+        ("pow_bits = 0", FriParams { pow_bits: 0, ..fp }),
+        ("pow_bits - 1", FriParams { pow_bits: fp.pow_bits - 1, ..fp }),
+        ("n_queries - 1", FriParams { n_queries: fp.n_queries - 1, ..fp }),
+        ("n_queries + 1", FriParams { n_queries: fp.n_queries + 1, ..fp }),
+        ("log_blowup_factor + 1", FriParams { log_blowup_factor: fp.log_blowup_factor + 1, ..fp }),
+        ("log_last_layer_degree_bound + 1", FriParams { log_last_layer_degree_bound: fp.log_last_layer_degree_bound + 1, ..fp }),
+    ];
+    for (label, new) in retargets {
+        let mut q = proof.clone();
+        q.0.config = pcs_config(statement, &new);
+        visit(Mutant { label: format!("config:{label}"), statement: *statement, fri_params: new, bytes: encode(&q) });
+    }
+}
+
+/// Every single-bit flip of a proof, labelled `flip:[<region>] | <byte>.<bit>`. Eight mutants per byte,
+/// so meant for the small fixtures.
+pub fn for_each_bit_flip(statement: &Statement, fri_params: &FriParams, bytes: &[u8], mut visit: impl FnMut(Mutant)) {
+    let regions = regions(&decode(bytes).expect("mutants need a valid proof"));
+    for pos in 0..bytes.len() {
+        let region = region_at(&regions, pos);
+        for bit in 0..8 {
+            let mut b = bytes.to_vec();
+            b[pos] ^= 1 << bit;
+            visit(Mutant { label: format!("flip:[{region}] | {pos}.{bit}"), statement: *statement, fri_params: *fri_params, bytes: b });
+        }
+    }
 }
