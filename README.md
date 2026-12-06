@@ -6,7 +6,7 @@ A Solana program that verifies S-two proofs.
 
 ## Status
 
-Early. Milestone 0 (verify one small S-two proof inside the Solana VM) is in progress. See [ROADMAP.md](ROADMAP.md).
+Early. A full-strength S-two proof now verifies inside the Solana VM in tests (about 11M compute units, so several transactions). The verifier is not yet hardened and nothing is deployed. See [ROADMAP.md](ROADMAP.md).
 
 **Unaudited. Do not use it to protect anything of value.**
 

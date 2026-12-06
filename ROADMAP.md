@@ -2,7 +2,7 @@
 
 Aten is a Solana program that verifies S-two proofs (Circle STARKs over M31) with hashes alone, so a Solana program can trust work that was proved off chain. Cairo proofs are the main target.
 
-Status on 6 December 2026: milestone 0 has started. Nothing here is audited. Do not put value behind it.
+Status on 6 December 2026: step 0.1 of milestone 0 is done and step 0.2 is in progress. Nothing here is audited. Do not put value behind it.
 
 Each milestone ends at a gate. A gate is a measurement or a test result, written down in `docs/plan/<milestone>/`. The next milestone starts only when the gate is met.
 
@@ -10,14 +10,24 @@ Each milestone ends at a gate. A gate is a measurement or a test result, written
 
 Scope: the generic S-two verifier. No Cairo yet.
 
-| Step | Work | Gate |
+| Step | Work | Gate | Status |
+|---|---|---|---|
+| 0.1 Spike | Build the upstream `stwo` verifier for SBF and verify a proof inside the Solana VM. | A written result: use upstream as is, with patches, or port. | Done. Upstream builds unpatched. See the measurements below. |
+| 0.2 Sound core | One implementation of the verification rules: the proof is bound to its statement and configuration, every malformed input is rejected with an ordinary error, and a verdict exists only after the full verification. | Every class in the rejection corpus's gap list is rejected, and no upstream panic is reachable. | In progress. |
+| 0.3 Proof upload | Chunked upload of a proof into a buffer account, bound to its uploader and to a hash of the full proof. | Upload tests pass, including out-of-order, repeated and truncated chunks. | |
+| 0.4 Split verification | A resumable state machine that verifies one proof across several transactions, and a proof format that needs no full decode. | Any interleaving of steps reaches the same verdict as the native verifier. | |
+| 0.5 Devnet | Deploy to devnet and verify a proof end to end. | Transaction signatures and compute units recorded in the repo. | |
+
+### Measurements so far (step 0.1, CI on a clean runner)
+
+A `wide_fibonacci` proof under the Cairo prover's default parameters (70 queries, 26 proof-of-work bits, blowup factor 2) is 70,076 bytes.
+
+| | Compute units | Transactions at 1.4M each |
 |---|---|---|
-| 0.1 Spike | Build the upstream `stwo` verifier for SBF. Verify one small example proof (Keccak channel) inside the Solana VM. Measure compute units, heap, stack and program size. | A written result: the upstream crate runs as is, needs patches, or needs a port. |
-| 0.2 Syscall hashing | Route Keccak through Solana's `sol_keccak256` syscall. | Same verdicts as the software hash on every test proof, with the compute units saved recorded. |
-| 0.3 Proof upload | Chunked upload of a proof into a buffer account, bound to its uploader and to a hash of the full proof. | Upload tests pass, including out-of-order, repeated and truncated chunks. |
-| 0.4 Split verification | If one proof does not fit in one transaction, a resumable state machine that verifies across several. | Any interleaving of steps reaches the same verdict as the native verifier. |
-| 0.5 Pinned parameters | The program accepts only a fixed security configuration and binds each verdict to the statement it proves. | A proof made with weaker parameters, or for a different statement, is rejected. |
-| 0.6 Devnet | Deploy to devnet and verify a proof end to end. | Transaction signatures and compute units recorded in the repo. |
+| Keccak in software | 77,330,480 | 56 |
+| Keccak through the `sol_keccak256` syscall | 10,986,106 | 8 |
+
+Heap: a 192 KiB frame is enough; 160 KiB is not. With the syscall, the cost splits into FRI decommitment (5.1M), FRI answers (3.2M), decoding the proof (1.1M) and everything else (1.6M). These numbers are for the spike verifier, before the sound core's extra checks.
 
 ## Milestone 1: Cairo proofs
 
