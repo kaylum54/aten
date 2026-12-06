@@ -1,22 +1,29 @@
 extern crate alloc;
 
+pub mod config;
+pub mod statement;
 pub mod syscall_keccak;
+
+pub use config::{MIN_PRODUCTION_SECURITY_BITS, SECURITY_CAIRO_DEFAULT, SecurityConfig, config_id};
+#[cfg(any(test, feature = "test-params"))]
+pub use config::SECURITY_TEST_SMALL;
+pub use statement::{
+    FIB_SEQUENCE_LENGTH, ProofShape, Statement, WIDE_FIB_MAX_LOG_N_ROWS, WIDE_FIB_MIN_LOG_N_ROWS,
+    WideFibonacciComponent, WideFibonacciEval, WideFibonacciStatement,
+};
 
 use bincode::Options;
 use num_traits::Zero;
 use stwo::core::air::Component;
 use stwo::core::channel::{Keccak256Channel, MerkleChannel};
-use stwo::core::fields::FieldExpOps;
 use stwo::core::fields::qm31::SecureField;
 use stwo::core::fri::FriParams;
 use stwo::core::pcs::{CommitmentSchemeVerifier, PcsConfig};
 use stwo::core::proof::StarkProof;
 use stwo::core::vcs_lifted::keccak256_merkle::{Keccak256MerkleChannel, Keccak256MerkleHasher};
 use stwo::core::verifier::{VerificationError, verify};
-use stwo_constraint_framework::{EvalAtRow, FrameworkComponent, FrameworkEval, TraceLocationAllocator};
+use stwo_constraint_framework::TraceLocationAllocator;
 use thiserror::Error;
-
-pub const FIB_SEQUENCE_LENGTH: usize = 100;
 
 /// Fixed statement and security configuration for the WideFibonacci spike proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +66,8 @@ impl StatementConfig {
 
 #[derive(Debug, Error)]
 pub enum VerifierError {
+    #[error("invalid statement parameters")]
+    InvalidStatement,
     #[error("failed to decode proof bytes: {0}")]
     Decode(#[from] bincode::Error),
     #[error("proof config does not match expected statement config")]
@@ -68,36 +77,6 @@ pub enum VerifierError {
     #[error("stwo verification failed: {0}")]
     Verify(#[from] VerificationError),
 }
-
-/// WideFibonacci AIR evaluator matching upstream `crates/examples/src/wide_fibonacci/mod.rs`.
-#[derive(Clone)]
-pub struct WideFibonacciEval<const N: usize> {
-    pub log_n_rows: u32,
-}
-
-impl<const N: usize> FrameworkEval for WideFibonacciEval<N> {
-    fn log_size(&self) -> u32 {
-        self.log_n_rows
-    }
-
-    fn max_constraint_log_degree_bound(&self) -> u32 {
-        self.log_n_rows + 1
-    }
-
-    fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
-        let mut a = eval.next_trace_mask();
-        let mut b = eval.next_trace_mask();
-        for _ in 2..N {
-            let c = eval.next_trace_mask();
-            eval.add_constraint(c.clone() - (a.square() + b.square()));
-            a = b;
-            b = c;
-        }
-        eval
-    }
-}
-
-pub type WideFibonacciComponent<const N: usize> = FrameworkComponent<WideFibonacciEval<N>>;
 
 /// Decode a `bincode` 1.x `StarkProof` strictly (rejecting trailing bytes).
 pub fn decode_proof<H>(proof_bytes: &[u8]) -> Result<StarkProof<H>, VerifierError>
