@@ -850,10 +850,10 @@ fn build_rule_cases(
         4,
     ));
 
-    // Code 5: InvalidStatement (log_n_rows out of [4, 20]).
+    // Code 5: InvalidStatement (log_n_rows out of [4, 14] per D7).
     cases.push(("rule_invalid_statement_0", valid_bytes.to_vec(), 0, 5));
     cases.push(("rule_invalid_statement_3", valid_bytes.to_vec(), 3, 5));
-    cases.push(("rule_invalid_statement_21", valid_bytes.to_vec(), 21, 5));
+    cases.push(("rule_invalid_statement_15", valid_bytes.to_vec(), 15, 5));
 
     // Code 6: ProofTooLarge.
     cases.push((
