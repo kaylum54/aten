@@ -1071,7 +1071,6 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 [[package]]
 name = "stwo"
 version = "2.4.0"
-source = "git+https://github.com/starkware-libs/proving?rev=303c0167b2cfaab57d1e4eb9e22bb76b605a6e28#303c0167b2cfaab57d1e4eb9e22bb76b605a6e28"
 dependencies = [
  "blake2",
  "blake3",
