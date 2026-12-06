@@ -19,3 +19,28 @@ For the built-in statement, domain/configuration/identifier mixing matches the p
 The program reads proof data without persistent state and returns success only after full verification, logging all verdict identifiers. The allocator still assumes sufficient mapped heap; smaller frames fail by VM fault. VM rejection tests now require exact errors and a successful baseline, closing the earlier CU-exhaustion false positive.
 
 Skipped: builds, tests, fuzzing, exploit execution and runtime measurements, as requested. Validate the reproductions and independent rule deletions under the repository memory cap; soundness approval remains open.
+
+
+# Re-review E2: the fix round (GPT Astra, read-only)
+
+Reviewed on 6 December 2026 by source inspection only, commits `9ad2471` and `f3a33c7`.
+
+Reviewed `t3/s-two-vm-spike`, `4ad21e3..f3a33c7`, including both fix commits. No files changed; checkout stayed on `main`. References below use `f3a33c7` line numbers.
+
+- **Severity 2; finding 2 partly fixed: bounded witnesses still exceed the heap.** [decode.rs:279](../../../crates/aten-verifier/src/decode.rs:279), [decode.rs:311](../../../crates/aten-verifier/src/decode.rs:311). **Steps:** take `wide_fib_cairo_defaults`, replace the first FRI hash witness with 1,540 zero hashes and inner-layer witness `i` with `140 × (10−i)` hashes, preserving everything else; invoke `[10]`. **Expected:** ordinary rejection. **Actual, source-derived:** every length passes the walker. Computed from the fixture, serialization becomes **346,908 bytes**, below its **392,704-byte cap**, while those hash vectors alone require **291,200 bytes**, exceeding the **262,144-byte heap** before verification. The original 12,000-column case is fixed by the exact check at [decode.rs:182](../../../crates/aten-verifier/src/decode.rs:182).
+
+- **Severity 2; residual profiler allocation bypass.** [profile.rs:82](../../../programs/aten-profile/src/profile.rs:82). **Steps:** submit the original 12,000-empty-column mutation of `wide_fib_cairo_log5` to profiling instruction `[3,5]`. **Expected:** `Custom(7)` before allocation. **Actual, source-derived:** raw bincode runs before the walker and requests **288,000 bytes** for the column vector alone, causing heap exhaustion. Neither the proof cap nor the new validation protects this first decode. No verdict is produced.
+
+- **Severity 3; newly public count checker panics on unchecked structure.** [lib.rs:194](../../../crates/aten-verifier/src/lib.rs:194). **Steps:** enable `test-params`, decode a valid fixture, clear `proof.commitments.0`, then call public `check_exact_queried_value_counts` with its matching statement ID/configuration/shape. **Expected:** rejection from the public validation helper. **Actual:** `[..shape.n_trees−1]` panics. Current production callers validate first, so this affects the newly exposed helper.
+
+**Finding 1: fixed.** [statement.rs:240](../../../crates/aten-verifier/src/statement.rs:240), [lib.rs:293](../../../crates/aten-verifier/src/lib.rs:293). No safe public route found to a verdict under caller-chosen constraints. Re-exports, generic bounds and trait objects do not bypass sealing; `Clone`/`Copy` preserve existing values, and there is no `Default` or deserialization constructor for `Verdict`. Test verifiers retain the sealed AIR and record their distinct configuration ID. Nothing in the listed surface enables verdict forgery; the public count helper needs the qualification above.
+
+**Finding 3: fixed.** [profile.rs:97](../../../programs/aten-profile/src/profile.rs:97) calls the same exact-count implementation as production before upstream verification. Uniformly shortened queried columns now reach error 15. The separate raw-decode problem remains.
+
+**Finding 4: fixed.** [program lib.rs:11](../../../programs/aten/src/lib.rs:11) rejects unified `test-params` at compile time. Building both programs together intentionally fails; the existing CI script builds them separately.
+
+**Finding 5: fixed by inspection.** [decode.rs:690](../../../crates/aten-verifier/src/decode.rs:690) directly asserts error 13 for each previously missing witness bound; corresponding VM cases are present. [NOTES-0.2.md:130](../../../docs/plan/m0/NOTES-0.2.md:130) records independent deletions and failures. These tests do not cover combined, individually permitted allocations.
+
+**Walker audit:** against upstream `303c0167`, no unchecked length prefix, field-start disagreement, or reachable 32-/64-bit `usize` overflow was found for the sealed configurations and concrete Keccak hash types. Nested vector prefixes are checked before allocation; casts follow bounds, cursor arithmetic is checked, and shifts use pinned parameters. Returned offsets correctly identify region starts, including vector prefixes; independent fixture parsing reached exact EOF. However, [decode.rs:371](../../../crates/aten-verifier/src/decode.rs:371) assumes `size_of::<H::Hash>()` equals its serialized width: this conclusion does not extend to arbitrary public generic hash implementations. As the sole D5 boundary, the walker still lacks allocation-budget protection.
+
+**UNVERIFIED:** runtime reproductions, compile-fail execution and recorded mutation results were not rerun. Confirm the reported failures with capped host/VM tests; ordinary-error rejection remains incomplete.
