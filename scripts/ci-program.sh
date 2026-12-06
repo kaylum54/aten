@@ -10,6 +10,9 @@ if [ "$(printf '%s\n' "1.97.1" "$rustc_ver" | sort -V | head -n1)" != "1.97.1" ]
   rustc --version
 fi
 
+echo "=== 0. Verify vendored stwo visibility-only patch (D6) ==="
+bash scripts/check-upstream-patch.sh
+
 echo "=== 1. Build Solana SBF programs (aten and aten-profile) ==="
 cargo-build-sbf \
   --manifest-path programs/aten/Cargo.toml \

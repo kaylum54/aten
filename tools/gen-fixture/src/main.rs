@@ -19,6 +19,7 @@ use stwo::core::poly::circle::CanonicCoset;
 use stwo::core::proof_of_work::OODS_POW_BITS;
 use stwo::core::vcs_lifted::keccak256_merkle::Keccak256MerkleChannel;
 use stwo::core::verifier::verify;
+use stwo::prover::backend::Column;
 use stwo::prover::backend::simd::SimdBackend;
 use stwo::prover::poly::circle::PolyOps;
 use stwo::prover::{CommitmentSchemeProver, prove};
@@ -37,6 +38,7 @@ struct FixtureMetadata {
     statement_id: String,
     config_id: String,
     transcript_bound: bool,
+    constraint_broken: bool,
     fib_sequence_length: usize,
     log_n_instances: u32,
     oods_pow_bits: u32,
@@ -68,6 +70,7 @@ struct Args {
     fri_params: FriParams,
     skip_binding: bool,
     statement_id_override: Option<[u8; 32]>,
+    break_constraint: bool,
 }
 
 fn parse_args() -> Args {
@@ -77,6 +80,7 @@ fn parse_args() -> Args {
     let mut fri_params = FriParams::test_params();
     let mut skip_binding = false;
     let mut statement_id_override = None;
+    let mut break_constraint = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -99,8 +103,13 @@ fn parse_args() -> Args {
                         log_n_instances = 10;
                         fri_params = FriParams::new(26, 0, 1, 70, 1);
                     }
+                    "cairo-log14" => {
+                        name = String::from("wide_fib_cairo_log14");
+                        log_n_instances = 14;
+                        fri_params = FriParams::new(26, 0, 1, 70, 1);
+                    }
                     other => panic!(
-                        "unknown preset: {other} (expected 'small', 'cairo-log5', or 'cairo-defaults')"
+                        "unknown preset: {other} (expected 'small', 'cairo-log5', 'cairo-defaults', or 'cairo-log14')"
                     ),
                 }
             }
@@ -158,6 +167,9 @@ fn parse_args() -> Args {
                 wrong[0] = 0xff;
                 statement_id_override = Some(wrong);
             }
+            "--break-constraint" => {
+                break_constraint = true;
+            }
             other => panic!("unknown argument: {other}"),
         }
     }
@@ -169,6 +181,7 @@ fn parse_args() -> Args {
         fri_params,
         skip_binding,
         statement_id_override,
+        break_constraint,
     }
 }
 
@@ -201,8 +214,17 @@ fn main() {
     tree_builder.extend_evals(vec![]);
     tree_builder.commit(prover_channel);
 
-    let trace =
-        generate_trace::<FIB_SEQUENCE_LENGTH, _>(&generate_test_inputs(args.log_n_instances));
+    let mut trace = generate_trace::<FIB_SEQUENCE_LENGTH, SimdBackend>(&generate_test_inputs(
+        args.log_n_instances,
+    ));
+    if args.break_constraint {
+        // Break exactly one constraint in one row: alter the final column (`col[99]`) at
+        // row 0 by +1 so only the final recurrence `col[99] == col[97]^2 + col[98]^2` fails
+        // in row 0, while every other constraint and row remains satisfied.
+        let last_col = FIB_SEQUENCE_LENGTH - 1;
+        let orig = trace[last_col].values.at(0);
+        trace[last_col].values.set(0, orig + BaseField::one());
+    }
     let mut tree_builder = commitment_scheme.tree_builder();
     tree_builder.extend_evals(trace);
     tree_builder.commit(prover_channel);
@@ -236,8 +258,19 @@ fn main() {
     let sizes = component.trace_log_degree_bounds();
     verifier_scheme.commit(proof.commitments[0], &sizes[0], verifier_channel);
     verifier_scheme.commit(proof.commitments[1], &sizes[1], verifier_channel);
-    verify(&[&component], verifier_channel, verifier_scheme, decoded_proof)
-        .expect("native verification failed on freshly generated proof");
+    let verify_res = verify(&[&component], verifier_channel, verifier_scheme, decoded_proof);
+    if args.break_constraint {
+        println!(
+            "Raw upstream verify on broken-constraint proof returned: {:?}",
+            verify_res
+        );
+        assert!(
+            verify_res.is_err(),
+            "broken-constraint proof was unexpectedly accepted by raw upstream verify!"
+        );
+    } else {
+        verify_res.expect("native verification failed on freshly generated proof");
+    }
     let verify_elapsed = t_ver.elapsed();
 
     fs::create_dir_all(&args.out_dir).expect("failed to create output directory");
@@ -257,6 +290,7 @@ fn main() {
         statement_id: hex::encode(statement_id),
         config_id: hex::encode(config_id(config)),
         transcript_bound: !args.skip_binding,
+        constraint_broken: args.break_constraint,
         fib_sequence_length: FIB_SEQUENCE_LENGTH,
         log_n_instances: args.log_n_instances,
         oods_pow_bits: OODS_POW_BITS,

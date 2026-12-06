@@ -4,7 +4,32 @@
 
 Pinned commit: `303c0167b2cfaab57d1e4eb9e22bb76b605a6e28` (workspace version `2.4.0`).
 
-Changes to upstream `stwo` and `stwo-constraint-framework`: **none (0 lines changed)**. Both crates are consumed directly from Git with `default-features = false`.
+- `stwo-constraint-framework`: **none (0 lines changed)**, consumed directly from Git at the pinned commit.
+- `stwo`: vendored copy at `vendor/stwo/`, wired via `[patch."https://github.com/starkware-libs/proving"]` in root `Cargo.toml`, `tests/vm-tests/Cargo.toml`, and `tools/gen-fixture/Cargo.toml` so `stwo-constraint-framework` and all workspace crates resolve to the same copy. The full diff is recorded in `patches/stwo-visibility.patch` and enforced in CI by `scripts/check-upstream-patch.sh` (DECISIONS.md D6).
+
+### Reason
+
+Split verification (Step 0.4, `docs/plan/m0/DESIGN-0.4-split.md`, `DECISIONS.md` D6) must call upstream `stwo`'s own per-layer FRI verification and folding functions and `StarkProof::extract_composition_oods_eval` directly without copying verifier logic. No verifier logic is altered: only visibility tokens in two `.rs` files (`33` lines) and workspace-inheritance resolution in `vendor/stwo/Cargo.toml` (`29` lines).
+
+### Visibility-only source changes (33 lines across 2 `.rs` files)
+
+1. `vendor/stwo/src/core/proof.rs` (1 line):
+   - Line 27: `pub(crate) fn extract_composition_oods_eval(` -> `pub fn extract_composition_oods_eval(`
+2. `vendor/stwo/src/core/fri.rs` (32 lines):
+   - Lines 134, 139, 140, 141, 142, 143, 146 (`FriVerifier` fields): added `pub ` to `params`, `first_layer`, `inner_layers`, `last_layer_domain`, `last_layer_poly`, `proof_of_work`, `queries`.
+   - Line 321 (`FriVerifier::decommit_last_layer`): `fn decommit_last_layer(` -> `pub fn decommit_last_layer(`.
+   - Lines 473, 475-479, 497 (`FriFirstLayerVerifier`): added `pub ` to struct, fields (`column_commitment_domain`, `folding_alpha`, `proof`, `fold_step`, `pack_leaves`), and `fn verify(`.
+   - Lines 549-555, 572 (`FriInnerLayerVerifier`): added `pub ` to struct, fields (`domain`, `folding_alpha`, `layer_index`, `proof`, `fold_step`, `pack_leaves`), and `fn verify_and_fold(`.
+   - Lines 639, 681, 704 (FRI decommitment helpers): added `pub ` to `fn compute_decommitment_positions_and_rebuild_evals(`, `fn build_merkle_verification_inputs(`, and `struct InsufficientWitnessError;` (return error type of `compute_decommitment_positions_and_rebuild_evals`).
+   - Lines 709, 711-712, 720, 730, 745 (`SparseEvaluation`): added `pub ` to struct, fields (`subset_evals`, `subset_domain_initial_indexes`), and methods (`fn new(`, `fn fold_line(`, `fn fold_circle(`).
+
+### Manifest changes in `vendor/stwo/Cargo.toml` (29 lines)
+
+Replaced upstream `.workspace = true` inheritance with the exact pinned values from upstream root `Cargo.toml` at commit `303c0167b2cfaab57d1e4eb9e22bb76b605a6e28` so `vendor/stwo` builds outside upstream's workspace:
+
+- Package metadata (lines 3-5): `version = "2.4.0"`, `edition = "2024"`, `license = "Apache-2.0"`.
+- `[dependencies]` (lines 32-43, 51-58): `blake2`, `blake3`, `sha3`, `bytemuck`, `cfg-if`, `educe`, `hex`, `indexmap`, `fnv`, `itertools`, `num-traits`, `rand`, `thiserror`, `tracing`, `rayon`, `serde`, `tracing-subscriber`, `hashbrown`, `stwo-std-shims`, `dashmap`.
+- `[dev-dependencies]` and target-specific dev-dependencies (lines 61-63, 70, 73, 78): `aligned`, `keccak`, `test-log`, `wasm-bindgen-test`, `criterion` (non-wasm32 and wasm32).
 
 ## Transitive dependency patch: `foldhash 0.2.0`
 

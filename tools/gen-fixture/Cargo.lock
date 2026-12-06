@@ -905,7 +905,6 @@ dependencies = [
 [[package]]
 name = "stwo"
 version = "2.4.0"
-source = "git+https://github.com/starkware-libs/proving?rev=303c0167b2cfaab57d1e4eb9e22bb76b605a6e28#303c0167b2cfaab57d1e4eb9e22bb76b605a6e28"
 dependencies = [
  "blake2",
  "blake3",

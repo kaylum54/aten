@@ -20,3 +20,6 @@ stwo-examples = { git = "https://github.com/starkware-libs/proving", rev = "303c
 
 [profile.release]
 overflow-checks = true
+
+[patch."https://github.com/starkware-libs/proving"]
+stwo = { path = "../../vendor/stwo" }

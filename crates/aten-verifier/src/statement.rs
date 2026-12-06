@@ -25,7 +25,10 @@ pub const STATEMENT_ID_DOMAIN_TAG: &[u8] = b"aten:statement:v1";
 pub const WIDE_FIB_AIR_NAME: &[u8] = b"wide_fibonacci";
 pub const FIB_SEQUENCE_LENGTH: usize = 100;
 pub const WIDE_FIB_MIN_LOG_N_ROWS: u32 = 4;
-pub const WIDE_FIB_MAX_LOG_N_ROWS: u32 = 20;
+/// Largest `log_n_rows` accepted by `WideFibonacciStatement::new` (DECISIONS.md D7).
+/// With 70 queries, `log_n_rows = 14` is the largest statement whose valid proofs fit
+/// under `MAX_DECODE_ALLOC_BYTES` (147,456 B) in the one-transaction path.
+pub const WIDE_FIB_MAX_LOG_N_ROWS: u32 = 14;
 
 /// Exact structural shape of a `StarkProof` fixed by a statement and security configuration.
 ///
@@ -387,14 +390,33 @@ mod tests {
 
     #[test]
     fn statement_bounds_enforced() {
-        assert!(WideFibonacciStatement::new(0).is_err());
-        assert!(WideFibonacciStatement::new(3).is_err());
+        assert!(matches!(
+            WideFibonacciStatement::new(0),
+            Err(VerifierError::InvalidStatement)
+        ));
+        assert!(matches!(
+            WideFibonacciStatement::new(3),
+            Err(VerifierError::InvalidStatement)
+        ));
         assert!(WideFibonacciStatement::new(4).is_ok());
         assert!(WideFibonacciStatement::new(10).is_ok());
-        assert!(WideFibonacciStatement::new(20).is_ok());
-        assert!(WideFibonacciStatement::new(21).is_err());
-        assert!(WideFibonacciStatement::new(31).is_err());
-        assert!(WideFibonacciStatement::new(u32::MAX).is_err());
+        assert!(WideFibonacciStatement::new(14).is_ok());
+        assert!(matches!(
+            WideFibonacciStatement::new(15),
+            Err(VerifierError::InvalidStatement)
+        ));
+        assert!(matches!(
+            WideFibonacciStatement::new(20),
+            Err(VerifierError::InvalidStatement)
+        ));
+        assert!(matches!(
+            WideFibonacciStatement::new(31),
+            Err(VerifierError::InvalidStatement)
+        ));
+        assert!(matches!(
+            WideFibonacciStatement::new(u32::MAX),
+            Err(VerifierError::InvalidStatement)
+        ));
     }
 
     #[test]

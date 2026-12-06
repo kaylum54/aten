@@ -9,6 +9,7 @@ extern crate alloc;
 
 mod heap;
 pub mod profile;
+pub mod split_profile;
 
 use aten_verifier::syscall_keccak::SolanaKeccak256MerkleChannel;
 use aten_verifier::{ProofShape, WideFibonacciStatement};
@@ -34,11 +35,18 @@ fn log_phase_cu(label: &str) {
     }
 }
 
-/// Profiling instruction data: `[tag]` or `[tag, log_n_rows]` (always returns `Err`; never returns a verdict):
-/// - `tag 0`: profile `SECURITY_TEST_SMALL` (`log_n_rows` default 4) with software Keccak.
-/// - `tag 1`: profile `SECURITY_CAIRO_DEFAULT` (`log_n_rows` default 10) with software Keccak.
-/// - `tag 2`: profile `SECURITY_TEST_SMALL` (`log_n_rows` default 4) with `sol_keccak256` syscall.
-/// - `tag 3`: profile `SECURITY_CAIRO_DEFAULT` (`log_n_rows` default 10) with `sol_keccak256` syscall.
+/// Profiling instruction data (always returns `Err`; never returns a verdict):
+/// - `tag 0..=3`: whole-proof phase profiling (`[tag]` or `[tag, log_n_rows]`).
+/// - `tag 10`: one-tx zero-allocation walk alone (`[10, log_n_rows]`, 1 account: proof).
+/// - `tag 11`: transcript phase alone (`[11, log_n_rows]`, 2 accounts: proof, ctx).
+/// - `tag 12`: out-of-domain check alone (`[12, log_n_rows]`, 2 accounts: proof, ctx).
+/// - `tag 13`: single Merkle tree alone (`[13, log_n_rows, tree_idx]`, 2 accounts: proof, ctx).
+/// - `tag 14`: `fri_answers` batch (`[14, log_n_rows, start_row, n_rows]`, 2 accounts: proof, ctx).
+/// - `tag 15`: replay of `FriVerifier::commit` alone (`[15, log_n_rows]`, 2 accounts: proof, ctx).
+/// - `tag 16`: first FRI layer alone (`[16, log_n_rows]`, 2 accounts: proof, ctx).
+/// - `tag 17`: single inner FRI layer alone (`[17, log_n_rows, inner_idx]`, 2 accounts: proof, ctx).
+/// - `tag 18`: last-layer check alone (`[18, log_n_rows]`, 2 accounts: proof, ctx).
+/// - `tag 19`: split-path zero-alloc walk without one-tx decode budget (`[19, log_n_rows]`, 1 account: proof).
 pub fn process_instruction(
     _program_id: &Pubkey,
     accounts: &[AccountInfo],
@@ -68,6 +76,7 @@ pub fn process_instruction(
                 &shape,
                 log_phase_cu,
             )
+            .map(|_| ())
         }
         1 => {
             let shape = ProofShape::for_default(&statement)
@@ -78,6 +87,7 @@ pub fn process_instruction(
                 &shape,
                 log_phase_cu,
             )
+            .map(|_| ())
         }
         2 => {
             let shape = ProofShape::for_test_small(&statement)
@@ -88,6 +98,7 @@ pub fn process_instruction(
                 &shape,
                 log_phase_cu,
             )
+            .map(|_| ())
         }
         3 => {
             let shape = ProofShape::for_default(&statement)
@@ -98,6 +109,110 @@ pub fn process_instruction(
                 &shape,
                 log_phase_cu,
             )
+            .map(|_| ())
+        }
+        10 => {
+            let shape = ProofShape::for_default(&statement)
+                .map_err(|e| ProgramError::Custom(e.error_code()))?;
+            split_profile::step_walk_one_tx(&proof_bytes, &shape, log_phase_cu)
+        }
+        11 => {
+            let ctx_account = next_account_info(account_iter)?;
+            let ctx_bytes = ctx_account.try_borrow_data()?;
+            let shape = ProofShape::for_default(&statement)
+                .map_err(|e| ProgramError::Custom(e.error_code()))?;
+            split_profile::step_transcript(
+                &proof_bytes,
+                &ctx_bytes,
+                &statement,
+                &shape,
+                log_phase_cu,
+            )
+        }
+        12 => {
+            let ctx_account = next_account_info(account_iter)?;
+            let ctx_bytes = ctx_account.try_borrow_data()?;
+            let shape = ProofShape::for_default(&statement)
+                .map_err(|e| ProgramError::Custom(e.error_code()))?;
+            split_profile::step_oods_check(
+                &proof_bytes,
+                &ctx_bytes,
+                &statement,
+                &shape,
+                log_phase_cu,
+            )
+        }
+        13 => {
+            let ctx_account = next_account_info(account_iter)?;
+            let ctx_bytes = ctx_account.try_borrow_data()?;
+            let tree_idx = usize::from(*instruction_data.get(2).ok_or(ProgramError::InvalidInstructionData)?);
+            let shape = ProofShape::for_default(&statement)
+                .map_err(|e| ProgramError::Custom(e.error_code()))?;
+            split_profile::step_merkle_tree(
+                &proof_bytes,
+                &ctx_bytes,
+                &statement,
+                &shape,
+                tree_idx,
+                log_phase_cu,
+            )
+        }
+        14 => {
+            let ctx_account = next_account_info(account_iter)?;
+            let ctx_bytes = ctx_account.try_borrow_data()?;
+            let start_row = usize::from(*instruction_data.get(2).ok_or(ProgramError::InvalidInstructionData)?);
+            let n_rows = usize::from(*instruction_data.get(3).ok_or(ProgramError::InvalidInstructionData)?);
+            let shape = ProofShape::for_default(&statement)
+                .map_err(|e| ProgramError::Custom(e.error_code()))?;
+            split_profile::step_fri_answers_batch(
+                &proof_bytes,
+                &ctx_bytes,
+                &statement,
+                &shape,
+                start_row,
+                n_rows,
+                log_phase_cu,
+            )
+        }
+        15 => {
+            let ctx_account = next_account_info(account_iter)?;
+            let ctx_bytes = ctx_account.try_borrow_data()?;
+            let shape = ProofShape::for_default(&statement)
+                .map_err(|e| ProgramError::Custom(e.error_code()))?;
+            split_profile::step_fri_commit_replay(&proof_bytes, &ctx_bytes, &shape, log_phase_cu)
+        }
+        16 => {
+            let ctx_account = next_account_info(account_iter)?;
+            let ctx_bytes = ctx_account.try_borrow_data()?;
+            let shape = ProofShape::for_default(&statement)
+                .map_err(|e| ProgramError::Custom(e.error_code()))?;
+            split_profile::step_fri_first_layer(&proof_bytes, &ctx_bytes, &shape, log_phase_cu)
+        }
+        17 => {
+            let ctx_account = next_account_info(account_iter)?;
+            let ctx_bytes = ctx_account.try_borrow_data()?;
+            let inner_idx = usize::from(*instruction_data.get(2).ok_or(ProgramError::InvalidInstructionData)?);
+            let shape = ProofShape::for_default(&statement)
+                .map_err(|e| ProgramError::Custom(e.error_code()))?;
+            split_profile::step_fri_inner_layer(
+                &proof_bytes,
+                &ctx_bytes,
+                &shape,
+                inner_idx,
+                log_phase_cu,
+            )
+        }
+        18 => {
+            let ctx_account = next_account_info(account_iter)?;
+            let ctx_bytes = ctx_account.try_borrow_data()?;
+            let shape = ProofShape::for_default(&statement)
+                .map_err(|e| ProgramError::Custom(e.error_code()))?;
+            split_profile::step_fri_last_layer(&proof_bytes, &ctx_bytes, &shape, log_phase_cu)
+        }
+        19 => {
+            let shape = ProofShape::for_default(&statement)
+                .map_err(|e| ProgramError::Custom(e.error_code()))?;
+            split_profile::step_walk_split_no_budget(&proof_bytes, &shape, log_phase_cu)
         }
         _ => return Err(ProgramError::InvalidInstructionData),
     };
