@@ -1,0 +1,26 @@
+# Review D: the 0.4 split-verification design (GPT Astra, read-only)
+
+Reviewed on 6 December 2026 by source inspection only. The advisor's decisions are in `DECISIONS.md` D6. Upstream paths are in `starkware-libs/proving` at the pinned commit.
+
+Reviewed `main@36c22a3`, spike `4ad21e3`, and upstream `303c0167`. No false-proof acceptance path found under the stated account rules. Three design findings:
+
+- **Severity 2: FRI heap sizing omits large witness buffers and their clones.** [§6](../../../docs/plan/m0/DESIGN-0.4-split.md:155) claims FRI steps fit below 32 KiB. **Steps:** use supported `log_n_rows=20`; extend the first-layer hash witness to S0’s permitted bound, leaving transcript inputs unchanged. **Expected:** reach an ordinary witness-length rejection within the allocated frame. **Actual:** the bound permits **94,080 bytes** of hashes; upstream clones the decommitment while retaining the original, requiring **188,160 bytes** for those hashes alone ([fri.rs:541] (upstream `crates/stwo/src/core/fri.rs:541`)). Those figures were computed from the spike’s `decode.rs:307` bound. Actual SBF exhaustion is **UNVERIFIED**. Measure malformed maximum witnesses as well as valid proofs before selecting the common frame or grouping layers.
+
+- **Severity 2: literal `pub` stripping does not establish visibility-only changes.** [§2, route (b)](../../../docs/plan/m0/DESIGN-0.4-split.md:75). **Steps:** change `feature = "prover"` to `feature = "pubprover"` in [fri.rs:832] (upstream `crates/stwo/src/core/fri.rs:832`), then strip `pub` from both versions. **Expected:** CI rejects the changed compilation condition. **Actual:** an in-memory comparison reports identical stripped text, although the FRI tests become disabled under the normal feature. Require an exact approved patch or syntax-aware, allowlisted visibility edits; preserve attributes and literals. A commit-pinned fork improves provenance, but needs the same upstream-diff check and dependency-resolution verification.
+
+- **Severity 3: permissionless steps can make an uploader’s submitted transaction fail and still pay fees.** [§5.5 and §5.8](../../../docs/plan/m0/DESIGN-0.4-split.md:140). **Steps:** uploader submits step `k`; another sender’s identical step lands first. **Expected:** third-party progress is handled without treating the proof as failed or repeatedly retrying stale work. **Actual:** the uploader’s transaction fails the counter check; [Solana still charges its fee](https://solana.com/developers/docs/core/transactions). This cannot debit an unsigned transaction or steal rent, but contradicts “nothing but who pays.” Specify client reconciliation of progress and bounded retries. This is a source-derived race, not a runtime reproduction; upstream S-two has no transaction counterpart.
+
+The requested mathematical checks pass by source inspection:
+
+- Channel use ends at query sampling ([pcs/verifier.rs:74] (upstream `crates/stwo/src/core/pcs/verifier.rs:74`)); the OODS comparison uses stored values without channel access ([verifier.rs:102] (upstream `crates/stwo/src/core/verifier.rs:102`)).
+- Answer batches preserve row results when every column is sliced identically and setup remains unchanged ([pcs/quotients.rs:127] (upstream `crates/stwo/src/core/pcs/quotients.rs:127`)).
+- Digest-only replay works: `commit` first mixes a root, resetting the draw counter, before drawing each alpha ([fri.rs:165] (upstream `crates/stwo/src/core/fri.rs:165`), [keccak256_merkle.rs:53] (upstream `crates/stwo/src/core/vcs_lifted/keccak256_merkle.rs:53`)).
+- Layer calls match `decommit` provided the driver also folds/deduplicates query positions and carries exactly the resulting evaluations ([fri.rs:273] (upstream `crates/stwo/src/core/fri.rs:273`)). Explicitly preserve those lengths: the final check uses truncating `zip` ([fri.rs:328] (upstream `crates/stwo/src/core/fri.rs:328`)).
+
+**D5:** no uncovered proof region or skippable consumer found in the specified sequence. Query-dependent prefixes become exact through consumption checks; S0’s empty-preprocessed-witness check is essential because upstream returns immediately for height zero ([vcs_lifted/verifier.rs:113] (upstream `crates/stwo/src/core/vcs_lifted/verifier.rs:113`)).
+
+**Lifecycle:** no demonstrated forged-state, Begin takeover, unauthorized close, or invalid-proof replay under atomic creation, authentic creator signatures, and the stated bindings. These remain implementation obligations. Leaving rejection unrecorded is sound; deterministic verification failures must terminate client retries. The §5 “iff” also needs completion assumptions: withholding steps or closing the buffer prevents acceptance of valid bytes.
+
+**Unmeasured blockers:** complete FRI-layer costs including reconstruction/folding, repeated answer setup, S3 at the largest supported statement, and upload initialization/sealing. Splitting Merkle levels alone cannot cure an oversized folding phase. Identical resubmission cannot cure deterministic exhaustion.
+
+Files changed: none. No builds, tests, VM runs, deployments, or money movements; runtime equivalence and resource limits remain **UNVERIFIED**, requiring host differential tests and SBF measurements.

@@ -1,6 +1,6 @@
 # Design 0.4: one verification split across transactions
 
-Author: sub builder (Opus), 6 December 2026. Design only: nothing here was compiled or run.
+Author: sub builder (Opus), 6 December 2026. Design only: nothing here was compiled or run. Status: accepted with the changes in `DECISIONS.md` D6.
 
 Sources. Upstream paths are under `crates/stwo/src/core/` in `starkware-libs/proving@303c0167` (read at a local reference checkout (`_ref/proving-ref` beside the repo)). Aten paths marked "branch" are on `t3/s-two-vm-spike`. Costs are the syscall column of `SPIKE-0.1.md` for `wide_fib_cairo_defaults` (70,076 bytes, 67 distinct queries, 9 FRI inner layers). An estimate is a number derived from those measurements by arithmetic shown next to it; anything else is UNVERIFIED.
 
