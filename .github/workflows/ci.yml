@@ -105,3 +105,16 @@ jobs:
           solana --version
           cargo-build-sbf --version
           bash scripts/ci-program.sh
+
+  buffer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+      - id: has
+        run: test -f scripts/ci-buffer.sh && echo "yes=true" >> "$GITHUB_OUTPUT" || echo "no scripts/ci-buffer.sh on this ref"
+      - if: steps.has.outputs.yes
+        name: Proof buffer tests
+        run: bash scripts/ci-buffer.sh
