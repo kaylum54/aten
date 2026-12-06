@@ -56,6 +56,7 @@ pub struct ProofShape {
 
 impl ProofShape {
     /// Compute the exact proof shape for `statement` under `SECURITY_CAIRO_DEFAULT`.
+    #[cfg(any(test, feature = "test-params"))]
     pub fn for_default<S: Statement>(statement: &S) -> Result<Self, VerifierError> {
         Self::for_statement(statement, &SECURITY_CAIRO_DEFAULT)
     }
@@ -70,14 +71,17 @@ impl ProofShape {
         self.pcs_config
     }
 
+    #[cfg(any(test, feature = "test-params"))]
     pub const fn n_trees(&self) -> usize {
         self.n_trees
     }
 
+    #[cfg(any(test, feature = "test-params"))]
     pub const fn n_fri_inner_layers(&self) -> usize {
         self.n_fri_inner_layers
     }
 
+    #[cfg(any(test, feature = "test-params"))]
     pub const fn max_proof_bytes(&self) -> usize {
         self.max_proof_bytes
     }
@@ -194,30 +198,56 @@ fn compute_max_proof_bytes(
         + last_layer_bytes
 }
 
-/// An AIR statement verifiable by `aten-verifier` without touching core verifier logic.
-pub trait Statement {
-    type Component: Component;
+mod sealed {
+    use alloc::vec::Vec;
+    use stwo::core::air::Component;
+    use stwo::core::pcs::TreeVec;
 
-    /// Canonical 32-byte statement identifier (Keccak-256 over domain tag, AIR name, and parameters).
+    pub trait Sealed {
+        type Component: Component;
+
+        /// Construct the upstream S-two component for this statement.
+        fn component(&self) -> Self::Component;
+
+        /// Return `(trace_lifting_log_size, preprocessed_lifting_log_size)` for `log_blowup_factor`.
+        fn lifting_log_sizes(&self, log_blowup_factor: u32) -> (u32, u32);
+
+        /// Column log degree bounds for trees committed before `verify` (preprocessed + trace trees).
+        fn trace_log_degree_bounds(&self) -> TreeVec<Vec<u32>>;
+
+        /// Expected mask sample count per column for every tree (including composition tree).
+        fn sampled_values_lens(&self) -> Vec<Vec<usize>>;
+    }
+}
+
+pub(crate) use sealed::Sealed as StatementInternal;
+
+/// Sealed trait for AIR statements registered inside `aten-verifier` (D2, D5).
+///
+/// External crates cannot implement `Statement`, preventing a caller from
+/// substituting weaker constraints while returning another statement's `id()`.
+///
+/// ```compile_fail
+/// use aten_verifier::Statement;
+///
+/// struct ForgedStatement;
+/// impl Statement for ForgedStatement {
+///     fn id(&self) -> [u8; 32] {
+///         [0u8; 32]
+///     }
+/// }
+/// ```
+pub trait Statement: sealed::Sealed {
+    /// Canonical 32-byte statement identifier derived inside `aten-verifier`
+    /// (Keccak-256 over domain tag, AIR name, and concrete parameters).
     fn id(&self) -> [u8; 32];
-
-    /// Construct the upstream S-two component for this statement.
-    fn component(&self) -> Self::Component;
-
-    /// Return `(trace_lifting_log_size, preprocessed_lifting_log_size)` for `log_blowup_factor`.
-    fn lifting_log_sizes(&self, log_blowup_factor: u32) -> (u32, u32);
-
-    /// Column log degree bounds for trees committed before `verify` (preprocessed + trace trees).
-    fn trace_log_degree_bounds(&self) -> TreeVec<Vec<u32>>;
-
-    /// Expected mask sample count per column for every tree (including composition tree).
-    fn sampled_values_lens(&self) -> Vec<Vec<usize>>;
 }
 
 /// WideFibonacci AIR evaluator matching upstream `crates/examples/src/wide_fibonacci/mod.rs`.
+/// Unreachable from outside `aten-verifier` because `mod statement` is private.
 #[derive(Clone)]
 pub struct WideFibonacciEval<const N: usize> {
-    pub log_n_rows: u32,
+    log_n_rows: u32,
 }
 
 impl<const N: usize> FrameworkEval for WideFibonacciEval<N> {
@@ -245,6 +275,11 @@ impl<const N: usize> FrameworkEval for WideFibonacciEval<N> {
 pub type WideFibonacciComponent<const N: usize> = FrameworkComponent<WideFibonacciEval<N>>;
 
 /// Fixed WideFibonacci<100> statement parameterized by `log_n_rows`.
+///
+/// ```compile_fail
+/// use aten_verifier::WideFibonacciStatement;
+/// let _forged = WideFibonacciStatement { log_n_rows: 10 };
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WideFibonacciStatement {
     log_n_rows: u32,
@@ -285,11 +320,21 @@ impl WideFibonacciStatement {
             self.lifting_log_sizes(SECURITY_TEST_SMALL.log_blowup_factor());
         SECURITY_TEST_SMALL.pcs_config(trace_lift, pp_lift)
     }
+
+    /// Profiling-only read-only accessor returning the statement's upstream `Component`.
+    #[cfg(any(test, feature = "test-params"))]
+    pub fn profile_component(&self) -> impl Component {
+        <Self as StatementInternal>::component(self)
+    }
+
+    /// Profiling-only read-only accessor returning the statement's trace log degree bounds.
+    #[cfg(any(test, feature = "test-params"))]
+    pub fn profile_trace_log_degree_bounds(&self) -> TreeVec<Vec<u32>> {
+        <Self as StatementInternal>::trace_log_degree_bounds(self)
+    }
 }
 
 impl Statement for WideFibonacciStatement {
-    type Component = WideFibonacciComponent<FIB_SEQUENCE_LENGTH>;
-
     fn id(&self) -> [u8; 32] {
         keccak256v(&[
             STATEMENT_ID_DOMAIN_TAG,
@@ -301,6 +346,10 @@ impl Statement for WideFibonacciStatement {
         ])
         .0
     }
+}
+
+impl sealed::Sealed for WideFibonacciStatement {
+    type Component = WideFibonacciComponent<FIB_SEQUENCE_LENGTH>;
 
     fn component(&self) -> Self::Component {
         WideFibonacciComponent::<FIB_SEQUENCE_LENGTH>::new(

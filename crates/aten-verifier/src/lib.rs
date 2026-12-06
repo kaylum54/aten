@@ -1,22 +1,37 @@
 extern crate alloc;
 
-pub mod config;
-pub mod decode;
-pub mod statement;
+mod config;
+mod decode;
+mod statement;
+#[cfg(any(test, feature = "test-params"))]
 pub mod syscall_keccak;
-pub mod transcript;
+#[cfg(not(any(test, feature = "test-params")))]
+mod syscall_keccak;
+mod transcript;
+
+/// True when the test-only `test-params` feature is enabled.
+/// Production program crates assert `!TEST_PARAMS_ENABLED` at compile time
+/// to prevent Cargo workspace feature unification from exposing weak test presets.
+pub const TEST_PARAMS_ENABLED: bool = cfg!(feature = "test-params");
 
 pub use config::{
     MIN_PRODUCTION_SECURITY_BITS, SECURITY_CAIRO_DEFAULT, SecurityConfig, config_id,
 };
+pub use statement::{
+    FIB_SEQUENCE_LENGTH, Statement, WIDE_FIB_MAX_LOG_N_ROWS, WIDE_FIB_MIN_LOG_N_ROWS,
+    WideFibonacciStatement,
+};
+pub use transcript::bind_transcript;
+
 #[cfg(any(test, feature = "test-params"))]
 pub use config::SECURITY_TEST_SMALL;
-pub use decode::decode_checked;
-pub use statement::{
-    FIB_SEQUENCE_LENGTH, ProofShape, Statement, WIDE_FIB_MAX_LOG_N_ROWS, WIDE_FIB_MIN_LOG_N_ROWS,
-    WideFibonacciComponent, WideFibonacciEval, WideFibonacciStatement,
-};
-pub use transcript::{TRANSCRIPT_DOMAIN_WORDS, bind_transcript};
+#[cfg(any(test, feature = "test-params"))]
+pub use decode::{ProofRegionOffsets, decode_checked, validate_proof_bytes_zero_alloc};
+#[cfg(any(test, feature = "test-params"))]
+pub use statement::ProofShape;
+
+use crate::decode::decode_checked as decode_checked_internal;
+use crate::statement::{ProofShape as ProofShapeInternal, StatementInternal};
 
 use stwo::core::channel::{Channel, MerkleChannel};
 use stwo::core::circle::CirclePoint;
@@ -55,21 +70,6 @@ use crate::syscall_keccak::{SolanaKeccak256MerkleChannel, keccak256v};
 ///     log_last_layer_degree_bound: 0,
 ///     n_queries: 70,
 ///     fold_step: 1,
-/// };
-/// ```
-///
-/// ```compile_fail
-/// use aten_verifier::{ProofShape, WideFibonacciStatement};
-/// let _shape = ProofShape {
-///     pcs_config: WideFibonacciStatement::new(10).unwrap().pcs_config_default(),
-///     n_trees: 3,
-///     sampled_values_lens: vec![],
-///     queried_column_counts: vec![],
-///     preprocessed_empty: true,
-///     n_fri_inner_layers: 0,
-///     last_layer_log_size: 0,
-///     last_layer_len: 1,
-///     max_proof_bytes: 0,
 /// };
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,11 +163,26 @@ impl VerifierError {
 /// length before calling upstream `verify`. This prevents the upstream `assert_eq!`
 /// panic at `core/vcs_lifted/verifier.rs:119` and `core/pcs/quotients.rs:124`
 /// without altering or bypassing upstream `verify`.
-fn check_exact_queried_value_counts<MC: MerkleChannel>(
+///
+/// Shared between `verify_inner` and `programs/aten-profile` (under `test-params`).
+#[cfg(any(test, feature = "test-params"))]
+pub fn check_exact_queried_value_counts<MC: MerkleChannel>(
     proof: &StarkProof<MC::H>,
     statement_id: [u8; 32],
     config: PcsConfig,
-    shape: &ProofShape,
+    shape: &ProofShapeInternal,
+) -> Result<(), VerifierError>
+where
+    MC::C: Default,
+{
+    check_exact_queried_value_counts_inner::<MC>(proof, statement_id, config, shape)
+}
+
+fn check_exact_queried_value_counts_inner<MC: MerkleChannel>(
+    proof: &StarkProof<MC::H>,
+    statement_id: [u8; 32],
+    config: PcsConfig,
+    shape: &ProofShapeInternal,
 ) -> Result<(), VerifierError>
 where
     MC::C: Default,
@@ -258,15 +273,15 @@ where
     StarkProof<MC::H>: serde::de::DeserializeOwned,
     S: Statement,
 {
-    let shape = ProofShape::for_statement(statement, security)?;
-    let proof: StarkProof<MC::H> = decode_checked(bytes, &shape)?;
+    let shape = ProofShapeInternal::for_statement(statement, security)?;
+    let proof: StarkProof<MC::H> = decode_checked_internal(bytes, &shape)?;
     let statement_id = statement.id();
     let config = shape.pcs_config();
 
-    check_exact_queried_value_counts::<MC>(&proof, statement_id, config, &shape)?;
+    check_exact_queried_value_counts_inner::<MC>(&proof, statement_id, config, &shape)?;
 
-    let component = statement.component();
-    let sizes = statement.trace_log_degree_bounds();
+    let component = <S as StatementInternal>::component(statement);
+    let sizes = <S as StatementInternal>::trace_log_degree_bounds(statement);
     let mut channel = MC::C::default();
     bind_transcript(&mut channel, statement_id, config);
 

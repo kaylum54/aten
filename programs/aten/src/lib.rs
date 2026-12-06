@@ -7,6 +7,12 @@ use solana_program_entrypoint::entrypoint;
 use solana_program_error::{ProgramError, ProgramResult};
 use solana_pubkey::Pubkey;
 
+// Compile-time prohibition against `test-params` feature unification (Review E finding 4).
+const _: () = assert!(
+    !aten_verifier::TEST_PARAMS_ENABLED,
+    "programs/aten must never be built with aten-verifier/test-params enabled"
+);
+
 entrypoint!(process_instruction);
 
 fn format_hex32<'a>(bytes: &[u8; 32], out: &'a mut [u8; 64]) -> &'a str {

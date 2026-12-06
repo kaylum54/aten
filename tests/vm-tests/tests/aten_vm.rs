@@ -615,7 +615,7 @@ fn native_hash_counts_per_phase() {
         reset_counts();
         let mut last = snapshot_counts();
         let mut rows: Vec<(&'static str, HashCounts)> = Vec::new();
-        let summary = profile_phases::<CountingKeccakMerkleChannel, _, _>(
+        let summary = profile_phases::<CountingKeccakMerkleChannel, _>(
             &bytes,
             &stmt,
             &shape,
@@ -862,7 +862,7 @@ fn build_rule_cases(
         6,
     ));
 
-    // Code 7: SampledValuesShapeMismatch (extra column; extra mask point).
+    // Code 7: SampledValuesShapeMismatch (extra column; extra mask point; Astra 12,000-col OOM case).
     let mut sv_extra_col = base.clone();
     sv_extra_col.0.sampled_values.0[1].push(vec![SecureField::from_u32_unchecked(1, 0, 0, 0)]);
     cases.push((
@@ -879,6 +879,20 @@ fn build_rule_cases(
         5,
         7,
     ));
+    // Review E finding 2: byte 152 (`sampled_values[0].len()`) set to 12,000 with 12,000 empty
+    // vectors inserted (119,788 bytes <= 162,304 cap). Must fail with Custom(7) before allocation,
+    // never abort with OOM.
+    assert_eq!(
+        u64::from_le_bytes(valid_bytes[152..160].try_into().unwrap()),
+        0
+    );
+    let mut astra_12000 = Vec::with_capacity(valid_bytes.len() + 12_000 * 8);
+    astra_12000.extend_from_slice(&valid_bytes[..152]);
+    astra_12000.extend_from_slice(&12_000u64.to_le_bytes());
+    astra_12000.resize(astra_12000.len() + 12_000 * 8, 0u8);
+    astra_12000.extend_from_slice(&valid_bytes[160..]);
+    assert_eq!(astra_12000.len(), 119_788);
+    cases.push(("rule_astra_12000_empty_sampled_cols", astra_12000, 5, 7));
 
     // Code 8: DecommitmentShapeMismatch (pcs/verifier.rs zip_eq panic reproducer).
     let mut extra_decomm = base.clone();
@@ -954,19 +968,74 @@ fn build_rule_cases(
     line_bad_log[off..off + 4].copy_from_slice(&1u32.to_le_bytes());
     cases.push(("rule_last_layer_log_size_1", line_bad_log, 5, 12));
 
-    // Code 13: QueryDependentLengthExceeded (empty qv, qv > n_queries, oversized decomm, oversized fri_witness).
+    // Code 13: QueryDependentLengthExceeded (empty qv, qv > n_queries, oversized trace witness,
+    // oversized FRI first/inner value & hash witnesses — Review E finding 5).
+    let cfg = shape.pcs_config();
+    let n_queries = cfg.fri_params.n_queries;
+    let trace_height = cfg.trace_lifting_log_size as usize;
+    let fold_step = cfg.fri_params.fold_step as usize;
+    let group_size = 1usize << fold_step;
+
     let mut qv_empty = base.clone();
     qv_empty.0.queried_values.0[1][0].clear();
     cases.push(("rule_qv_empty", serialize_fixint(&qv_empty), 5, 13));
+
     let mut qv_over = base.clone();
-    qv_over.0.queried_values.0[1][0] = vec![M31(1); shape.pcs_config().fri_params.n_queries + 1];
+    qv_over.0.queried_values.0[1][0] = vec![M31(1); n_queries + 1];
     cases.push(("rule_qv_exceeds_n_queries", serialize_fixint(&qv_over), 5, 13));
+
+    let mut trace_hw_over = base.clone();
+    trace_hw_over.0.decommitments.0[1].hash_witness =
+        vec![Keccak256Hash([0x22; 32]); n_queries * trace_height + 1];
+    cases.push((
+        "rule_trace_witness_exceeds_bound",
+        serialize_fixint(&trace_hw_over),
+        5,
+        13,
+    ));
+
     let mut fri_w_over = base.clone();
     fri_w_over.0.fri_proof.first_layer.fri_witness =
-        vec![SecureField::from_u32_unchecked(1, 0, 0, 0); shape.pcs_config().fri_params.n_queries + 1];
+        vec![SecureField::from_u32_unchecked(1, 0, 0, 0); n_queries * (group_size - 1) + 1];
     cases.push((
-        "rule_fri_witness_exceeds_bound",
+        "rule_fri_first_val_exceeds_bound",
         serialize_fixint(&fri_w_over),
+        5,
+        13,
+    ));
+
+    let mut fri_first_hw_over = base.clone();
+    fri_first_hw_over
+        .0
+        .fri_proof
+        .first_layer
+        .decommitment
+        .hash_witness = vec![Keccak256Hash([0x33; 32]); n_queries * group_size * trace_height + 1];
+    cases.push((
+        "rule_fri_first_hw_exceeds_bound",
+        serialize_fixint(&fri_first_hw_over),
+        5,
+        13,
+    ));
+
+    let mut fri_inner_w_over = base.clone();
+    fri_inner_w_over.0.fri_proof.inner_layers[0].fri_witness =
+        vec![SecureField::from_u32_unchecked(1, 0, 0, 0); n_queries * (group_size - 1) + 1];
+    cases.push((
+        "rule_fri_inner_val_exceeds_bound",
+        serialize_fixint(&fri_inner_w_over),
+        5,
+        13,
+    ));
+
+    let layer0_height = trace_height - fold_step;
+    let mut fri_inner_hw_over = base.clone();
+    fri_inner_hw_over.0.fri_proof.inner_layers[0]
+        .decommitment
+        .hash_witness = vec![Keccak256Hash([0x44; 32]); n_queries * group_size * layer0_height + 1];
+    cases.push((
+        "rule_fri_inner_hw_exceeds_bound",
+        serialize_fixint(&fri_inner_hw_over),
         5,
         13,
     ));
@@ -1337,5 +1406,72 @@ fn vm_rejects_too_small_heap_frame() {
     let log10_ok = log10_min_ok.expect("cairo-defaults must succeed within 256 KiB heap");
     println!(
         "  32 KiB heap upper bounds: cairo-log5 = {log5_ok} KiB, cairo-defaults = {log10_ok} KiB"
+    );
+
+    // Review E finding 2: Astra's 12,000-column sampled_values case (119,788 bytes) must
+    // return Custom(7) (SampledValuesShapeMismatch) inside the valid proof's own 128 KiB heap
+    // frame without allocating or aborting.
+    let mut astra_12000 = Vec::with_capacity(log5_proof.len() + 12_000 * 8);
+    astra_12000.extend_from_slice(&log5_proof[..152]);
+    astra_12000.extend_from_slice(&12_000u64.to_le_bytes());
+    astra_12000.resize(astra_12000.len() + 12_000 * 8, 0u8);
+    astra_12000.extend_from_slice(&log5_proof[160..]);
+    let r_astra = run_in_litesvm(
+        &aten_bytes,
+        &astra_12000,
+        &[5],
+        SUFFICIENT_CU_BUDGET,
+        log5_ok * 1024,
+    );
+    assert_custom_error(
+        &r_astra,
+        7,
+        "astra 12000-col case inside valid proof's 128 KiB heap frame",
+    );
+    println!(
+        "  [astra 12,000-col case inside {log5_ok} KiB heap] vm=Custom(7) cu={}",
+        r_astra.compute_units
+    );
+}
+
+/// Review E finding 3: `aten-profile` must call the shared `check_exact_queried_value_counts`
+/// so removing the last queried value from every column of trees 1 and 2 returns
+/// `QueriedValuesCountMismatch` (`Custom(15)`) rather than panicking at `vcs_lifted/verifier.rs:119`.
+#[test]
+fn vm_profile_rejects_shortened_queried_values_without_panic() {
+    let profile_bytes = load_so(profile_so_path(), "ATEN_PROFILE_SO");
+    let valid_log5 = load_fixture("wide_fib_cairo_log5.bincode");
+    let s5 = WideFibonacciStatement::new(5).unwrap();
+    let shape5 = ProofShape::for_default(&s5).unwrap();
+
+    let mut short_q = decode_checked::<Keccak256MerkleHasher>(&valid_log5, &shape5).unwrap();
+    for tree in &mut short_q.0.queried_values.0[1..] {
+        for col in tree {
+            assert!(col.len() >= 2);
+            col.pop();
+        }
+    }
+    let mutated = serialize_fixint(&short_q);
+
+    // 1. Native `profile_phases` returns `QueriedValuesCountMismatch` without panicking.
+    let native_res = catch_unwind(AssertUnwindSafe(|| {
+        profile_phases::<SolanaKeccak256MerkleChannel, _>(&mutated, &s5, &shape5, |_| {})
+    }))
+    .expect("native profile_phases must not panic on shortened queried_values");
+    let err = native_res.expect_err("profile_phases must reject shortened queried_values");
+    assert_eq!(err.error_code(), 15);
+
+    // 2. In-VM `aten_profile.so` returns `Custom(15)` without aborting.
+    let r = run_in_litesvm(
+        &profile_bytes,
+        &mutated,
+        &[3, 5],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(&r, 15, "aten_profile shortened queried_values");
+    println!(
+        "  [aten_profile shortened queried_values] native=Custom(15) vm=Custom(15) cu={}",
+        r.compute_units
     );
 }

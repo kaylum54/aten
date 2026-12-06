@@ -9,7 +9,8 @@ use alloc::vec::Vec;
 use core::iter::zip;
 
 use aten_verifier::{
-    ProofShape, Statement, VerifierError, bind_transcript, decode_checked,
+    ProofShape, Statement, VerifierError, WideFibonacciStatement, bind_transcript,
+    check_exact_queried_value_counts, decode_checked,
 };
 use bincode::Options;
 use stwo::core::air::{Component, Components};
@@ -62,9 +63,9 @@ fn extract_composition_oods_eval<H: stwo::core::vcs_lifted::merkle_hasher::Merkl
 /// Runs verification phases while invoking `on_phase(label)` at each phase boundary,
 /// including separate `after_raw_bincode` and `after_decode_checked` markers to
 /// measure the exact CU cost added by `decode_checked`. Never used as a verdict path.
-pub fn profile_phases<MC, S, F>(
+pub fn profile_phases<MC, F>(
     proof_bytes: &[u8],
-    statement: &S,
+    statement: &WideFibonacciStatement,
     shape: &ProofShape,
     mut on_phase: F,
 ) -> Result<PhaseSummary, VerifierError>
@@ -73,7 +74,6 @@ where
     MC::C: Default,
     MC::H: serde::de::DeserializeOwned,
     StarkProof<MC::H>: serde::de::DeserializeOwned,
-    S: Statement,
     F: FnMut(&'static str),
 {
     // Measure raw strict bincode decode vs full `decode_checked`.
@@ -91,12 +91,18 @@ where
 
     let config = shape.pcs_config();
     let statement_id = statement.id();
+    // Run the exact same post-sampling queried-value count check as the production verifier
+    // so shortened queried columns return `QueriedValuesCountMismatch` instead of panicking
+    // at `core/vcs_lifted/verifier.rs:119` (Review E finding 3).
+    check_exact_queried_value_counts::<MC>(&proof, statement_id, config, shape)?;
+    on_phase("after_query_count_check");
+
     let n_fri_inner_layers = proof.0.fri_proof.inner_layers.len();
     let n_tree1_decommit_hashes = proof.0.decommitments[1].hash_witness.len();
     let n_tree2_decommit_hashes = proof.0.decommitments[2].hash_witness.len();
 
-    let component = statement.component();
-    let sizes = statement.trace_log_degree_bounds();
+    let component = statement.profile_component();
+    let sizes = statement.profile_trace_log_degree_bounds();
 
     let mut channel = MC::C::default();
     bind_transcript(&mut channel, statement_id, config);

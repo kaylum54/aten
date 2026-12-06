@@ -62,7 +62,7 @@ pub fn process_instruction(
         0 => {
             let shape = ProofShape::for_test_small(&statement)
                 .map_err(|e| ProgramError::Custom(e.error_code()))?;
-            profile_phases::<Keccak256MerkleChannel, _, _>(
+            profile_phases::<Keccak256MerkleChannel, _>(
                 &proof_bytes,
                 &statement,
                 &shape,
@@ -72,7 +72,7 @@ pub fn process_instruction(
         1 => {
             let shape = ProofShape::for_default(&statement)
                 .map_err(|e| ProgramError::Custom(e.error_code()))?;
-            profile_phases::<Keccak256MerkleChannel, _, _>(
+            profile_phases::<Keccak256MerkleChannel, _>(
                 &proof_bytes,
                 &statement,
                 &shape,
@@ -82,7 +82,7 @@ pub fn process_instruction(
         2 => {
             let shape = ProofShape::for_test_small(&statement)
                 .map_err(|e| ProgramError::Custom(e.error_code()))?;
-            profile_phases::<SolanaKeccak256MerkleChannel, _, _>(
+            profile_phases::<SolanaKeccak256MerkleChannel, _>(
                 &proof_bytes,
                 &statement,
                 &shape,
@@ -92,7 +92,7 @@ pub fn process_instruction(
         3 => {
             let shape = ProofShape::for_default(&statement)
                 .map_err(|e| ProgramError::Custom(e.error_code()))?;
-            profile_phases::<SolanaKeccak256MerkleChannel, _, _>(
+            profile_phases::<SolanaKeccak256MerkleChannel, _>(
                 &proof_bytes,
                 &statement,
                 &shape,

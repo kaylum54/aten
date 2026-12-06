@@ -1,192 +1,126 @@
-//! Strict proof decoding and upfront shape/canonical-field validation (D1, D5).
+//! Strict proof decoding and zero-allocation upfront shape/canonical-field
+//! validation (D1, D5, D6).
 //!
-//! `decode_checked` enforces every structural, size, and field-range invariant
-//! before upstream verification runs, returning a distinct `VerifierError`
-//! variant for each rule.
+//! `validate_proof_bytes_zero_alloc` walks raw bincode fixint bytes once without
+//! allocating and enforces every `decode_checked` rule before any `Vec` is
+//! allocated by `bincode::deserialize`. It also returns the byte offsets of each
+//! top-level proof region so Step 0.4 split verification can reuse the exact same
+//! implementation.
 
+use alloc::string::String;
 use bincode::Options;
-use stwo::core::fields::m31::{BaseField, P};
-use stwo::core::fields::qm31::SecureField;
-use stwo::core::poly::line::LinePoly;
+use stwo::core::fields::m31::P;
 use stwo::core::proof::StarkProof;
 use stwo::core::vcs_lifted::merkle_hasher::MerkleHasherLifted;
 
 use crate::VerifierError;
 use crate::statement::ProofShape;
 
-#[inline]
-fn check_m31(v: BaseField) -> Result<(), VerifierError> {
-    if v.0 >= P {
-        return Err(VerifierError::NonCanonicalFieldElement);
-    }
-    Ok(())
+/// Byte offsets of every top-level region in a validated bincode-encoded `StarkProof`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProofRegionOffsets {
+    pub config: usize,
+    pub commitments: usize,
+    pub oods_proof_of_work: usize,
+    pub sampled_values: usize,
+    pub decommitments: usize,
+    pub queried_values: usize,
+    pub fri_first_layer: usize,
+    pub fri_inner_layers: usize,
+    pub fri_last_layer_poly: usize,
+    pub fri_proof_of_work: usize,
+    pub total_bytes: usize,
 }
 
 #[inline]
-fn check_qm31(v: SecureField) -> Result<(), VerifierError> {
-    for limb in v.to_m31_array() {
-        check_m31(limb)?;
-    }
-    Ok(())
+fn decode_eof_err() -> VerifierError {
+    VerifierError::Decode(bincode::ErrorKind::SizeLimit.into())
 }
 
-/// Validates `LinePoly`'s coefficient count and private `log_size` field without
-/// calling `LinePoly::len()` (which panics at `core/poly/line.rs:146` when
-/// `log_size >= 64` or disagrees with `coeffs.len()`).
-fn check_last_layer_poly(
-    poly: &LinePoly,
-    expected_len: usize,
-    expected_log_size: u32,
-) -> Result<(), VerifierError> {
-    let coeffs: &[SecureField] = poly;
-    if coeffs.len() != expected_len {
-        return Err(VerifierError::LastLayerPolyShapeMismatch);
-    }
-    // `LinePoly` bincode layout: `u64 len || coeffs[0..len] (16 B each) || u32 log_size`.
-    let encoded = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .serialize(poly)
-        .map_err(|_| VerifierError::LastLayerPolyShapeMismatch)?;
-    if encoded.len() != 8 + expected_len * 16 + 4 {
-        return Err(VerifierError::LastLayerPolyShapeMismatch);
-    }
-    let actual_log_size =
-        u32::from_le_bytes(encoded[encoded.len() - 4..].try_into().unwrap());
-    if actual_log_size != expected_log_size {
-        return Err(VerifierError::LastLayerPolyShapeMismatch);
-    }
-    for &coeff in coeffs {
-        check_qm31(coeff)?;
-    }
-    Ok(())
+#[inline]
+fn decode_trailing_err() -> VerifierError {
+    VerifierError::Decode(bincode::ErrorKind::Custom(String::from("trailing bytes")).into())
 }
 
-/// Zero-allocation pre-validation of every bincode fixint `Vec` length prefix
-/// in `StarkProof<H>`.
-///
-/// `serde`'s `Vec::deserialize` caps pre-allocation at 1 MiB (`cautious_size_hint`),
-/// which succeeds on host (returning `UnexpectedEof`) but triggers OOM on Solana's
-/// 256 KiB SBF heap when a single bit flip corrupts a `u64` length prefix (e.g. `0`
-/// flipped to `2^32`). Walking the exact fixint layout up front ensures every
-/// impossible length returns `VerifierError::Decode` identically on host and SBF
-/// with zero heap allocation.
 struct BincodeCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> BincodeCursor<'a> {
+    #[inline]
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
 
+    #[inline]
     fn remaining(&self) -> usize {
         self.bytes.len() - self.pos
     }
 
+    #[inline]
     fn skip(&mut self, n: usize) -> Result<(), VerifierError> {
         let next = self
             .pos
             .checked_add(n)
             .filter(|&end| end <= self.bytes.len())
-            .ok_or_else(|| VerifierError::Decode(bincode::ErrorKind::SizeLimit.into()))?;
+            .ok_or_else(decode_eof_err)?;
         self.pos = next;
         Ok(())
     }
 
-    fn read_u64_len(&mut self, min_elem_bytes: usize) -> Result<usize, VerifierError> {
+    #[inline]
+    fn read_u32(&mut self) -> Result<u32, VerifierError> {
+        if self.remaining() < 4 {
+            return Err(decode_eof_err());
+        }
+        let val = u32::from_le_bytes(self.bytes[self.pos..self.pos + 4].try_into().unwrap());
+        self.pos += 4;
+        Ok(val)
+    }
+
+    #[inline]
+    fn read_u64(&mut self) -> Result<u64, VerifierError> {
         if self.remaining() < 8 {
-            return Err(VerifierError::Decode(bincode::ErrorKind::SizeLimit.into()));
+            return Err(decode_eof_err());
         }
-        let raw = u64::from_le_bytes(self.bytes[self.pos..self.pos + 8].try_into().unwrap());
+        let val = u64::from_le_bytes(self.bytes[self.pos..self.pos + 8].try_into().unwrap());
         self.pos += 8;
-        let len = usize::try_from(raw)
-            .map_err(|_| VerifierError::Decode(bincode::ErrorKind::SizeLimit.into()))?;
-        let needed = len
-            .checked_mul(min_elem_bytes)
-            .ok_or_else(|| VerifierError::Decode(bincode::ErrorKind::SizeLimit.into()))?;
-        if needed > self.remaining() {
-            return Err(VerifierError::Decode(bincode::ErrorKind::SizeLimit.into()));
+        Ok(val)
+    }
+
+    #[inline]
+    fn check_m31_words(&mut self, n_words: usize) -> Result<(), VerifierError> {
+        let byte_len = n_words.checked_mul(4).ok_or_else(decode_eof_err)?;
+        let end = self
+            .pos
+            .checked_add(byte_len)
+            .filter(|&e| e <= self.bytes.len())
+            .ok_or_else(decode_eof_err)?;
+        let slice = &self.bytes[self.pos..end];
+        for chunk in slice.chunks_exact(4) {
+            let word = u32::from_le_bytes(chunk.try_into().unwrap());
+            if word >= P {
+                return Err(VerifierError::NonCanonicalFieldElement);
+            }
         }
-        Ok(len)
+        self.pos = end;
+        Ok(())
     }
 }
 
-fn prevalidate_bincode_bounds(bytes: &[u8], hash_bytes: usize) -> Result<(), VerifierError> {
-    let mut cur = BincodeCursor::new(bytes);
-
-    // 1. config: PcsConfig (32 bytes fixint)
-    cur.skip(32)?;
-
-    // 2. commitments: TreeVec<H::Hash>
-    let n_comm = cur.read_u64_len(hash_bytes)?;
-    cur.skip(n_comm * hash_bytes)?;
-
-    // 3. oods_proof_of_work: u64
-    cur.skip(8)?;
-
-    // 4. sampled_values: TreeVec<ColumnVec<Vec<SecureField>>>
-    let sv_trees = cur.read_u64_len(8)?;
-    for _ in 0..sv_trees {
-        let sv_cols = cur.read_u64_len(8)?;
-        for _ in 0..sv_cols {
-            let sv_pts = cur.read_u64_len(16)?;
-            cur.skip(sv_pts * 16)?;
-        }
-    }
-
-    // 5. decommitments: TreeVec<MerkleDecommitmentLifted<H>>
-    let dc_trees = cur.read_u64_len(8)?;
-    for _ in 0..dc_trees {
-        let n_hashes = cur.read_u64_len(hash_bytes)?;
-        cur.skip(n_hashes * hash_bytes)?;
-    }
-
-    // 6. queried_values: TreeVec<ColumnVec<Vec<BaseField>>>
-    let qv_trees = cur.read_u64_len(8)?;
-    for _ in 0..qv_trees {
-        let qv_cols = cur.read_u64_len(8)?;
-        for _ in 0..qv_cols {
-            let qv_vals = cur.read_u64_len(4)?;
-            cur.skip(qv_vals * 4)?;
-        }
-    }
-
-    // 7. fri_proof.first_layer: FriLayerProof<H>
-    let first_fw = cur.read_u64_len(16)?;
-    cur.skip(first_fw * 16)?;
-    let first_hw = cur.read_u64_len(hash_bytes)?;
-    cur.skip(first_hw * hash_bytes)?;
-    cur.skip(hash_bytes)?;
-
-    // 8. fri_proof.inner_layers: Vec<FriLayerProof<H>>
-    let n_layers = cur.read_u64_len(16 + hash_bytes)?;
-    for _ in 0..n_layers {
-        let fw = cur.read_u64_len(16)?;
-        cur.skip(fw * 16)?;
-        let hw = cur.read_u64_len(hash_bytes)?;
-        cur.skip(hw * hash_bytes)?;
-        cur.skip(hash_bytes)?;
-    }
-
-    // 9. fri_proof.last_layer_poly: LinePoly { coeffs: Vec<SecureField>, log_size: u32 }
-    let n_coeffs = cur.read_u64_len(16)?;
-    cur.skip(n_coeffs * 16)?;
-    cur.skip(4)?;
-
-    // 10. fri_proof.proof_of_work: u64
-    cur.skip(8)?;
-
-    Ok(())
-}
-
-/// Strictly decode `bytes` into a `StarkProof<H>` and validate all shape,
-/// config, query-bound, and canonical-M31 invariants implied by `shape`.
-pub fn decode_checked<H>(bytes: &[u8], shape: &ProofShape) -> Result<StarkProof<H>, VerifierError>
-where
-    H: serde::de::DeserializeOwned + MerkleHasherLifted,
-    StarkProof<H>: serde::de::DeserializeOwned,
-{
+/// Zero-allocation single-pass validator over raw bincode fixint `StarkProof<H>` bytes.
+///
+/// Enforces every `decode_checked` rule (proof byte cap, config equality, exact fixed
+/// vector lengths, empty preprocessed tree, bounded query-dependent lengths, exact
+/// `LinePoly` coefficient count and private `log_size`, canonical `M31 < 2^31 - 1`
+/// across all five field containers, and absence of trailing bytes) before any heap
+/// allocation occurs.
+pub fn validate_proof_bytes_zero_alloc(
+    bytes: &[u8],
+    shape: &ProofShape,
+    hash_bytes: usize,
+) -> Result<ProofRegionOffsets, VerifierError> {
     // 1. Hard upper bound on serialized proof byte length.
     if bytes.len() > shape.max_proof_bytes {
         return Err(VerifierError::ProofTooLarge {
@@ -195,166 +129,251 @@ where
         });
     }
 
-    // 2. Zero-allocation length-prefix pre-validation + strict bincode 1.x decode
-    //    (fixed-width integers, bounded allocation, no trailing bytes).
-    prevalidate_bincode_bounds(bytes, core::mem::size_of::<H::Hash>())?;
-    let proof: StarkProof<H> = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(bytes.len() as u64)
-        .reject_trailing_bytes()
-        .deserialize(bytes)?;
+    let mut cur = BincodeCursor::new(bytes);
 
-    // 3. Embedded proof config must exactly match the pinned constant config.
-    if proof.config != shape.pcs_config {
+    // 2. config: PcsConfig (32 bytes fixint: FriParams + two lifting log sizes).
+    let config_offset = cur.pos;
+    let pow_bits = cur.read_u32()?;
+    let log_blowup_factor = cur.read_u32()?;
+    let log_last_layer_degree_bound = cur.read_u32()?;
+    let n_queries_raw = cur.read_u64()?;
+    let fold_step = cur.read_u32()?;
+    let trace_lifting_log_size = cur.read_u32()?;
+    let preprocessed_lifting_log_size = cur.read_u32()?;
+
+    let expected_cfg = shape.pcs_config;
+    if pow_bits != expected_cfg.fri_params.pow_bits
+        || log_blowup_factor != expected_cfg.fri_params.log_blowup_factor
+        || log_last_layer_degree_bound != expected_cfg.fri_params.log_last_layer_degree_bound
+        || n_queries_raw != expected_cfg.fri_params.n_queries as u64
+        || fold_step != expected_cfg.fri_params.fold_step
+        || trace_lifting_log_size != expected_cfg.trace_lifting_log_size
+        || preprocessed_lifting_log_size != expected_cfg.preprocessed_lifting_log_size
+    {
         return Err(VerifierError::ConfigMismatch);
     }
 
-    // 4. Exact commitment root count.
-    if proof.commitments.len() != shape.n_trees {
+    // 3. commitments: TreeVec<H::Hash>.
+    let commitments_offset = cur.pos;
+    let n_comm = cur.read_u64()?;
+    if n_comm != shape.n_trees as u64 {
         return Err(VerifierError::CommitmentCountMismatch {
             expected: shape.n_trees,
-            actual: proof.commitments.len(),
+            actual: usize::try_from(n_comm).unwrap_or(usize::MAX),
         });
     }
+    let comm_bytes = shape
+        .n_trees
+        .checked_mul(hash_bytes)
+        .ok_or_else(decode_eof_err)?;
+    cur.skip(comm_bytes)?;
 
-    // 5. Exact sampled_values shape (trees, columns per tree, mask points per column).
-    if proof.sampled_values.len() != shape.n_trees {
+    // 4. oods_proof_of_work: u64.
+    let oods_pow_offset = cur.pos;
+    cur.skip(8)?;
+
+    // 5. sampled_values: TreeVec<ColumnVec<Vec<SecureField>>> (exact shape + canonical M31).
+    let sampled_values_offset = cur.pos;
+    let sv_trees = cur.read_u64()?;
+    if sv_trees != shape.n_trees as u64 {
         return Err(VerifierError::SampledValuesShapeMismatch);
     }
-    for (tree_cols, expected_tree_cols) in proof
-        .sampled_values
-        .iter()
-        .zip(shape.sampled_values_lens.iter())
-    {
-        if tree_cols.len() != expected_tree_cols.len() {
+    for expected_tree_cols in &shape.sampled_values_lens {
+        let sv_cols = cur.read_u64()?;
+        if sv_cols != expected_tree_cols.len() as u64 {
             return Err(VerifierError::SampledValuesShapeMismatch);
         }
-        for (col_samples, &expected_len) in tree_cols.iter().zip(expected_tree_cols.iter()) {
-            if col_samples.len() != expected_len {
+        for &expected_pts in expected_tree_cols {
+            let sv_pts = cur.read_u64()?;
+            if sv_pts != expected_pts as u64 {
                 return Err(VerifierError::SampledValuesShapeMismatch);
             }
+            let m31_words = expected_pts.checked_mul(4).ok_or_else(decode_eof_err)?;
+            cur.check_m31_words(m31_words)?;
         }
     }
 
-    let n_queries = shape.pcs_config.fri_params.n_queries;
-    let trace_height = shape.pcs_config.trace_lifting_log_size as usize;
+    let n_queries = expected_cfg.fri_params.n_queries;
+    let trace_height = expected_cfg.trace_lifting_log_size as usize;
+    let max_trace_witness = n_queries.saturating_mul(trace_height);
 
-    // 6. Decommitments tree count, empty preprocessed witness check, and per-tree witness bounds.
-    if proof.decommitments.len() != shape.n_trees {
+    // 6. decommitments: TreeVec<MerkleDecommitmentLifted<H>>.
+    let decommitments_offset = cur.pos;
+    let dc_trees = cur.read_u64()?;
+    if dc_trees != shape.n_trees as u64 {
         return Err(VerifierError::DecommitmentShapeMismatch);
     }
-    if shape.preprocessed_empty && !proof.decommitments[0].hash_witness.is_empty() {
-        return Err(VerifierError::PreprocessedNotEmpty);
-    }
-    let max_trace_witness = n_queries.saturating_mul(trace_height);
-    for (tree_idx, decommitment) in proof.decommitments.iter().enumerate() {
+    for tree_idx in 0..shape.n_trees {
+        let n_hashes = cur.read_u64()?;
         if tree_idx == 0 && shape.preprocessed_empty {
+            if n_hashes != 0 {
+                return Err(VerifierError::PreprocessedNotEmpty);
+            }
             continue;
         }
-        if decommitment.hash_witness.len() > max_trace_witness {
+        if n_hashes > max_trace_witness as u64 {
             return Err(VerifierError::QueryDependentLengthExceeded);
         }
+        let skip_bytes = (n_hashes as usize)
+            .checked_mul(hash_bytes)
+            .ok_or_else(decode_eof_err)?;
+        cur.skip(skip_bytes)?;
     }
 
-    // 7. Queried values tree count, column counts, empty preprocessed check, and query bounds.
-    if proof.queried_values.len() != shape.n_trees {
+    // 7. queried_values: TreeVec<ColumnVec<Vec<BaseField>>> (exact col shape, bounds, canonical M31).
+    let queried_values_offset = cur.pos;
+    let qv_trees = cur.read_u64()?;
+    if qv_trees != shape.n_trees as u64 {
         return Err(VerifierError::QueriedValuesShapeMismatch);
     }
-    if shape.preprocessed_empty && !proof.queried_values[0].is_empty() {
-        return Err(VerifierError::PreprocessedNotEmpty);
-    }
     let mut shared_query_len: Option<usize> = None;
-    for (tree_idx, (tree_vals, &expected_cols)) in proof
-        .queried_values
-        .iter()
-        .zip(shape.queried_column_counts.iter())
-        .enumerate()
-    {
-        if tree_vals.len() != expected_cols {
-            return Err(VerifierError::QueriedValuesShapeMismatch);
-        }
+    for (tree_idx, &expected_cols) in shape.queried_column_counts.iter().enumerate() {
+        let qv_cols = cur.read_u64()?;
         if tree_idx == 0 && shape.preprocessed_empty {
+            if qv_cols != 0 {
+                return Err(VerifierError::PreprocessedNotEmpty);
+            }
             continue;
         }
-        for col_vals in tree_vals {
-            if col_vals.is_empty() || col_vals.len() > n_queries {
+        if qv_cols != expected_cols as u64 {
+            return Err(VerifierError::QueriedValuesShapeMismatch);
+        }
+        for _ in 0..expected_cols {
+            let n_vals = cur.read_u64()?;
+            if n_vals == 0 || n_vals > n_queries as u64 {
                 return Err(VerifierError::QueryDependentLengthExceeded);
             }
+            let n_vals_usize = n_vals as usize;
             if tree_idx > 0 {
                 match shared_query_len {
-                    None => shared_query_len = Some(col_vals.len()),
-                    Some(prev) if prev != col_vals.len() => {
+                    None => shared_query_len = Some(n_vals_usize),
+                    Some(prev) if prev != n_vals_usize => {
                         return Err(VerifierError::QueriedValuesShapeMismatch);
                     }
                     Some(_) => {}
                 }
             }
+            cur.check_m31_words(n_vals_usize)?;
         }
     }
 
-    // 8. Exact FRI inner layer count.
-    if proof.fri_proof.inner_layers.len() != shape.n_fri_inner_layers {
-        return Err(VerifierError::FriInnerLayerCountMismatch {
-            expected: shape.n_fri_inner_layers,
-            actual: proof.fri_proof.inner_layers.len(),
-        });
-    }
-
-    // 9. Query-dependent bounds on FRI first layer and inner layers.
-    let fold_step = shape.pcs_config.fri_params.fold_step as usize;
-    let group_size = 1usize << fold_step;
+    let fold_step_usize = expected_cfg.fri_params.fold_step as usize;
+    let group_size = 1usize << fold_step_usize;
     let max_fri_witness = n_queries.saturating_mul(group_size - 1);
     let max_first_layer_hashes = n_queries
         .saturating_mul(group_size)
         .saturating_mul(trace_height);
-    if proof.fri_proof.first_layer.fri_witness.len() > max_fri_witness
-        || proof.fri_proof.first_layer.decommitment.hash_witness.len() > max_first_layer_hashes
-    {
+
+    // 8. fri_proof.first_layer: FriLayerProof<H>.
+    let fri_first_layer_offset = cur.pos;
+    let first_fw = cur.read_u64()?;
+    if first_fw > max_fri_witness as u64 {
         return Err(VerifierError::QueryDependentLengthExceeded);
     }
-    for (layer_idx, layer) in proof.fri_proof.inner_layers.iter().enumerate() {
-        let layer_height = trace_height.saturating_sub((layer_idx + 1).saturating_mul(fold_step));
+    let first_fw_words = (first_fw as usize)
+        .checked_mul(4)
+        .ok_or_else(decode_eof_err)?;
+    cur.check_m31_words(first_fw_words)?;
+
+    let first_hw = cur.read_u64()?;
+    if first_hw > max_first_layer_hashes as u64 {
+        return Err(VerifierError::QueryDependentLengthExceeded);
+    }
+    let first_hw_bytes = (first_hw as usize)
+        .checked_mul(hash_bytes)
+        .ok_or_else(decode_eof_err)?;
+    cur.skip(first_hw_bytes)?;
+    cur.skip(hash_bytes)?; // commitment
+
+    // 9. fri_proof.inner_layers: Vec<FriLayerProof<H>>.
+    let fri_inner_layers_offset = cur.pos;
+    let n_layers = cur.read_u64()?;
+    if n_layers != shape.n_fri_inner_layers as u64 {
+        return Err(VerifierError::FriInnerLayerCountMismatch {
+            expected: shape.n_fri_inner_layers,
+            actual: usize::try_from(n_layers).unwrap_or(usize::MAX),
+        });
+    }
+    for layer_idx in 0..shape.n_fri_inner_layers {
+        let layer_height = trace_height.saturating_sub((layer_idx + 1).saturating_mul(fold_step_usize));
         let max_layer_hashes = n_queries
             .saturating_mul(group_size)
             .saturating_mul(layer_height);
-        if layer.fri_witness.len() > max_fri_witness
-            || layer.decommitment.hash_witness.len() > max_layer_hashes
-        {
+
+        let fw = cur.read_u64()?;
+        if fw > max_fri_witness as u64 {
             return Err(VerifierError::QueryDependentLengthExceeded);
         }
+        let fw_words = (fw as usize).checked_mul(4).ok_or_else(decode_eof_err)?;
+        cur.check_m31_words(fw_words)?;
+
+        let hw = cur.read_u64()?;
+        if hw > max_layer_hashes as u64 {
+            return Err(VerifierError::QueryDependentLengthExceeded);
+        }
+        let hw_bytes = (hw as usize)
+            .checked_mul(hash_bytes)
+            .ok_or_else(decode_eof_err)?;
+        cur.skip(hw_bytes)?;
+        cur.skip(hash_bytes)?; // commitment
     }
 
-    // 10. FRI last-layer polynomial exact length and private `log_size` (also checks canonical M31).
-    check_last_layer_poly(
-        &proof.fri_proof.last_layer_poly,
-        shape.last_layer_len,
-        shape.last_layer_log_size,
-    )?;
-
-    // 11. Canonical M31 check (< 2^31 - 1) across every remaining field container.
-    for tree in proof.sampled_values.iter() {
-        for col in tree.iter() {
-            for &val in col.iter() {
-                check_qm31(val)?;
-            }
-        }
+    // 10. fri_proof.last_layer_poly: LinePoly { coeffs: Vec<SecureField>, log_size: u32 }.
+    // Validates exact coefficient count, canonical M31 limbs, and private `log_size`
+    // without calling `LinePoly::len()` (prevents `core/poly/line.rs:146` panic).
+    let fri_last_layer_poly_offset = cur.pos;
+    let n_coeffs = cur.read_u64()?;
+    if n_coeffs != shape.last_layer_len as u64 {
+        return Err(VerifierError::LastLayerPolyShapeMismatch);
     }
-    for tree in proof.queried_values.iter() {
-        for col in tree.iter() {
-            for &val in col.iter() {
-                check_m31(val)?;
-            }
-        }
-    }
-    for &val in proof.fri_proof.first_layer.fri_witness.iter() {
-        check_qm31(val)?;
-    }
-    for layer in proof.fri_proof.inner_layers.iter() {
-        for &val in layer.fri_witness.iter() {
-            check_qm31(val)?;
-        }
+    let last_words = shape
+        .last_layer_len
+        .checked_mul(4)
+        .ok_or_else(decode_eof_err)?;
+    cur.check_m31_words(last_words)?;
+    let log_size = cur.read_u32()?;
+    if log_size != shape.last_layer_log_size {
+        return Err(VerifierError::LastLayerPolyShapeMismatch);
     }
 
+    // 11. fri_proof.proof_of_work: u64.
+    let fri_pow_offset = cur.pos;
+    cur.skip(8)?;
+
+    // 12. Strict EOF: no trailing bytes allowed.
+    if cur.pos != bytes.len() {
+        return Err(decode_trailing_err());
+    }
+
+    Ok(ProofRegionOffsets {
+        config: config_offset,
+        commitments: commitments_offset,
+        oods_proof_of_work: oods_pow_offset,
+        sampled_values: sampled_values_offset,
+        decommitments: decommitments_offset,
+        queried_values: queried_values_offset,
+        fri_first_layer: fri_first_layer_offset,
+        fri_inner_layers: fri_inner_layers_offset,
+        fri_last_layer_poly: fri_last_layer_poly_offset,
+        fri_proof_of_work: fri_pow_offset,
+        total_bytes: cur.pos,
+    })
+}
+
+/// Strictly decode `bytes` into a `StarkProof<H>` after zero-allocation
+/// validation of every shape, config, query-bound, and canonical-M31 invariant
+/// implied by `shape`.
+pub fn decode_checked<H>(bytes: &[u8], shape: &ProofShape) -> Result<StarkProof<H>, VerifierError>
+where
+    H: serde::de::DeserializeOwned + MerkleHasherLifted,
+    StarkProof<H>: serde::de::DeserializeOwned,
+{
+    let _offsets = validate_proof_bytes_zero_alloc(bytes, shape, core::mem::size_of::<H::Hash>())?;
+    let proof: StarkProof<H> = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(bytes.len() as u64)
+        .reject_trailing_bytes()
+        .deserialize(bytes)?;
     Ok(proof)
 }
 
@@ -365,7 +384,8 @@ mod tests {
 
     use stwo::core::fields::cm31::CM31;
     use stwo::core::fields::m31::M31;
-    use stwo::core::fields::qm31::QM31;
+    use stwo::core::fields::qm31::{QM31, SecureField};
+    use stwo::core::poly::line::LinePoly;
     use stwo::core::vcs::keccak256_hash::Keccak256Hash;
     use stwo::core::vcs_lifted::keccak256_merkle::Keccak256MerkleHasher;
     use stwo::core::vcs_lifted::verifier::MerkleDecommitmentLifted;
@@ -410,17 +430,33 @@ mod tests {
     }
 
     #[test]
-    fn decode_checked_accepts_all_valid_fixtures() {
-        assert!(
-            decode_checked::<Keccak256MerkleHasher>(small_fixture_bytes(), &small_shape()).is_ok()
-        );
+    fn decode_checked_accepts_all_valid_fixtures_and_returns_exact_offsets() {
+        let shape4 = small_shape();
+        let off4 = validate_proof_bytes_zero_alloc(small_fixture_bytes(), &shape4, 32).unwrap();
+        assert_eq!(off4.config, 0);
+        assert_eq!(off4.commitments, 32);
+        assert_eq!(off4.oods_proof_of_work, 136);
+        assert_eq!(off4.sampled_values, 144);
+        assert_eq!(off4.fri_proof_of_work, small_fixture_bytes().len() - 8);
+        assert_eq!(off4.total_bytes, small_fixture_bytes().len());
+        assert!(decode_checked::<Keccak256MerkleHasher>(small_fixture_bytes(), &shape4).is_ok());
 
         let s5 = WideFibonacciStatement::new(5).unwrap();
         let shape5 = ProofShape::for_default(&s5).unwrap();
-        assert!(decode_checked::<Keccak256MerkleHasher>(cairo_log5_fixture_bytes(), &shape5).is_ok());
+        let off5 =
+            validate_proof_bytes_zero_alloc(cairo_log5_fixture_bytes(), &shape5, 32).unwrap();
+        assert_eq!(off5.sampled_values, 144);
+        assert_eq!(off5.total_bytes, cairo_log5_fixture_bytes().len());
+        assert!(
+            decode_checked::<Keccak256MerkleHasher>(cairo_log5_fixture_bytes(), &shape5).is_ok()
+        );
 
         let s10 = WideFibonacciStatement::new(10).unwrap();
         let shape10 = ProofShape::for_default(&s10).unwrap();
+        let off10 =
+            validate_proof_bytes_zero_alloc(cairo_defaults_fixture_bytes(), &shape10, 32).unwrap();
+        assert_eq!(off10.sampled_values, 144);
+        assert_eq!(off10.total_bytes, cairo_defaults_fixture_bytes().len());
         assert!(
             decode_checked::<Keccak256MerkleHasher>(cairo_defaults_fixture_bytes(), &shape10)
                 .is_ok()
@@ -443,11 +479,19 @@ mod tests {
         let mut with_trailing = small_fixture_bytes().to_vec();
         with_trailing.push(0);
         assert!(matches!(
+            validate_proof_bytes_zero_alloc(&with_trailing, &shape, 32),
+            Err(VerifierError::Decode(_))
+        ));
+        assert!(matches!(
             decode_checked::<Keccak256MerkleHasher>(&with_trailing, &shape),
             Err(VerifierError::Decode(_))
         ));
 
         let truncated = &small_fixture_bytes()[..small_fixture_bytes().len() / 2];
+        assert!(matches!(
+            validate_proof_bytes_zero_alloc(truncated, &shape, 32),
+            Err(VerifierError::Decode(_))
+        ));
         assert!(matches!(
             decode_checked::<Keccak256MerkleHasher>(truncated, &shape),
             Err(VerifierError::Decode(_))
@@ -505,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_sampled_values_shape_mismatch() {
+    fn rejects_sampled_values_shape_mismatch_and_astra_12000_cols_case() {
         let shape = small_shape();
         let base = decode_checked::<Keccak256MerkleHasher>(small_fixture_bytes(), &shape).unwrap();
 
@@ -536,6 +580,29 @@ mod tests {
             decode_checked::<Keccak256MerkleHasher>(&serialize(&short_sample), &shape),
             Err(VerifierError::SampledValuesShapeMismatch)
         ));
+
+        // Review E finding 2: in `wide_fib_cairo_log5`, replace the zero column count at
+        // byte 152 with 12,000 and insert 12,000 empty vectors (119,788 bytes <= 162,304 cap).
+        // Must be rejected before allocation with `SampledValuesShapeMismatch`.
+        let s5 = WideFibonacciStatement::new(5).unwrap();
+        let shape5 = ProofShape::for_default(&s5).unwrap();
+        let orig5 = cairo_log5_fixture_bytes();
+        assert_eq!(u64::from_le_bytes(orig5[152..160].try_into().unwrap()), 0);
+        let mut astra_oom = Vec::with_capacity(orig5.len() + 12_000 * 8);
+        astra_oom.extend_from_slice(&orig5[..152]);
+        astra_oom.extend_from_slice(&12_000u64.to_le_bytes());
+        astra_oom.resize(astra_oom.len() + 12_000 * 8, 0u8);
+        astra_oom.extend_from_slice(&orig5[160..]);
+        assert_eq!(astra_oom.len(), 119_788);
+        assert!(astra_oom.len() <= shape5.max_proof_bytes());
+        assert!(matches!(
+            validate_proof_bytes_zero_alloc(&astra_oom, &shape5, 32),
+            Err(VerifierError::SampledValuesShapeMismatch)
+        ));
+        assert!(matches!(
+            decode_checked::<Keccak256MerkleHasher>(&astra_oom, &shape5),
+            Err(VerifierError::SampledValuesShapeMismatch)
+        ));
     }
 
     #[test]
@@ -544,15 +611,19 @@ mod tests {
         let base = decode_checked::<Keccak256MerkleHasher>(small_fixture_bytes(), &shape).unwrap();
 
         let mut extra_decomm = base.clone();
-        extra_decomm.0.decommitments.0.push(MerkleDecommitmentLifted {
-            hash_witness: vec![],
-        });
+        extra_decomm
+            .0
+            .decommitments
+            .0
+            .push(MerkleDecommitmentLifted {
+                hash_witness: vec![],
+            });
         assert!(matches!(
             decode_checked::<Keccak256MerkleHasher>(&serialize(&extra_decomm), &shape),
             Err(VerifierError::DecommitmentShapeMismatch)
         ));
 
-        // Astra finding 2: junk witness on empty preprocessed tree.
+        // Review A finding 2: junk witness on empty preprocessed tree.
         let mut junk_pp = base.clone();
         junk_pp.0.decommitments.0[0]
             .hash_witness
@@ -612,6 +683,71 @@ mod tests {
         ));
     }
 
+    /// Review E finding 5: targeted oversized-container tests for the trace Merkle
+    /// witness bound, FRI first-layer and inner-layer hash-witness bounds, and FRI
+    /// first-layer and inner-layer value-witness bounds.
+    #[test]
+    fn rejects_oversized_trace_and_fri_witness_containers() {
+        let shape = small_shape();
+        let base = decode_checked::<Keccak256MerkleHasher>(small_fixture_bytes(), &shape).unwrap();
+        let cfg = shape.pcs_config();
+        let n_queries = cfg.fri_params.n_queries;
+        let trace_height = cfg.trace_lifting_log_size as usize;
+        let fold_step = cfg.fri_params.fold_step as usize;
+        let group_size = 1usize << fold_step;
+
+        // 1. Oversized trace Merkle witness (`decommitments[1].hash_witness`).
+        let max_trace_witness = n_queries * trace_height;
+        let mut over_trace_hw = base.clone();
+        over_trace_hw.0.decommitments.0[1].hash_witness =
+            vec![Keccak256Hash([0x22; 32]); max_trace_witness + 1];
+        assert!(matches!(
+            decode_checked::<Keccak256MerkleHasher>(&serialize(&over_trace_hw), &shape),
+            Err(VerifierError::QueryDependentLengthExceeded)
+        ));
+
+        // 2. Oversized FRI first-layer value witness.
+        let max_fri_witness = n_queries * (group_size - 1);
+        let mut over_first_fw = base.clone();
+        over_first_fw.0.fri_proof.first_layer.fri_witness =
+            vec![SecureField::from(M31(1)); max_fri_witness + 1];
+        assert!(matches!(
+            decode_checked::<Keccak256MerkleHasher>(&serialize(&over_first_fw), &shape),
+            Err(VerifierError::QueryDependentLengthExceeded)
+        ));
+
+        // 3. Oversized FRI first-layer hash witness.
+        let max_first_hw = n_queries * group_size * trace_height;
+        let mut over_first_hw = base.clone();
+        over_first_hw.0.fri_proof.first_layer.decommitment.hash_witness =
+            vec![Keccak256Hash([0x33; 32]); max_first_hw + 1];
+        assert!(matches!(
+            decode_checked::<Keccak256MerkleHasher>(&serialize(&over_first_hw), &shape),
+            Err(VerifierError::QueryDependentLengthExceeded)
+        ));
+
+        // 4. Oversized FRI inner-layer value witness.
+        let mut over_inner_fw = base.clone();
+        over_inner_fw.0.fri_proof.inner_layers[0].fri_witness =
+            vec![SecureField::from(M31(1)); max_fri_witness + 1];
+        assert!(matches!(
+            decode_checked::<Keccak256MerkleHasher>(&serialize(&over_inner_fw), &shape),
+            Err(VerifierError::QueryDependentLengthExceeded)
+        ));
+
+        // 5. Oversized FRI inner-layer hash witness.
+        let layer0_height = trace_height - fold_step;
+        let max_inner_hw = n_queries * group_size * layer0_height;
+        let mut over_inner_hw = base;
+        over_inner_hw.0.fri_proof.inner_layers[0]
+            .decommitment
+            .hash_witness = vec![Keccak256Hash([0x44; 32]); max_inner_hw + 1];
+        assert!(matches!(
+            decode_checked::<Keccak256MerkleHasher>(&serialize(&over_inner_hw), &shape),
+            Err(VerifierError::QueryDependentLengthExceeded)
+        ));
+    }
+
     #[test]
     fn rejects_fri_inner_layer_count_and_last_layer_log_size_panic() {
         let shape = small_shape();
@@ -639,8 +775,6 @@ mod tests {
         ));
 
         // Corrupt `last_layer_poly.log_size` to 64 (would panic at core/poly/line.rs:146).
-        // `fri_proof` is the final field of `CommitmentSchemeProof`, ending with
-        // `last_layer_poly (coeffs || u32 log_size)` followed by `proof_of_work (u64)`.
         let raw = small_fixture_bytes().to_vec();
         let log_size_offset = raw.len() - 8 - 4;
         assert_eq!(
