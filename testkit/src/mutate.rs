@@ -472,15 +472,12 @@ pub fn for_each_coverage_mutant(statement: &Statement, fri_params: &FriParams, b
     }
 }
 
-/// Single-bit flips of a proof, labelled `flip:[<region>] | <byte>.<bit>`. With `every_bit`, all eight
-/// bits of every byte (exhaustive, for the small fixture); otherwise one bit per byte in rotation
-/// (bit `byte % 8`), for fixtures too large to flip exhaustively in five minutes.
-pub fn for_each_bit_flip(statement: &Statement, fri_params: &FriParams, bytes: &[u8], every_bit: bool, mut visit: impl FnMut(Mutant)) {
+/// Every single-bit flip of a proof, labelled `flip:[<region>] | <byte>.<bit>`. Eight mutants per byte.
+pub fn for_each_bit_flip(statement: &Statement, fri_params: &FriParams, bytes: &[u8], mut visit: impl FnMut(Mutant)) {
     let regions = regions(&decode(bytes).expect("mutants need a valid proof"));
     for pos in 0..bytes.len() {
         let region = region_at(&regions, pos);
-        let bits = if every_bit { 0..8 } else { pos % 8..pos % 8 + 1 };
-        for bit in bits {
+        for bit in 0..8 {
             let mut b = bytes.to_vec();
             b[pos] ^= 1 << bit;
             visit(Mutant { label: format!("flip:[{region}] | {pos}.{bit}"), statement: *statement, fri_params: *fri_params, bytes: b });

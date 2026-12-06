@@ -18,16 +18,16 @@ fn coverage_classes() {
 #[test]
 fn exhaustive_bit_flips_small() {
     run("flips-small", &[fixture("wide_fib_small")], |f, visit| {
-        for_each_bit_flip(&f.statement, &f.fri_params, &f.proof, true, visit)
+        for_each_bit_flip(&f.statement, &f.fri_params, &f.proof, visit)
     });
 }
 
-/// One bit per byte, in rotation, of the Cairo-default log5 fixture. Exhaustive flips would be
-/// 190,304 mutants with two full verifications each, well past the brief's five minutes.
+/// Every bit of every byte of the Cairo-default log5 fixture: 190,304 mutants. One bit per byte took
+/// 7.2 s on CI (run 47683459779), so this is about a minute.
 #[test]
-fn bit_flips_cairo_log5_one_per_byte() {
+fn exhaustive_bit_flips_cairo_log5() {
     run("flips-cairo-log5", &[fixture("wide_fib_cairo_log5")], |f, visit| {
-        for_each_bit_flip(&f.statement, &f.fri_params, &f.proof, false, visit)
+        for_each_bit_flip(&f.statement, &f.fri_params, &f.proof, visit)
     });
 }
 
