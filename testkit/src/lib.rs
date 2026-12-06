@@ -1,62 +1,77 @@
-//! Host-only test kit: the native oracle, the fixtures' format and the mutation engine.
+//! Host-only test kit: the raw-upstream oracle, the sound core's verdict, the fixtures and the mutation engine.
 
+pub mod gate;
 pub mod mutate;
 pub mod wide_fibonacci;
 
 use std::cell::{Cell, RefCell};
+use std::fmt::Debug;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
+use aten_verifier::{Statement as _, VerifierError, WIDE_FIB_MIN_LOG_N_ROWS, WideFibonacciStatement, bind_transcript};
 use bincode::Options;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::Deserialize;
 use stwo::core::air::Component;
 use stwo::core::channel::Keccak256Channel;
-use stwo::core::fields::m31::P;
 use stwo::core::fields::qm31::SecureField;
 use stwo::core::fri::FriParams;
 use stwo::core::pcs::{CommitmentSchemeVerifier, PcsConfig};
-use stwo::core::poly::circle::CanonicCoset;
 use stwo::core::proof::StarkProof;
 use stwo::core::vcs_lifted::keccak256_merkle::{Keccak256MerkleChannel, Keccak256MerkleHasher};
 use stwo::core::verifier::verify;
-use stwo::prover::backend::simd::SimdBackend;
-use stwo::prover::poly::circle::PolyOps;
-use stwo::prover::{CommitmentSchemeProver, prove};
 use stwo_constraint_framework::TraceLocationAllocator;
 
-use crate::wide_fibonacci::{WideFibonacciComponent, WideFibonacciEval, generate_test_inputs, generate_trace};
+use crate::wide_fibonacci::{WideFibonacciComponent, WideFibonacciEval};
 
 /// Columns per row, as in upstream's wide_fibonacci tests.
-pub const FIB_SEQUENCE_LENGTH: usize = 100;
+pub const FIB_SEQUENCE_LENGTH: usize = aten_verifier::FIB_SEQUENCE_LENGTH;
 
-/// Prefix of the oracle's error when upstream panicked instead of returning an error.
-pub const PANIC_PREFIX: &str = "upstream panicked: ";
+/// Prefix of a verdict's error when the verifier panicked instead of returning an error.
+pub const PANIC_PREFIX: &str = "panicked: ";
 
 pub type Proof = StarkProof<Keccak256MerkleHasher>;
 
 /// What a wide_fibonacci proof claims. The example has no public inputs: the statement is the trace size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Statement {
     pub log_n_rows: u32,
 }
 
-/// `fixtures/<name>.json`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FixtureMeta {
-    pub name: String,
-    pub statement: Statement,
-    pub fib_sequence_length: usize,
-    pub fri_params: FriParams,
-    pub pcs_config: PcsConfig,
-    pub channel: String,
-    pub format: String,
-    pub size_bytes: usize,
-    pub sha256: String,
+/// Bound proofs that the sound core accepts: the corpus's base proofs (`tests/fixtures/`, made by `tools/gen-fixture`).
+pub const BASE: [&str; 3] = ["wide_fib_cairo_defaults", "wide_fib_cairo_log5", "wide_fib_small"];
+
+/// Proofs `tools/gen-fixture` made wrong on purpose (unbound transcript, wrong statement identifier,
+/// another configuration). Each must be rejected.
+pub const NAMED_REJECTS: [&str; 7] = [
+    "wide_fib_small_blowup2",
+    "wide_fib_small_fold2",
+    "wide_fib_small_lastlayer1",
+    "wide_fib_small_nqueries4",
+    "wide_fib_small_pow0",
+    "wide_fib_small_unbound",
+    "wide_fib_small_wrong_stmt_id",
+];
+
+/// The fields of `tests/fixtures/<name>.json` the kit reads.
+#[derive(Deserialize)]
+struct FixtureMeta {
+    name: String,
+    log_n_instances: u32,
+    pow_bits: u32,
+    log_blowup_factor: u32,
+    log_last_layer_degree_bound: u32,
+    n_queries: usize,
+    fold_step: u32,
+    proof_file: String,
+    proof_bytes: usize,
 }
 
+/// A proof with the statement and FRI parameters it was made for.
 pub struct Fixture {
-    pub meta: FixtureMeta,
+    pub name: String,
+    pub statement: Statement,
+    pub fri_params: FriParams,
     pub proof: Vec<u8>,
 }
 
@@ -64,7 +79,7 @@ pub fn pcs_config(statement: &Statement, fri_params: &FriParams) -> PcsConfig {
     PcsConfig {
         fri_params: *fri_params,
         trace_lifting_log_size: statement.log_n_rows + fri_params.log_blowup_factor,
-        // The preprocessed tree is empty, so it is not lifted (as in upstream's tests).
+        // The preprocessed tree is empty, so it is not lifted (as in upstream's tests and tools/gen-fixture).
         preprocessed_lifting_log_size: 0,
     }
 }
@@ -77,47 +92,44 @@ fn component(statement: &Statement) -> WideFibonacciComponent<FIB_SEQUENCE_LENGT
     )
 }
 
+/// `Debug` of an error with field values and strings left out, so verdicts group by kind:
+/// `Fri(InnerLayerCommitmentInvalid { inner_layer: 1, error: RootMismatch })` becomes `Fri(InnerLayerCommitmentInvalid)`.
+pub fn kind(e: &impl Debug) -> String {
+    let (mut out, mut depth, mut quoted) = (String::new(), 0, false);
+    let debug = format!("{e:?}");
+    let mut chars = debug.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quoted => {
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            '{' if !quoted => depth += 1,
+            '}' if !quoted => depth -= 1,
+            _ if quoted || depth > 0 || c == ' ' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// The wire format: bincode 1.x with `bincode::serialize`'s options (fixed-width little-endian integers),
-/// except that trailing bytes are rejected. Plain `bincode::deserialize` ignores them, which would let
-/// two different byte strings verify as one proof.
+/// except that trailing bytes are rejected, as the sound core does.
 fn wire() -> impl Options {
     bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes()
 }
 
 pub fn decode(proof_bytes: &[u8]) -> Result<Proof, String> {
-    wire().deserialize(proof_bytes).map_err(|e| format!("decode: {e}"))
+    wire().deserialize(proof_bytes).map_err(|e| format!("Decode({})", kind(&e)))
 }
 
 pub fn encode(proof: &Proof) -> Vec<u8> {
     bincode::serialize(proof).expect("a decoded proof always serializes")
 }
 
-/// Proves wide_fibonacci over the Keccak channel, the same way as upstream's `test_wide_fib_prove_with_blake`.
-pub fn prove_wide_fib(statement: &Statement, fri_params: &FriParams) -> Proof {
-    let config = pcs_config(statement, fri_params);
-    let twiddles = SimdBackend::precompute_twiddles(
-        CanonicCoset::new(statement.log_n_rows + 1 + fri_params.log_blowup_factor).circle_domain().half_coset,
-    );
-    let channel = &mut Keccak256Channel::default();
-    let mut commitment_scheme = CommitmentSchemeProver::<SimdBackend, Keccak256MerkleChannel>::new(config, &twiddles);
-
-    let mut tree_builder = commitment_scheme.tree_builder();
-    tree_builder.extend_evals(vec![]);
-    tree_builder.commit(channel);
-
-    let trace = generate_trace::<FIB_SEQUENCE_LENGTH, SimdBackend>(&generate_test_inputs(statement.log_n_rows));
-    let mut tree_builder = commitment_scheme.tree_builder();
-    tree_builder.extend_evals(trace);
-    tree_builder.commit(channel);
-
-    prove::<SimdBackend, Keccak256MerkleChannel>(&[&component(statement)], channel, commitment_scheme)
-        .expect("proving a valid trace")
-}
-
-/// The reference verdict: upstream's `verify`, set up as in upstream's wide_fibonacci tests.
-/// Never panics: a panic inside upstream comes back as an error starting with [`PANIC_PREFIX`].
-pub fn verify_native(statement: &Statement, fri_params: &FriParams, proof_bytes: &[u8]) -> Result<(), String> {
-    catch_unwind(AssertUnwindSafe(|| verify_unguarded(statement, fri_params, proof_bytes))).unwrap_or_else(|panic| {
+/// Runs `f`, turning a panic into an error starting with [`PANIC_PREFIX`].
+fn no_panic(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|panic| {
         let msg = panic
             .downcast_ref::<&str>()
             .map(|s| s.to_string())
@@ -127,59 +139,66 @@ pub fn verify_native(statement: &Statement, fri_params: &FriParams, proof_bytes:
     })
 }
 
+/// Raw upstream: the channel bound with `aten_verifier::bind_transcript` (so the bound fixtures
+/// verify), then upstream's `verify` with no other check. The configuration is the one given, not the
+/// proof's own `config` field, which upstream never reads. An error is the rejection's [`kind`].
+/// Never panics: a panic inside upstream comes back as an error starting with [`PANIC_PREFIX`].
+pub fn verify_native(statement: &Statement, fri_params: &FriParams, proof_bytes: &[u8]) -> Result<(), String> {
+    no_panic(|| verify_unguarded(statement, fri_params, proof_bytes))
+}
+
 fn verify_unguarded(statement: &Statement, fri_params: &FriParams, proof_bytes: &[u8]) -> Result<(), String> {
     let proof = decode(proof_bytes)?;
+    // The statement identifier comes from the sound core; it exists only for the sizes it supports.
+    let statement_id = WideFibonacciStatement::new(statement.log_n_rows).map_err(|e| kind(&e))?.id();
+    let config = pcs_config(statement, fri_params);
     let component = component(statement);
     let channel = &mut Keccak256Channel::default();
-    let commitment_scheme =
-        &mut CommitmentSchemeVerifier::<Keccak256MerkleChannel>::new(pcs_config(statement, fri_params));
+    bind_transcript(channel, statement_id, config);
+    let commitment_scheme = &mut CommitmentSchemeVerifier::<Keccak256MerkleChannel>::new(config);
     let sizes = component.trace_log_degree_bounds();
     let [preprocessed, trace, ..] = proof.commitments[..] else {
-        return Err("proof has fewer than two commitments".into());
+        return Err("FewerThanTwoCommitments".into());
     };
     commitment_scheme.commit(preprocessed, &sizes[0], channel);
     commitment_scheme.commit(trace, &sizes[1], channel);
-    verify(&[&component], channel, commitment_scheme, proof).map_err(|e| e.to_string())
+    verify(&[&component], channel, commitment_scheme, proof).map_err(|e| kind(&e))
 }
 
-/// Commitment roots in a wide_fibonacci proof: preprocessed, trace, composition.
-pub const N_COMMITMENTS: usize = 3;
-
-/// The checks from DECISIONS.md D1 that can be made on the bytes alone, before `verify_native`:
-/// strict decoding (no trailing bytes), the proof's `config` field equal to the verifier's, exactly
-/// [`N_COMMITMENTS`] roots, and every field element canonical (below P = 2^31 - 1).
-/// Upstream leaves these to the caller; the on-chain program must apply the same rules.
-pub fn precheck(statement: &Statement, fri_params: &FriParams, proof_bytes: &[u8]) -> Result<(), String> {
-    let proof = decode(proof_bytes)?;
-    if proof.config != pcs_config(statement, fri_params) {
-        return Err("precheck: config field differs from the verifier's".into());
-    }
-    if proof.commitments.len() != N_COMMITMENTS {
-        return Err(format!("precheck: {} commitment roots, expected {N_COMMITMENTS}", proof.commitments.len()));
-    }
-    let p = &proof.0;
-    let f = &p.fri_proof;
-    let base = p.queried_values.iter().flatten().flatten().copied();
-    let secure = p
-        .sampled_values
-        .iter()
-        .flatten()
-        .flatten()
-        .chain(&f.first_layer.fri_witness)
-        .chain(f.inner_layers.iter().flat_map(|l| &l.fri_witness))
-        .chain(f.last_layer_poly.iter())
-        .flat_map(|v| v.to_m31_array());
-    if base.chain(secure).any(|x| x.0 >= P) {
-        return Err("precheck: non-canonical field element".into());
-    }
-    Ok(())
+/// The sound core's FRI parameters: `SECURITY_TEST_SMALL` and `SECURITY_CAIRO_DEFAULT`.
+fn sound_core_params() -> (FriParams, FriParams) {
+    let s = WideFibonacciStatement::new(WIDE_FIB_MIN_LOG_N_ROWS).expect("the smallest supported statement");
+    (s.pcs_config_test_small().fri_params, s.pcs_config_default().fri_params)
 }
 
-/// The sound core's verdict, the third column of `tests/coverage.rs`. `None` means not available yet.
-/// The integration step points this at `aten-verifier`, catching panics the way [`verify_native`]
-/// does; from then on every mutant must be rejected by an ordinary error, never a panic.
-pub fn verify_sound_core(_statement: &Statement, _fri_params: &FriParams, _proof_bytes: &[u8]) -> Option<Result<(), String>> {
-    None
+/// `<error_code> <kind>`, for example `2 ConfigMismatch` or `4 Verify(Fri(ProofOfWork))`.
+pub fn error_code(e: &VerifierError) -> String {
+    format!("{} {}", e.error_code(), kind(e))
+}
+
+/// The sound core's verdict: `aten_verifier::verify_test_small` when `fri_params` are the small test
+/// configuration's, `aten_verifier::verify` when they are the production configuration's. An error is
+/// its [`error_code`]; a panic comes back as an error starting with [`PANIC_PREFIX`].
+/// `None`: the sound core's configuration is a program constant, so it cannot be asked to verify under
+/// any other parameters (a coordinated configuration mutant does not exist for it).
+pub fn verify_sound_core(statement: &Statement, fri_params: &FriParams, proof_bytes: &[u8]) -> Option<Result<(), String>> {
+    let (small, default) = sound_core_params();
+    let verify: fn(&[u8], &WideFibonacciStatement) -> Result<aten_verifier::Verdict, VerifierError> = if *fri_params == small {
+        aten_verifier::verify_test_small::<WideFibonacciStatement>
+    } else if *fri_params == default {
+        aten_verifier::verify::<WideFibonacciStatement>
+    } else {
+        return None;
+    };
+    // Bite check only (testkit/scripts/bite-check.sh): raw upstream stands in for the sound core, and
+    // the gate assertions must then fail.
+    if cfg!(feature = "raw-as-core") {
+        return Some(verify_native(statement, fri_params, proof_bytes));
+    }
+    Some(no_panic(|| {
+        let statement = WideFibonacciStatement::new(statement.log_n_rows).map_err(|e| error_code(&e))?;
+        verify(proof_bytes, &statement).map(|_| ()).map_err(|e| error_code(&e))
+    }))
 }
 
 thread_local! {
@@ -188,8 +207,8 @@ thread_local! {
     static QUIET: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Runs `f` with this thread's panic messages silenced (the oracle catches upstream panics; thousands
-/// of them would flood the log). The location of the last panic on this thread is kept in `PANIC_AT`.
+/// Runs `f` with this thread's panic messages silenced (the oracles catch panics; thousands of them
+/// would flood the log). The location of the last panic on this thread is kept in `PANIC_AT`.
 /// The hook is installed once and is per thread, so tests running in parallel do not interfere.
 pub fn quietly<T>(f: impl FnOnce() -> T) -> T {
     static HOOK: std::sync::Once = std::sync::Once::new();
@@ -209,30 +228,59 @@ pub fn quietly<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
-}
-
+/// `tests/fixtures/` at the repository root.
 pub fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures")
 }
 
-/// Every `fixtures/*.json` with its `.proof`, sorted by name. Checks the recorded size and SHA-256.
+/// Where the fuzz targets save panic reproducers.
+pub fn crashes_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/crashes")
+}
+
+/// Every `tests/fixtures/*.json` with its proof, sorted by name. Checks the recorded size, and that the
+/// folder holds exactly [`BASE`] and [`NAMED_REJECTS`], so a new fixture cannot be skipped silently.
 pub fn load_fixtures() -> Vec<Fixture> {
     let mut paths: Vec<_> = std::fs::read_dir(fixtures_dir())
-        .expect("fixtures/ exists")
+        .expect("tests/fixtures/ exists")
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .collect();
     paths.sort();
-    paths
+    let fixtures: Vec<Fixture> = paths
         .into_iter()
         .map(|json| {
             let meta: FixtureMeta = serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
-            let proof = std::fs::read(json.with_extension("proof")).unwrap();
-            assert_eq!(proof.len(), meta.size_bytes, "{}: size", meta.name);
-            assert_eq!(sha256_hex(&proof), meta.sha256, "{}: sha256", meta.name);
-            Fixture { meta, proof }
+            let proof = std::fs::read(fixtures_dir().join(&meta.proof_file)).unwrap();
+            assert_eq!(proof.len(), meta.proof_bytes, "{}: size", meta.name);
+            Fixture {
+                statement: Statement { log_n_rows: meta.log_n_instances },
+                fri_params: FriParams {
+                    pow_bits: meta.pow_bits,
+                    log_blowup_factor: meta.log_blowup_factor,
+                    log_last_layer_degree_bound: meta.log_last_layer_degree_bound,
+                    n_queries: meta.n_queries,
+                    fold_step: meta.fold_step,
+                },
+                name: meta.name,
+                proof,
+            }
         })
-        .collect()
+        .collect();
+    let mut names: Vec<&str> = fixtures.iter().map(|f| f.name.as_str()).collect();
+    let mut known: Vec<&str> = BASE.iter().chain(&NAMED_REJECTS).copied().collect();
+    names.sort();
+    known.sort();
+    assert_eq!(names, known, "tests/fixtures/ must hold exactly BASE and NAMED_REJECTS");
+    fixtures
+}
+
+/// The base proofs: [`BASE`], sorted by name.
+pub fn base_fixtures() -> Vec<Fixture> {
+    load_fixtures().into_iter().filter(|f| BASE.contains(&f.name.as_str())).collect()
+}
+
+/// One fixture by name.
+pub fn fixture(name: &str) -> Fixture {
+    load_fixtures().into_iter().find(|f| f.name == name).unwrap_or_else(|| panic!("no fixture {name}"))
 }

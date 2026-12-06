@@ -2,6 +2,7 @@
 //! [`for_each_mutant`] labels start with `byte:`, `struct:` or `statement:`; byte-level labels name the
 //! proof region hit. The sound core's coverage mutants ([`for_each_coverage_mutant`], [`for_each_bit_flip`])
 //! start with `shape:`, `value:`, `config:` or `flip:`.
+//! A label is `<class>` or `<class> | <detail>`; the gate counts verdicts per class.
 
 use std::ops::Range;
 
@@ -126,7 +127,7 @@ pub fn for_each_mutant(statement: &Statement, fri_params: &FriParams, bytes: &[u
         for bit in 0..8 {
             let mut b = bytes.to_vec();
             b[pos] ^= 1 << bit;
-            push(format!("byte:flip {pos}.{bit} [{}]", region_at(&regions, pos)), *statement, *fri_params, b);
+            push(format!("byte:flip [{}] | {pos}.{bit}", region_at(&regions, pos)), *statement, *fri_params, b);
         }
     }
 
@@ -137,7 +138,7 @@ pub fn for_each_mutant(statement: &Statement, fri_params: &FriParams, bytes: &[u
     lengths.sort();
     lengths.dedup();
     for len in lengths.into_iter().filter(|&l| l < bytes.len()) {
-        push(format!("byte:truncate to {len} [{}]", region_at(&regions, len)), *statement, *fri_params, bytes[..len].to_vec());
+        push(format!("byte:truncate [{}] | to {len}", region_at(&regions, len)), *statement, *fri_params, bytes[..len].to_vec());
     }
 
     for (name, tail) in [("1 zero", vec![0]), ("8 zeros", vec![0; 8]), ("32 x 0xff", vec![0xff; 32]), ("the proof again", bytes.to_vec())] {
@@ -149,7 +150,7 @@ pub fn for_each_mutant(statement: &Statement, fri_params: &FriParams, bytes: &[u
             let end = (start + width).min(bytes.len());
             let mut b = bytes.to_vec();
             b[start..end].fill(0);
-            push(format!("byte:zero {start}..{end} [{}]", region_at(&regions, start)), *statement, *fri_params, b);
+            push(format!("byte:zero {width} [{}] | {start}..{end}", region_at(&regions, start)), *statement, *fri_params, b);
         }
     }
 
@@ -291,10 +292,8 @@ fn line_poly(coeffs: Vec<SecureField>, log_size: u32) -> LinePoly {
 /// - `shape:` every vector of the proof emptied, shortened or lengthened, layers reordered, roots swapped;
 /// - `value:` one value changed in every column or layer, at its first, middle and last index, in every
 ///   limb, and an interior node of every Merkle witness;
-/// - `config:` a parameter changed in the verifier's parameters and the proof's `config` field together,
-///   so `precheck`'s equality check passes.
-///
-/// A label is `<class>` or `<class> | <detail>`; the coverage test counts verdicts per class.
+/// - `config:` a parameter changed in the verifier's parameters and the proof's `config` field together.
+///   Raw upstream only: the sound core's configuration is a constant, so it has no such verifier.
 pub fn for_each_coverage_mutant(statement: &Statement, fri_params: &FriParams, bytes: &[u8], mut visit: impl FnMut(Mutant)) {
     let proof = decode(bytes).expect("mutants need a valid proof");
     let p = &proof.0;
@@ -473,13 +472,15 @@ pub fn for_each_coverage_mutant(statement: &Statement, fri_params: &FriParams, b
     }
 }
 
-/// Every single-bit flip of a proof, labelled `flip:[<region>] | <byte>.<bit>`. Eight mutants per byte,
-/// so meant for the small fixtures.
-pub fn for_each_bit_flip(statement: &Statement, fri_params: &FriParams, bytes: &[u8], mut visit: impl FnMut(Mutant)) {
+/// Single-bit flips of a proof, labelled `flip:[<region>] | <byte>.<bit>`. With `every_bit`, all eight
+/// bits of every byte (exhaustive, for the small fixture); otherwise one bit per byte in rotation
+/// (bit `byte % 8`), for fixtures too large to flip exhaustively in five minutes.
+pub fn for_each_bit_flip(statement: &Statement, fri_params: &FriParams, bytes: &[u8], every_bit: bool, mut visit: impl FnMut(Mutant)) {
     let regions = regions(&decode(bytes).expect("mutants need a valid proof"));
     for pos in 0..bytes.len() {
         let region = region_at(&regions, pos);
-        for bit in 0..8 {
+        let bits = if every_bit { 0..8 } else { pos % 8..pos % 8 + 1 };
+        for bit in bits {
             let mut b = bytes.to_vec();
             b[pos] ^= 1 << bit;
             visit(Mutant { label: format!("flip:[{region}] | {pos}.{bit}"), statement: *statement, fri_params: *fri_params, bytes: b });
