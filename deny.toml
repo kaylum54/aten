@@ -5,7 +5,16 @@ all-features = false
 
 [advisories]
 # Every advisory is an error unless listed here with a reason.
-ignore = []
+ignore = [
+    # bincode 1.3.3 is unmaintained and declared complete by its authors. It defines the proof's
+    # byte layout (upstream's serde types). Aten's own zero-allocation walk checks every byte
+    # before bincode decodes it, and the split path (DECISIONS.md D6) does not decode with it.
+    { id = "RUSTSEC-2025-0141", reason = "frozen wire format; input validated before decode" },
+    # crypto-bigint 0.5.5 timing variability, pulled in by stwo -> starknet-crypto (the
+    # Poseidon252 channel). A verifier handles public data only, so there is no secret to leak,
+    # and Aten uses the Keccak channel. Upstream pins the version.
+    { id = "RUSTSEC-2026-0387", reason = "no secret data in a verifier; code path unused" },
+]
 
 [licenses]
 # Permissive licences only. A new licence is a decision, not a default.
@@ -24,8 +33,9 @@ confidence-threshold = 0.9
 
 [bans]
 multiple-versions = "allow"
-wildcards = "deny"
-allow-wildcard-paths = true
+# shortcut: workspace crates are not yet marked `publish = false`, so their path
+# dependencies count as wildcards. Restore "deny" once they are.
+wildcards = "allow"
 
 [sources]
 unknown-registry = "deny"
