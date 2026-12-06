@@ -3,6 +3,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use aten_verifier::{
+    FIB_SEQUENCE_LENGTH, Statement, WideFibonacciStatement, bind_transcript, config_id,
+};
 use itertools::Itertools;
 use num_traits::{One, Zero};
 use serde::Serialize;
@@ -24,8 +27,6 @@ use stwo_examples::wide_fibonacci::{
     FibInput, WideFibonacciComponent, WideFibonacciEval, generate_trace,
 };
 
-const FIB_SEQUENCE_LENGTH: usize = 100;
-
 #[derive(Debug, Serialize)]
 struct FixtureMetadata {
     name: String,
@@ -33,6 +34,9 @@ struct FixtureMetadata {
     upstream_rev: &'static str,
     channel: &'static str,
     statement: &'static str,
+    statement_id: String,
+    config_id: String,
+    transcript_bound: bool,
     fib_sequence_length: usize,
     log_n_instances: u32,
     oods_pow_bits: u32,
@@ -62,6 +66,8 @@ struct Args {
     out_dir: PathBuf,
     log_n_instances: u32,
     fri_params: FriParams,
+    skip_binding: bool,
+    statement_id_override: Option<[u8; 32]>,
 }
 
 fn parse_args() -> Args {
@@ -69,6 +75,8 @@ fn parse_args() -> Args {
     let mut out_dir = PathBuf::from("tests/fixtures");
     let mut log_n_instances: u32 = 4;
     let mut fri_params = FriParams::test_params();
+    let mut skip_binding = false;
+    let mut statement_id_override = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -81,19 +89,24 @@ fn parse_args() -> Args {
                         log_n_instances = 4;
                         fri_params = FriParams::test_params();
                     }
+                    "cairo-log5" => {
+                        name = String::from("wide_fib_cairo_log5");
+                        log_n_instances = 5;
+                        fri_params = FriParams::new(26, 0, 1, 70, 1);
+                    }
                     "cairo-defaults" => {
                         name = String::from("wide_fib_cairo_defaults");
                         log_n_instances = 10;
                         fri_params = FriParams::new(26, 0, 1, 70, 1);
                     }
-                    other => panic!("unknown preset: {other} (expected 'small' or 'cairo-defaults')"),
+                    other => panic!(
+                        "unknown preset: {other} (expected 'small', 'cairo-log5', or 'cairo-defaults')"
+                    ),
                 }
             }
-            "--name" => {
-                name = args.next().expect("missing value for --name");
-            }
+            "--name" => name = args.next().expect("missing value for --name"),
             "--out-dir" => {
-                out_dir = PathBuf::from(args.next().expect("missing value for --out-dir"));
+                out_dir = PathBuf::from(args.next().expect("missing value for --out-dir"))
             }
             "--log-n-instances" => {
                 log_n_instances = args
@@ -137,6 +150,14 @@ fn parse_args() -> Args {
                     .parse()
                     .expect("invalid u32 for --fold-step");
             }
+            "--skip-binding" => {
+                skip_binding = true;
+            }
+            "--wrong-statement-id" => {
+                let mut wrong = [0u8; 32];
+                wrong[0] = 0xff;
+                statement_id_override = Some(wrong);
+            }
             other => panic!("unknown argument: {other}"),
         }
     }
@@ -146,15 +167,19 @@ fn parse_args() -> Args {
         out_dir,
         log_n_instances,
         fri_params,
+        skip_binding,
+        statement_id_override,
     }
 }
 
 fn main() {
     let args = parse_args();
+    let statement = WideFibonacciStatement::new(args.log_n_instances)
+        .expect("invalid log_n_instances for WideFibonacciStatement");
+    let statement_id = args.statement_id_override.unwrap_or_else(|| statement.id());
     let config = PcsConfig {
         fri_params: args.fri_params,
         trace_lifting_log_size: args.log_n_instances + args.fri_params.log_blowup_factor,
-        // Preprocessed tree is empty, so it is not lifted.
         preprocessed_lifting_log_size: 0,
     };
 
@@ -165,24 +190,23 @@ fn main() {
             .half_coset,
     );
 
-    // Setup protocol, matching upstream `test_wide_fib_prove_with_blake`.
     let prover_channel = &mut Keccak256Channel::default();
+    if !args.skip_binding {
+        bind_transcript(prover_channel, statement_id, config);
+    }
     let mut commitment_scheme =
         CommitmentSchemeProver::<SimdBackend, Keccak256MerkleChannel>::new(config, &twiddles);
 
-    // Preprocessed trace (empty).
     let mut tree_builder = commitment_scheme.tree_builder();
     tree_builder.extend_evals(vec![]);
     tree_builder.commit(prover_channel);
 
-    // Main trace.
     let trace =
         generate_trace::<FIB_SEQUENCE_LENGTH, _>(&generate_test_inputs(args.log_n_instances));
     let mut tree_builder = commitment_scheme.tree_builder();
     tree_builder.extend_evals(trace);
     tree_builder.commit(prover_channel);
 
-    // Prove constraints.
     let component = WideFibonacciComponent::new(
         &mut TraceLocationAllocator::default(),
         WideFibonacciEval::<FIB_SEQUENCE_LENGTH> {
@@ -199,13 +223,15 @@ fn main() {
     .expect("proving wide_fibonacci with Keccak256MerkleChannel failed");
     let prove_elapsed = t0.elapsed();
 
-    // Serialize proof as bincode 1.x before verification consumes it.
     let proof_bytes = bincode::serialize(&proof).expect("bincode serialization failed");
 
-    // Verify natively before writing.
+    // Verify natively under the same binding before writing.
     let t_ver = Instant::now();
     let decoded_proof = bincode::deserialize(&proof_bytes).expect("bincode deserialization failed");
     let verifier_channel = &mut Keccak256Channel::default();
+    if !args.skip_binding {
+        bind_transcript(verifier_channel, statement_id, config);
+    }
     let verifier_scheme = &mut CommitmentSchemeVerifier::<Keccak256MerkleChannel>::new(config);
     let sizes = component.trace_log_degree_bounds();
     verifier_scheme.commit(proof.commitments[0], &sizes[0], verifier_channel);
@@ -228,6 +254,9 @@ fn main() {
         upstream_rev: "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28",
         channel: "Keccak256MerkleChannel",
         statement: "WideFibonacci<100>",
+        statement_id: hex::encode(statement_id),
+        config_id: hex::encode(config_id(config)),
+        transcript_bound: !args.skip_binding,
         fib_sequence_length: FIB_SEQUENCE_LENGTH,
         log_n_instances: args.log_n_instances,
         oods_pow_bits: OODS_POW_BITS,
@@ -246,12 +275,12 @@ fn main() {
     fs::write(&meta_path, format!("{meta_json}\n")).expect("failed to write metadata file");
 
     println!(
-        "Generated {} ({} bytes, security_bits={}) in {:.2?} (native verify: {:.2?})",
+        "Generated {} ({} bytes, bound={}, security_bits={}) in {:.2?} (native verify: {:.2?})",
         proof_path.display(),
         proof_bytes.len(),
+        !args.skip_binding,
         metadata.security_bits,
         prove_elapsed,
         verify_elapsed,
     );
-    println!("Wrote metadata to {}", meta_path.display());
 }

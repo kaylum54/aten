@@ -59,6 +59,24 @@ mod sbf_alloc {
         hdr
     }
 
+    #[derive(Clone, Copy, Debug)]
+    pub struct HeapStats {
+        pub peak_bump_bytes: usize,
+        pub peak_live_bytes: usize,
+        pub total_alloc_bytes: usize,
+        pub alloc_count: usize,
+    }
+
+    pub fn stats() -> HeapStats {
+        let hdr = unsafe { header() };
+        HeapStats {
+            peak_bump_bytes: hdr.peak_bump_bytes,
+            peak_live_bytes: hdr.peak_live_bytes,
+            total_alloc_bytes: hdr.total_alloc_bytes,
+            alloc_count: hdr.alloc_count,
+        }
+    }
+
     pub struct FreeListAllocator;
 
     unsafe impl GlobalAlloc for FreeListAllocator {
@@ -221,3 +239,6 @@ mod sbf_alloc {
     #[global_allocator]
     static ALLOCATOR: FreeListAllocator = FreeListAllocator;
 }
+
+#[cfg(target_os = "solana")]
+pub use sbf_alloc::stats;

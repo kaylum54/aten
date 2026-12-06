@@ -8,7 +8,7 @@ license = "Apache-2.0"
 
 [dependencies]
 aten-profile = { path = "../../programs/aten-profile", default-features = false, features = ["no-entrypoint"] }
-aten-verifier = { path = "../../crates/aten-verifier" }
+aten-verifier = { path = "../../crates/aten-verifier", features = ["test-params"] }
 bincode = "1.3"
 litesvm = "0.18.2"
 serde = { version = "1.0.219", default-features = false }

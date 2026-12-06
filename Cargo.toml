@@ -2,8 +2,8 @@
 resolver = "2"
 members = [
     "crates/aten-verifier",
+    "programs/aten",
     "programs/aten-profile",
-    "programs/aten-spike",
 ]
 exclude = [
     "crates/foldhash-patch",

@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Enables SECURITY_TEST_SMALL and test-only small-parameter verification helpers.
+# Program crates must never enable this feature.
+test-params = []
+
 [dependencies]
 bincode.workspace = true
 num-traits.workspace = true

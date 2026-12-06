@@ -44,4 +44,4 @@ On non-Solana targets (host Linux/Windows/macOS), all four `cfg` predicates eval
 
 ## Cargo feature unification (no patch)
 
-`stwo` emits three `tracing::info!` callsites in `verify_ex` (`crates/stwo/src/core/verifier.rs`), which create mutable `.data.*` and `.bss.*` statics in `stwo` and `tracing_core`. Adding `tracing = { version = "0.1", default-features = false, features = ["max_level_off", "release_max_level_off"] }` in `programs/aten-spike/Cargo.toml` compiles out all callsites via Cargo feature unification without patching `stwo` or `tracing`.
+`stwo` emits three `tracing::info!` callsites in `verify_ex` (`crates/stwo/src/core/verifier.rs`), which create mutable `.data.*` and `.bss.*` statics in `stwo` and `tracing_core`. Adding `tracing = { version = "0.1", default-features = false, features = ["max_level_off", "release_max_level_off"] }` in `programs/aten/Cargo.toml` and `programs/aten-profile/Cargo.toml` compiles out all callsites via Cargo feature unification without patching `stwo` or `tracing`.

@@ -1,0 +1,23 @@
+{
+  "name": "wide_fib_small_pow0",
+  "upstream_repo": "https://github.com/starkware-libs/proving",
+  "upstream_rev": "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28",
+  "channel": "Keccak256MerkleChannel",
+  "statement": "WideFibonacci<100>",
+  "statement_id": "70f0f71994d1a31d9b131cd764c3c820ac5966569277980db07de0c9c7302711",
+  "config_id": "0b6f1a028f6218ed916de30cd001d6961027dacd2bbeb2644c3a7e6f74b1b645",
+  "transcript_bound": true,
+  "fib_sequence_length": 100,
+  "log_n_instances": 4,
+  "oods_pow_bits": 16,
+  "pow_bits": 0,
+  "log_blowup_factor": 1,
+  "log_last_layer_degree_bound": 0,
+  "n_queries": 3,
+  "fold_step": 1,
+  "trace_lifting_log_size": 5,
+  "preprocessed_lifting_log_size": 0,
+  "security_bits": 3,
+  "proof_file": "wide_fib_small_pow0.bincode",
+  "proof_bytes": 6140
+}
