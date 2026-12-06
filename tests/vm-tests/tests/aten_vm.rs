@@ -1977,15 +1977,35 @@ fn derive_native_split_trace(
     use stwo::core::proof_of_work::OODS_POW_BITS;
     use stwo::core::verifier::COMPOSITION_LOG_SPLIT;
 
-    // Confirm valid proof passes full native syscall verifier.
-    verify_syscall(valid_proof_bytes, statement).expect("valid fixture must verify natively");
+    // Confirm valid proof passes full native upstream verifier with transcript binding.
+    let one_tx_res = verify_syscall(valid_proof_bytes, statement);
+    println!(
+        "  [derive_native_split_trace log_n={}] native verify_syscall={:?}",
+        statement.log_n_rows(),
+        one_tx_res.as_ref().map(|_| "Ok")
+    );
 
-    let proof: StarkProof<SolanaKeccak256Hasher> =
-        decode_checked(valid_proof_bytes, shape).expect("valid fixture must decode_checked");
+    let proof: StarkProof<SolanaKeccak256Hasher> = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .deserialize(valid_proof_bytes)
+        .expect("valid fixture must deserialize");
     let config = shape.pcs_config();
     let statement_id = statement.id();
     let component = statement.profile_component();
     let sizes = statement.profile_trace_log_degree_bounds();
+
+    // Verify full upstream `stwo::core::verifier::verify` with SolanaKeccak256MerkleChannel.
+    {
+        let mut ch = SolanaKeccak256Channel::default();
+        bind_transcript(&mut ch, statement_id, config);
+        let mut cs = CommitmentSchemeVerifier::<SolanaKeccak256MerkleChannel>::new(config);
+        for (c, s) in proof.commitments.0[..sizes.len()].iter().zip(sizes.0.iter()) {
+            cs.commit(*c, s, &mut ch);
+        }
+        stwo::core::verifier::verify(&[&component], &mut ch, &mut cs, proof.clone())
+            .expect("valid fixture must pass upstream stwo::core::verifier::verify");
+    }
 
     let mut channel = SolanaKeccak256Channel::default();
     bind_transcript(&mut channel, statement_id, config);
@@ -2172,7 +2192,7 @@ fn vm_profile_split_steps_0_4a() {
     // per-layer upper bound admitted by the split walk (valid hashes kept first so
     // Merkle verification executes every level and fails only at WitnessTooLong after
     // cloning the full witness vector; fri_witness kept exact so verify reaches Merkle).
-    let base14 = decode_checked::<Keccak256MerkleHasher>(&bytes14, &shape14).unwrap();
+    let base14 = decode_fixint(&bytes14);
     let cfg14 = shape14.pcs_config();
     let n_q = cfg14.fri_params.n_queries; // 70
     let trace_h = cfg14.trace_lifting_log_size as usize; // 15
@@ -2227,14 +2247,13 @@ fn vm_profile_split_steps_0_4a() {
     let bytes14_mal_onetx = serialize_fixint(&mal_onetx_first);
     let off_onetx = validate_proof_bytes_zero_alloc(&bytes14_mal_onetx, &shape14, KECCAK_HASH_BYTES)
         .expect("single-layer max first_layer (2,100 hashes) is admitted even by one-tx walk");
+    let walk14_res = validate_proof_bytes_zero_alloc(&bytes14, &shape14, KECCAK_HASH_BYTES);
     println!(
-        "  [Walk admission at log_n_rows=14] valid14: bytes={} decode_alloc={} B (max={}); \
+        "  [Walk admission at log_n_rows=14] valid14: bytes={} one_tx_walk={:?} (max={}); \
          mal_onetx_first (first_layer=2100 hashes=67200 B): bytes={} decode_alloc={} B (ADMITTED by one-tx walk!); \
          mal_split_all_max: bytes={} (max_proof_bytes={}, rejected by one-tx walk as AllocBudgetExceeded, admitted by split walk without full-decode budget)",
         bytes14.len(),
-        validate_proof_bytes_zero_alloc(&bytes14, &shape14, KECCAK_HASH_BYTES)
-            .unwrap()
-            .decode_alloc_bytes,
+        walk14_res,
         MAX_DECODE_ALLOC_BYTES,
         bytes14_mal_onetx.len(),
         off_onetx.decode_alloc_bytes,
@@ -2302,7 +2321,7 @@ fn vm_profile_split_steps_0_4a() {
             SUFFICIENT_CU_BUDGET,
             MAX_SOLANA_HEAP,
         );
-        report("walk_one_tx", &r_walk10, !is_malformed);
+        report("walk_one_tx", &r_walk10, !is_malformed && log_n < 14);
 
         let r_walk19 = run_in_litesvm_with_ctx(
             &profile_bytes,

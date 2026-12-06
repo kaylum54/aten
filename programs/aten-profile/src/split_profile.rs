@@ -21,7 +21,7 @@ use aten_verifier::{
 };
 use bincode::Options;
 use stwo::core::air::{Component, Components};
-use stwo::core::channel::{Channel, MerkleChannel};
+use stwo::core::channel::Channel;
 use stwo::core::circle::CirclePoint;
 use stwo::core::fields::cm31::CM31;
 use stwo::core::fields::m31::{BaseField, M31, P};
@@ -36,7 +36,7 @@ use stwo::core::proof_of_work::OODS_POW_BITS;
 use stwo::core::queries::Queries;
 use stwo::core::vcs::keccak256_hash::Keccak256Hash;
 use stwo::core::vcs_lifted::verifier::{MerkleDecommitmentLifted, MerkleVerifierLifted};
-use stwo::core::verifier::{COMPOSITION_LOG_SPLIT, PREPROCESSED_TRACE_IDX, VerificationError};
+use stwo::core::verifier::{COMPOSITION_LOG_SPLIT, VerificationError};
 
 const CTX_FIXED_HEADER_BYTES: usize = 160;
 
@@ -995,6 +995,7 @@ pub fn step_fri_answers_batch(
         n_rows,
     )?;
     let query_positions_slice = ctx.query_positions_slice(start_row, n_rows);
+    on_phase("after_read");
 
     let component = statement.profile_component();
     let sizes = statement.profile_trace_log_degree_bounds();
@@ -1004,6 +1005,7 @@ pub fn step_fri_answers_batch(
     };
     let mut sample_points = components.mask_points(oods_point, max_log_degree_bound, false);
     sample_points.push(vec![vec![oods_point]; 2 * SECURE_EXTENSION_DEGREE]);
+    on_phase("after_mask_points");
 
     let samples = sample_points
         .zip_cols(sampled_values)
