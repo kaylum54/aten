@@ -69,3 +69,9 @@ The order of work changes. The sound core comes before upload and split verifica
 - **Statement size.** With 70 queries the largest valid proof under the budget is `log_n_rows = 14`. The statement's advertised maximum is to be lowered to match (follow-up for the main builder). A valid proof above the budget gets the budget error, natively as well.
 
 Both limits belong to this path only. The split path of D6 does no full decode and sets its heap frame from its own measurement.
+
+## D8. Gate 0.2 result (6 December 2026)
+
+Gate 0.2 is met. CI run 47685630687 on a clean runner ran the rejection corpus against `aten_verifier::verify`: 12 named wrong proofs, 10,525 corpus mutants, 2,585 coverage mutants, and every single-bit flip of `wide_fib_small` (46,560) and `wide_fib_cairo_log5` (190,304). The sound core accepted none and panicked on none; 50 of them change the configuration together with the proof and have no sound-core verifier to ask, because the configuration is a constant. Two fuzz targets ran 36,518 and 125,160 inputs from the three valid proofs with no wrong acceptance. The bite check failed as required in all three broken configurations (upstream without proof of work, upstream without the Merkle check, and raw upstream standing in for the sound core).
+
+Known blind spot, being closed in step 0.4a: the corpus cannot tell whether the out-of-domain check works, because a changed sampled value always fails the replayed proof of work first. A proof made by the real prover from a false trace is the test for that.
