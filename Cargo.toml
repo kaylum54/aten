@@ -9,6 +9,7 @@ exclude = [
     "crates/foldhash-patch",
     "tools/gen-fixture",
     "tests/vm-tests",
+    "vendor/stwo",
 ]
 
 [workspace.package]
@@ -29,3 +30,6 @@ overflow-checks = true
 
 [patch.crates-io]
 foldhash = { path = "crates/foldhash-patch" }
+
+[patch."https://github.com/starkware-libs/proving"]
+stwo = { path = "vendor/stwo" }

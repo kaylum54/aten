@@ -1,0 +1,273 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 2fec709..b3b1c46 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,8 +1,8 @@
+ [package]
+ name = "stwo"
+-version.workspace = true
+-edition.workspace = true
+-license.workspace = true
++version = "2.4.0"
++edition = "2024"
++license = "Apache-2.0"
+ description = "Core library implementing the Circle STARK prover and verifier"
+ 
+ [features]
+@@ -29,18 +29,18 @@ tracing = []
+ # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+ 
+ [dependencies]
+-blake2.workspace = true
+-blake3.workspace = true
+-sha3.workspace = true
+-bytemuck = { workspace = true, features = ["derive", "extern_crate_alloc"] }
+-cfg-if.workspace = true
+-educe.workspace = true
+-hex.workspace = true
+-indexmap.workspace = true
+-fnv.workspace = true
+-itertools.workspace = true
+-num-traits.workspace = true
+-rand.workspace = true
++blake2 = { version = "0.10.6", default-features = false }
++blake3 = { version = "1.5.0", default-features = false }
++sha3 = { version = "0.11.0", default-features = false, features = ["alloc"] }
++bytemuck = { version = "1.20.0", default-features = false, features = ["derive", "extern_crate_alloc"] }
++cfg-if = "1.0.0"
++educe = "0.5.0"
++hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
++indexmap = { version = "2.10.0", default-features = false }
++fnv = { version = "1.0.7", default-features = false }
++itertools = { version = "0.12.0", default-features = false, features = ["use_alloc"] }
++num-traits = { version = "0.2.19", default-features = false }
++rand = { version = "0.9.4", default-features = false, features = ["small_rng"] }
+ starknet-crypto = { version = "=0.8.1", default-features = false, features = [
+     "alloc",
+ ] }
+@@ -48,34 +48,34 @@ starknet-types-core = { version = "=0.2.4", default-features = false, features =
+     "alloc",
+     "serde",
+ ] }
+-thiserror.workspace = true
+-tracing.workspace = true
+-rayon = { workspace = true, optional = true }
+-serde.workspace = true
+-tracing-subscriber.workspace = true
+-hashbrown.workspace = true
+-stwo-std-shims.workspace = true
+-dashmap.workspace = true
++thiserror = { version = "2.0.12", default-features = false }
++tracing = { version = "0.1.40", default-features = false }
++rayon = { version = "1.10.0", optional = true }
++serde = { version = "1.0.219", default-features = false, features = ["derive"] }
++tracing-subscriber = { version = "0.3.18", default-features = false }
++hashbrown = { version = ">=0.15.2", features = ["serde"] }
++stwo-std-shims = { version = "1.0.0", default-features = false }
++dashmap = "6.0.1"
+ 
+ [dev-dependencies]
+-aligned.workspace = true
+-keccak.workspace = true
+-test-log.workspace = true
++aligned = "0.4.2"
++keccak = "0.2"
++test-log = { version = "0.2.17", features = ["trace"] }
+ 
+ [package.metadata.cargo-shear]
+ # Used by the wasm-only test harness; shear does not evaluate cfg-specific dependency tables.
+ ignored = ["wasm-bindgen-test"]
+ 
+ [target.'cfg(all(target_family = "wasm", not(target_os = "wasi")))'.dev-dependencies]
+-wasm-bindgen-test.workspace = true
++wasm-bindgen-test = "0.3.43"
+ 
+ [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+-criterion = { workspace = true, default-features = true }
++criterion = { version = "0.5.1", default-features = true, features = ["html_reports"] }
+ 
+ # Default features cause compile error:
+ # "Rayon cannot be used when targeting wasi32. Try disabling default features."
+ [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+-criterion.workspace = true
++criterion = { version = "0.5.1", default-features = false, features = ["html_reports"] }
+ 
+ [lib]
+ bench = false
+diff --git a/src/core/fri.rs b/src/core/fri.rs
+index 69ad194..9e975b0 100644
+--- a/src/core/fri.rs
++++ b/src/core/fri.rs
+@@ -131,19 +131,19 @@ mod config_tests {
+ }
+ 
+ pub struct FriVerifier<MC: MerkleChannel> {
+-    params: FriParams,
++    pub params: FriParams,
+     // TODO(andrew): The first layer currently commits to all input polynomials. Consider allowing
+     // flexibility to only commit to input polynomials on a per-log-size basis. This allows
+     // flexibility for cases where committing to the first layer, for a specific log size, isn't
+     // necessary. FRI would simply return more query positions for the "uncommitted" log sizes.
+-    first_layer: FriFirstLayerVerifier<MC::H>,
+-    inner_layers: Vec<FriInnerLayerVerifier<MC::H>>,
+-    last_layer_domain: LineDomain,
+-    last_layer_poly: LinePoly,
+-    proof_of_work: u64,
++    pub first_layer: FriFirstLayerVerifier<MC::H>,
++    pub inner_layers: Vec<FriInnerLayerVerifier<MC::H>>,
++    pub last_layer_domain: LineDomain,
++    pub last_layer_poly: LinePoly,
++    pub proof_of_work: u64,
+     /// The queries used for decommitment. Initialized when calling
+     /// [`FriVerifier::sample_query_positions()`].
+-    queries: Option<Queries>,
++    pub queries: Option<Queries>,
+ }
+ 
+ impl<MC: MerkleChannel> FriVerifier<MC> {
+@@ -318,7 +318,7 @@ impl<MC: MerkleChannel> FriVerifier<MC> {
+     }
+ 
+     /// Verifies the last layer.
+-    fn decommit_last_layer(
++    pub fn decommit_last_layer(
+         self,
+         queries: Queries,
+         query_evals: Vec<SecureField>,
+@@ -470,13 +470,13 @@ pub struct ExtendedFriLayerProof<H: MerkleHasherLifted> {
+     pub aux: FriLayerProofAux<H>,
+ }
+ 
+-struct FriFirstLayerVerifier<H: MerkleHasherLifted> {
++pub struct FriFirstLayerVerifier<H: MerkleHasherLifted> {
+     /// The commitment domain all the circle polynomials in the first layer.
+-    column_commitment_domain: CircleDomain,
+-    folding_alpha: SecureField,
+-    proof: FriLayerProof<H>,
+-    fold_step: u32,
+-    pack_leaves: bool,
++    pub column_commitment_domain: CircleDomain,
++    pub folding_alpha: SecureField,
++    pub proof: FriLayerProof<H>,
++    pub fold_step: u32,
++    pub pack_leaves: bool,
+ }
+ 
+ impl<H: MerkleHasherLifted> FriFirstLayerVerifier<H> {
+@@ -494,7 +494,7 @@ impl<H: MerkleHasherLifted> FriFirstLayerVerifier<H> {
+     /// Panics if:
+     /// * The queries are sampled on the wrong domain.
+     /// * There are an invalid number of provided column evals.
+-    fn verify(
++    pub fn verify(
+         &self,
+         queries: &Queries,
+         column_query_evals: Vec<SecureField>,
+@@ -546,13 +546,13 @@ impl<H: MerkleHasherLifted> FriFirstLayerVerifier<H> {
+     }
+ }
+ 
+-struct FriInnerLayerVerifier<H: MerkleHasherLifted> {
+-    domain: LineDomain,
+-    folding_alpha: SecureField,
+-    layer_index: usize,
+-    proof: FriLayerProof<H>,
+-    fold_step: u32,
+-    pack_leaves: bool,
++pub struct FriInnerLayerVerifier<H: MerkleHasherLifted> {
++    pub domain: LineDomain,
++    pub folding_alpha: SecureField,
++    pub layer_index: usize,
++    pub proof: FriLayerProof<H>,
++    pub fold_step: u32,
++    pub pack_leaves: bool,
+ }
+ 
+ impl<H: MerkleHasherLifted> FriInnerLayerVerifier<H> {
+@@ -569,7 +569,7 @@ impl<H: MerkleHasherLifted> FriInnerLayerVerifier<H> {
+     /// Panics if:
+     /// * The number of queries doesn't match the number of evals.
+     /// * The queries are sampled on the wrong domain.
+-    fn verify_and_fold(
++    pub fn verify_and_fold(
+         &self,
+         queries: Queries,
+         evals_at_queries: Vec<SecureField>,
+@@ -636,7 +636,7 @@ impl<H: MerkleHasherLifted> FriInnerLayerVerifier<H> {
+ /// # Panics
+ ///
+ /// Panics if the number of queries doesn't match the number of query evals.
+-fn compute_decommitment_positions_and_rebuild_evals(
++pub fn compute_decommitment_positions_and_rebuild_evals(
+     queries: &Queries,
+     query_evals: &[QM31],
+     mut witness_evals: impl Iterator<Item = QM31>,
+@@ -678,7 +678,7 @@ fn compute_decommitment_positions_and_rebuild_evals(
+ /// passed to the `verify` method of the Merkle verifier. We divide the position indices by
+ /// 2^leaf_log_size and deduplicate them, and we reshape the values into rows of length
+ /// 2^leaf_log_size.
+-fn build_merkle_verification_inputs(
++pub fn build_merkle_verification_inputs(
+     decommitment_positions: &[usize],
+     mut flattened_decommitment_values: impl Iterator<Item = SecureField>,
+     leaf_log_size: u32,
+@@ -701,15 +701,15 @@ fn build_merkle_verification_inputs(
+ }
+ 
+ #[derive(Debug)]
+-struct InsufficientWitnessError;
++pub struct InsufficientWitnessError;
+ 
+ /// Foldable subsets of evaluations on a [`CircleCoefficients`] or [`LinePoly`].
+ ///
+ /// [`CircleCoefficients`]: crate::core::poly::circle::CircleCoefficients
+-struct SparseEvaluation {
++pub struct SparseEvaluation {
+     // TODO(andrew): Perhaps subset isn't the right word. Coset, Subgroup?
+-    subset_evals: Vec<Vec<SecureField>>,
+-    subset_domain_initial_indexes: Vec<usize>,
++    pub subset_evals: Vec<Vec<SecureField>>,
++    pub subset_domain_initial_indexes: Vec<usize>,
+ }
+ 
+ impl SparseEvaluation {
+@@ -717,7 +717,7 @@ impl SparseEvaluation {
+     ///
+     /// Panics if a subset size doesn't equal `2^fold_step` or there aren't the same number of
+     /// domain indexes as subsets.
+-    fn new(
++    pub fn new(
+         subset_evals: Vec<Vec<SecureField>>,
+         subset_domain_initial_indexes: Vec<usize>,
+         fold_step: u32,
+@@ -727,7 +727,7 @@ impl SparseEvaluation {
+         Self { subset_evals, subset_domain_initial_indexes }
+     }
+ 
+-    fn fold_line(
++    pub fn fold_line(
+         self,
+         fold_alpha: SecureField,
+         source_domain: LineDomain,
+@@ -742,7 +742,7 @@ impl SparseEvaluation {
+             .collect()
+     }
+ 
+-    fn fold_circle(
++    pub fn fold_circle(
+         self,
+         fold_alpha: SecureField,
+         source_domain: CircleDomain,
+diff --git a/src/core/proof.rs b/src/core/proof.rs
+index 728563e..c04d891 100644
+--- a/src/core/proof.rs
++++ b/src/core/proof.rs
+@@ -24,7 +24,7 @@ pub struct ExtendedStarkProof<H: MerkleHasherLifted> {
+ 
+ impl<H: MerkleHasherLifted> StarkProof<H> {
+     /// Extracts the composition trace Out-Of-Domain-Sample evaluation from the mask.
+-    pub(crate) fn extract_composition_oods_eval(
++    pub fn extract_composition_oods_eval(
+         &self,
+         oods_point: CirclePoint<SecureField>,
+         max_log_degree_bound: u32,

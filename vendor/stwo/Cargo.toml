@@ -1,0 +1,145 @@
+[package]
+name = "stwo"
+version = "2.4.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Core library implementing the Circle STARK prover and verifier"
+
+[features]
+default = ["std"]
+std = [
+    "blake2/std",
+    "blake3/std",
+    "hex/std",
+    "itertools/use_std",
+    "indexmap/std",
+    "num-traits/std",
+    "starknet-crypto/std",
+    "starknet-types-core/std",
+    "thiserror/std",
+    "tracing/std",
+    "serde/std",
+    "tracing-subscriber/std",
+    "stwo-std-shims/std",
+]
+prover = ["std", "tracing/attributes"]
+parallel = ["rayon", "indexmap/rayon"]
+slow-tests = []
+tracing = []
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+blake2 = { version = "0.10.6", default-features = false }
+blake3 = { version = "1.5.0", default-features = false }
+sha3 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+bytemuck = { version = "1.20.0", default-features = false, features = ["derive", "extern_crate_alloc"] }
+cfg-if = "1.0.0"
+educe = "0.5.0"
+hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
+indexmap = { version = "2.10.0", default-features = false }
+fnv = { version = "1.0.7", default-features = false }
+itertools = { version = "0.12.0", default-features = false, features = ["use_alloc"] }
+num-traits = { version = "0.2.19", default-features = false }
+rand = { version = "0.9.4", default-features = false, features = ["small_rng"] }
+starknet-crypto = { version = "=0.8.1", default-features = false, features = [
+    "alloc",
+] }
+starknet-types-core = { version = "=0.2.4", default-features = false, features = [
+    "alloc",
+    "serde",
+] }
+thiserror = { version = "2.0.12", default-features = false }
+tracing = { version = "0.1.40", default-features = false }
+rayon = { version = "1.10.0", optional = true }
+serde = { version = "1.0.219", default-features = false, features = ["derive"] }
+tracing-subscriber = { version = "0.3.18", default-features = false }
+hashbrown = { version = ">=0.15.2", features = ["serde"] }
+stwo-std-shims = { version = "1.0.0", default-features = false }
+dashmap = "6.0.1"
+
+[dev-dependencies]
+aligned = "0.4.2"
+keccak = "0.2"
+test-log = { version = "0.2.17", features = ["trace"] }
+
+[package.metadata.cargo-shear]
+# Used by the wasm-only test harness; shear does not evaluate cfg-specific dependency tables.
+ignored = ["wasm-bindgen-test"]
+
+[target.'cfg(all(target_family = "wasm", not(target_os = "wasi")))'.dev-dependencies]
+wasm-bindgen-test = "0.3.43"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+criterion = { version = "0.5.1", default-features = true, features = ["html_reports"] }
+
+# Default features cause compile error:
+# "Rayon cannot be used when targeting wasi32. Try disabling default features."
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+criterion = { version = "0.5.1", default-features = false, features = ["html_reports"] }
+
+[lib]
+bench = false
+crate-type = ["lib"]
+
+[lints.rust]
+future-incompatible = "deny"
+nonstandard-style = "deny"
+rust-2018-idioms = "deny"
+
+[lints.clippy]
+missing_const_for_fn = "warn"
+
+[[bench]]
+harness = false
+name = "eval_at_point"
+required-features = ["prover"]
+
+[[bench]]
+harness = false
+name = "barycentric_eval_at_point"
+required-features = ["prover"]
+
+[[bench]]
+harness = false
+name = "eval_at_point_by_folding"
+required-features = ["prover"]
+
+[[bench]]
+harness = false
+name = "fft"
+required-features = ["prover"]
+
+[[bench]]
+harness = false
+name = "field"
+required-features = ["prover"]
+
+[[bench]]
+harness = false
+name = "fri"
+required-features = ["prover"]
+
+[[bench]]
+harness = false
+name = "lookups"
+required-features = ["prover"]
+
+[[bench]]
+harness = false
+name = "merkle"
+required-features = ["prover"]
+
+[[bench]]
+harness = false
+name = "prefix_sum"
+required-features = ["prover"]
+
+[[bench]]
+harness = false
+name = "pcs"
+required-features = ["prover"]
+
+[[bench]]
+harness = false
+name = "fri_quotients"
+required-features = ["prover"]
