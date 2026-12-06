@@ -1,0 +1,97 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to test
+        required: false
+        default: main
+      fuzz_seconds:
+        description: Seconds to run each fuzz target (0 skips fuzzing)
+        required: false
+        default: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  SOLANA_VERSION: v3.1.10
+
+jobs:
+  testkit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+      - id: has
+        run: test -f testkit/Cargo.toml && echo "yes=true" >> "$GITHUB_OUTPUT" || echo "no testkit on this ref"
+      - if: steps.has.outputs.yes
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            testkit/target
+          key: testkit-${{ hashFiles('testkit/Cargo.lock', 'testkit/rust-toolchain.toml') }}
+      - if: steps.has.outputs.yes
+        name: Oracle and rejection corpus
+        working-directory: testkit
+        run: |
+          rustup show
+          cargo test --release -- --nocapture
+      - if: steps.has.outputs.yes && github.event.inputs.fuzz_seconds != '' && github.event.inputs.fuzz_seconds != '0'
+        name: Fuzz
+        working-directory: testkit
+        run: |
+          cargo install cargo-fuzz --locked
+          for target in $(cargo fuzz list); do
+            echo "== fuzz $target"
+            cargo fuzz run "$target" -- -max_total_time=${{ github.event.inputs.fuzz_seconds }} -rss_limit_mb=4096
+          done
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: testkit/fuzz/artifacts
+          if-no-files-found: ignore
+
+  program:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+      - id: has
+        run: test -f scripts/ci-program.sh && echo "yes=true" >> "$GITHUB_OUTPUT" || echo "no scripts/ci-program.sh on this ref"
+      - if: steps.has.outputs.yes
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/solana
+            target
+          key: program-${{ env.SOLANA_VERSION }}-${{ hashFiles('**/Cargo.lock') }}
+      - if: steps.has.outputs.yes
+        name: Install Solana CLI
+        run: |
+          sh -c "$(curl -sSfL https://release.anza.xyz/${SOLANA_VERSION}/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - if: steps.has.outputs.yes
+        name: Build the program for SBF and run the VM tests
+        run: |
+          solana --version
+          cargo-build-sbf --version
+          bash scripts/ci-program.sh
