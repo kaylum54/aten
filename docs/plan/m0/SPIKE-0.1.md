@@ -6,7 +6,7 @@ Upstream pin: `starkware-libs/proving@303c0167b2cfaab57d1e4eb9e22bb76b605a6e28` 
 
 ## Build and test on clean Ubuntu (CI commands)
 
-Requires Ubuntu with Solana CLI 3.1.10 (`cargo-build-sbf` / platform-tools v1.52) and host Rust stable (`>= 1.97.1` for `litesvm 0.18.3`). Run from the repository root:
+Requires Ubuntu with Solana CLI 3.1.10 (`cargo-build-sbf` / platform-tools v1.52) and host Rust stable (`>= 1.97.1` for `litesvm 0.18.3`). Run from the repository root (or via `bash scripts/ci-program.sh`):
 
 ```bash
 # 1. Build the Solana SBF program into target/deploy/aten_spike.so
