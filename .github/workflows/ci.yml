@@ -121,3 +121,19 @@ jobs:
       - if: steps.has.outputs.yes
         name: Proof buffer mutation check
         run: test -f scripts/bite-buffer.sh && bash scripts/bite-buffer.sh
+
+  vstate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+      - id: has
+        run: test -f scripts/ci-vstate.sh && echo "yes=true" >> "$GITHUB_OUTPUT" || echo "no scripts/ci-vstate.sh on this ref"
+      - if: steps.has.outputs.yes
+        name: Verification state tests
+        run: bash scripts/ci-vstate.sh
+      - if: steps.has.outputs.yes
+        name: Verification state mutation check
+        run: bash scripts/bite-vstate.sh
