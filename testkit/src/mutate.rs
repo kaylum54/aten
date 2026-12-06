@@ -88,15 +88,18 @@ fn non_canonical(x: &mut M31) {
     x.0 += P;
 }
 
-/// All mutants of a valid proof. Mutants identical to the original (same bytes, statement and
-/// parameters) are dropped, so every mutant returned is a real change.
-pub fn mutants(statement: &Statement, fri_params: &FriParams, bytes: &[u8]) -> Vec<Mutant> {
+/// Calls `visit` with each mutant of a valid proof, one at a time, so only one mutant is in memory.
+/// Mutants identical to the original (same bytes, statement and parameters) are skipped, so every
+/// mutant visited is a real change.
+pub fn for_each_mutant(statement: &Statement, fri_params: &FriParams, bytes: &[u8], mut visit: impl FnMut(Mutant)) {
     let proof = decode(bytes).expect("mutants need a valid proof");
     let regions = regions(&proof);
     assert_eq!(regions.last().unwrap().1.end, bytes.len(), "region map must cover the proof");
-    let mut out = Vec::new();
+    let (original_statement, original_fri_params) = (*statement, *fri_params);
     let mut push = |label: String, statement: Statement, fri_params: FriParams, mutated: Vec<u8>| {
-        out.push(Mutant { label, statement, fri_params, bytes: mutated });
+        if !(mutated == bytes && statement == original_statement && fri_params == original_fri_params) {
+            visit(Mutant { label, statement, fri_params, bytes: mutated });
+        }
     };
 
     // Byte level.
@@ -255,7 +258,4 @@ pub fn mutants(statement: &Statement, fri_params: &FriParams, bytes: &[u8]) -> V
     other("log_blowup_factor + 1", s, FriParams { log_blowup_factor: f.log_blowup_factor + 1, ..f });
     other("fold_step + 1", s, FriParams { fold_step: f.fold_step + 1, ..f });
     other("log_last_layer_degree_bound + 1", s, FriParams { log_last_layer_degree_bound: f.log_last_layer_degree_bound + 1, ..f });
-
-    out.retain(|m| !(m.bytes == bytes && m.statement == *statement && m.fri_params == *fri_params));
-    out
 }
