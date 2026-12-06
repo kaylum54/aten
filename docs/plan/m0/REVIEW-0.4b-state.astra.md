@@ -1,0 +1,25 @@
+# Review F: the verification state rules library (GPT Astra, read-only)
+
+Reviewed on 6 December 2026 by inspection only, branch `t3/state-account-rules-library` at `1045671`. Fixes are tracked in `NOTES-0.4b.md`.
+
+Reviewed `t3/state-account-rules-library@1045671` against `main`. Files changed: none. Findings below are from inspection.
+
+- **Severity 1, conditional: schedule changes can skip verification.** [lib.rs:178](../../../crates/aten-vstate/src/lib.rs:178). Steps: complete steps 0–2 with `n_steps=10`; change it to 4 without changing VERSION; run step 3 successfully. Expected: reject the incompatible schedule. Actual: Accepted, with the original remaining checks unexecuted. Cheapest sound rule: make each VERSION identify one immutable schedule and body layout; reject old versions for execution. Stored `n_steps` catches count changes, but a schedule identifier also catches changed meanings at the same count. This requires caller/upgrade error; fixed constants prevent it.
+
+- **Severity 2: upgrades can strand state-account rent.** [lib.rs:199](../../../crates/aten-vstate/src/lib.rs:199). Steps: create a state under VERSION 1, upgrade VERSION, then close as its creator. Expected: authenticated rent recovery. Actual: `BadVersion`. Changing expected length or making the counter inconsistent with the new count also blocks closure. Cheapest rule: a separate close validator requiring program ownership, sufficient bytes, the full state tag and authenticated creator, with stable creator offsets across supported versions. Closure need not validate verification progress.
+
+- **Severity 2: the tests miss a pre-filled-counter bypass mutant.** [rules.rs:97](../../../crates/aten-vstate/tests/rules.rs:97), [bite-vstate.sh:28](../../../scripts/bite-vstate.sh:28). Steps: exclude bytes 10–11 from Begin’s zero scan; initialize otherwise-zero bytes with `next_step=2`; Begin, then run step 2 with `n_steps=3`. Expected: Begin rejects. Actual under that mutant: Accepted without steps 0–1, because Begin preserves the counter. Existing cases never start with only a nonzero counter, so this mutant should survive. Add cases for each counter byte and that mutant. **Mutant survival is UNVERIFIED by execution.**
+
+- **Severity 3: `Verdict` does not establish verification.** [lib.rs:44](../../../crates/aten-vstate/src/lib.rs:44). Steps: construct `Verdict { … }` directly, or change an obtained verdict’s public fields. Expected under D5’s “no other way” contract: unavailable without verification. Actual: permitted. Private fields and getters prevent direct construction/modification, but even then `accepted` requires authenticated account provenance. This alone cannot modify an on-chain Accepted state.
+
+The model shares the schedule weakness: [model.rs:123](../../../crates/aten-vstate/tests/model.rs:123) accepts according to the current call’s count. Its generator explicitly excludes changed positive counts at line 215, so the independent successful-step-history assertion never exercises this case. Corruption also targets inconsistent headers only; it does not establish safety against structurally valid forgeries.
+
+For question 1, arbitrary bytes **can** yield a verdict: construct a valid tag/version, status 2 and `next_step=n_steps`, then call `accepted`. Likewise, forged InProgress bytes can start at the final index. These are provenance requirements, not reachable transitions from a legitimate Begin under unchanged constants. Under those conditions, I found no binding rewrite, backward step, duplicate advancement, unauthorized creator close, or internal bounds/overflow panic. Another submitter may advance progress intentionally.
+
+Every ordinary error precedes mutation, except the documented `work` body writes. That exception is sound when the instruction propagates the error and the transaction reverts. Retrying against those modified bytes outside transaction rollback is not equivalent. Caller-supplied work can panic; the library does not promise to contain it.
+
+Judgment on the five [documented holes](../../../docs/plan/m0/NOTES-0.4b.md:88): **1** needs the independent close rule above; **2** is a valid derivation of `index<n_steps`; **3** correctly rejects zero steps; **4** is real, but increasing the count does not invariably stall InProgress states, it can mix schedules; **5** is an unavoidable caller responsibility.
+
+Beyond NOTES, the wrapper must bind each index to its exact verifier operation and require all its checks before `Ok`; protect the **body, creator and binding** from every other write path; ensure sealed hashes authenticate immutable proof bytes; and validate carried query/evaluation lengths required by D6. Verdict consumers must authenticate the Aten account owner and compare the returned statement/config identifiers with their intended claim. Merely calling `accepted` is insufficient.
+
+UNVERIFIED: test results, mutant survival, runtime rollback, SBF limits and wrapper enforcement. No builds, tests, mutations, branch switches, deployments or money movements were performed; schedule compatibility and account provenance remain integration risks.
