@@ -5,10 +5,10 @@ mod common;
 
 use aten_buffer::BufferError::*;
 use aten_buffer::*;
-use common::{hash, A, B, C};
+use common::{hash, A, B, C, D};
 
 const SEQUENCES: u64 = 200_000;
-const KEYS: [[u8; 32]; 3] = [A, B, C];
+const KEYS: [[u8; 32]; 4] = [A, B, C, D];
 
 struct Rng(u64);
 
@@ -124,9 +124,9 @@ fn m_can_close(m: &Option<Model>, len: usize, signer: [u8; 32]) -> Result<(), Bu
 fn library_matches_model() {
     assert_eq!(HEADER_LEN, 78);
     assert_eq!(MAX_PROOF_LEN, 1 << 20);
-    let names = ["init", "write", "seal", "read", "can_close", "reset"];
-    let mut ok = [0u64; 6];
-    let mut err = [0u64; 6];
+    let names = ["init", "write", "seal", "read", "can_close", "reset", "corrupt"];
+    let mut ok = [0u64; 7];
+    let mut err = [0u64; 7];
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut ops = 0u64;
 
@@ -143,14 +143,17 @@ fn library_matches_model() {
 
         for step in 0..1 + rng.below(40) {
             ops += 1;
-            let signer = KEYS[rng.below(3) as usize];
-            let kind = match rng.below(20) {
+            let signer = KEYS[rng.below(4) as usize];
+            let kind = match rng.below(22) {
                 0..=2 => 0,
                 3..=11 => 1,
                 12..=14 => 2,
                 15..=16 => 3,
                 17..=18 => 4,
-                _ => 5,
+                19 => 5,
+                // Corruption needs a header; on the zero account write instead.
+                _ if model.is_none() => 1,
+                _ => 6,
             };
             let at = format!("sequence {seq} step {step} {}", names[kind]);
             let good = match kind {
@@ -199,10 +202,40 @@ fn library_matches_model() {
                     assert_eq!(got, m_can_close(&model, len, signer), "{at}");
                     got.is_ok()
                 }
-                _ => {
+                5 => {
                     // Close, then the same address is created again: all zero.
                     data.fill(0);
                     model = None;
+                    true
+                }
+                _ => {
+                    // Corrupt the header in place: every operation must fail and change nothing.
+                    let m = model.as_ref().unwrap();
+                    let saved = data.clone();
+                    match rng.below(4) {
+                        0 => data[rng.below(8) as usize] ^= 1 + rng.below(255) as u8,
+                        1 => data[8] ^= 1 + rng.below(255) as u8,
+                        2 => data[9] = if rng.below(4) == 0 { 0 } else { 3 + rng.below(253) as u8 },
+                        _ => {
+                            let old = m.proof.len() as u32;
+                            let new = match rng.below(4) {
+                                0 => 0,
+                                1 => MAX_PROOF_LEN + 1,
+                                2 => old + 1,
+                                _ => old ^ (rng.next() as u32 | 1),
+                            };
+                            data[42..46].copy_from_slice(&new.to_le_bytes());
+                        }
+                    }
+                    let corrupt = data.clone();
+                    let a = m.authority;
+                    assert!(init(&mut data, &a, 1).is_err(), "{at}");
+                    assert!(write(&mut data, &a, 0, &[1]).is_err(), "{at}");
+                    assert!(seal(&mut data, &a, hash).is_err(), "{at}");
+                    assert!(sealed_proof(&data).is_err(), "{at}");
+                    assert!(can_close(&data, &a).is_err(), "{at}");
+                    assert!(data == corrupt, "{at}: a corrupted account changed");
+                    data = saved;
                     true
                 }
             };
@@ -212,7 +245,7 @@ fn library_matches_model() {
     }
 
     println!("model: {SEQUENCES} sequences, {ops} operations");
-    for k in 0..6 {
+    for k in 0..7 {
         println!("model: {:<9} ok {:>8}  rejected {:>8}", names[k], ok[k], err[k]);
     }
     // The generator must reach both outcomes of every operation.

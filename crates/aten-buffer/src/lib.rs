@@ -51,7 +51,7 @@ pub enum BufferError {
 
 use BufferError::*;
 
-/// Validates tag, version, state byte and length. Returns the state and `total_len`.
+/// Validates tag, version, state byte, `total_len` and length. Returns the state and `total_len`.
 fn header(data: &[u8]) -> Result<(State, u32), BufferError> {
     if data.len() < HEADER_LEN {
         return Err(BadLength);
@@ -69,6 +69,13 @@ fn header(data: &[u8]) -> Result<(State, u32), BufferError> {
     };
     let t = &data[TOTAL_LEN_AT..HASH_AT];
     let total_len = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+    // A header init could not have written: a forged or resized account.
+    if total_len == 0 {
+        return Err(BadTotalLen);
+    }
+    if total_len > MAX_PROOF_LEN {
+        return Err(BadTotalLen);
+    }
     if data.len() - HEADER_LEN != total_len as usize {
         return Err(BadLength);
     }

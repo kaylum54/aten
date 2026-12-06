@@ -11,21 +11,24 @@ trap 'mv "$SRC.orig" "$SRC"' EXIT
 
 NORET='s/return Err([A-Za-z]*);//'
 MUTANTS=(
-  "57|$NORET" "60|$NORET" "63|$NORET" "73|$NORET"
+  "57|$NORET" "60|$NORET" "63|$NORET" "74|$NORET" "77|$NORET" "80|$NORET"
   "68|s/return Err(BadState)/State::Open/"
-  "79|s/TOTAL_LEN_AT\] == signer\[\.\.\]/TOTAL_LEN_AT - 1] == signer[..31]/"
-  "86|$NORET" "89|$NORET" "92|$NORET" "95|$NORET"
-  "97|d" "98|d" "99|d" "100|d" "101|d"
-  "110|$NORET" "113|$NORET" "116|$NORET" "121|$NORET"
-  "119|s/checked_add(len).ok_or(OutOfBounds)?/wrapping_add(len)/"
-  "120|s/end > total_len/end >= total_len/"
-  "132|$NORET" "135|$NORET"
-  "137|s/HEADER_LEN\.\./HEADER_LEN - 1../"
-  "138|d" "139|d"
-  "147|$NORET"
-  "150|s/HEADER_LEN\.\./HEADER_LEN + 1../"
-  "155|d"
-  "157|$NORET"
+  "59|c\    if data[TAG_AT] != TAG[0] || data[VERSION_AT - 1] != TAG[7] {"
+  "86|s/TOTAL_LEN_AT\] == signer\[\.\.\]/TOTAL_LEN_AT - 1] == signer[..31]/"
+  "86|c\    data[AUTHORITY_AT] == signer[0] && data[TOTAL_LEN_AT - 1] == signer[31]"
+  "92|c\    if data.first().is_some_and(|&b| b != 0) || data.last().is_some_and(|&b| b != 0) {"
+  "93|$NORET" "96|$NORET" "99|$NORET" "102|$NORET"
+  "104|d" "105|d" "106|d" "107|d" "108|d"
+  "117|$NORET" "120|$NORET" "123|$NORET" "128|$NORET"
+  "126|s/checked_add(len).ok_or(OutOfBounds)?/wrapping_add(len)/"
+  "127|s/end > total_len/end >= total_len/"
+  "139|$NORET" "142|$NORET"
+  "144|s/HEADER_LEN\.\./HEADER_LEN - 1../"
+  "145|d" "146|d"
+  "154|$NORET"
+  "157|s/HEADER_LEN\.\./HEADER_LEN + 1../"
+  "162|d"
+  "164|$NORET"
 )
 
 cargo test --release >/dev/null 2>&1 || { echo "baseline tests fail"; exit 1; }

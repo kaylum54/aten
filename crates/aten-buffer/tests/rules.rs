@@ -5,7 +5,7 @@ mod common;
 
 use aten_buffer::BufferError::*;
 use aten_buffer::*;
-use common::{hash, A, B, C};
+use common::{hash, A, B, C, D};
 
 const PROOF: [u8; 10] = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
 
@@ -57,6 +57,12 @@ fn init_rejects_nonzero_account() {
     let mut d = account(4);
     *d.last_mut().unwrap() = 1;
     rejects(&mut d, NotZeroed, |d| init(d, &A, 4));
+    // The only non-zero byte in the middle of the header, then of the proof region.
+    for at in [HEADER_LEN / 2, HEADER_LEN + 5] {
+        let mut d = account(10);
+        d[at] = 1;
+        rejects(&mut d, NotZeroed, |d| init(d, &A, 10));
+    }
 }
 
 #[test]
@@ -110,6 +116,7 @@ fn write_requires_authority() {
     let mut d = open(4);
     rejects(&mut d, WrongSigner, |d| write(d, &B, 0, &[1]));
     rejects(&mut d, WrongSigner, |d| write(d, &C, 0, &[1]));
+    rejects(&mut d, WrongSigner, |d| write(d, &D, 0, &[1]));
 }
 
 #[test]
@@ -155,6 +162,7 @@ fn seal_requires_authority() {
     let mut d = open(4);
     rejects(&mut d, WrongSigner, |d| seal(d, &B, hash));
     rejects(&mut d, WrongSigner, |d| seal(d, &C, hash));
+    rejects(&mut d, WrongSigner, |d| seal(d, &D, hash));
 }
 
 #[test]
@@ -197,6 +205,7 @@ fn can_close_requires_authority_in_any_state() {
     let mut d = open(4);
     assert_eq!(can_close(&d, &A), Ok(()));
     rejects(&mut d, WrongSigner, |d| can_close(d, &B));
+    rejects(&mut d, WrongSigner, |d| can_close(d, &D));
     let mut d = sealed(&PROOF);
     assert_eq!(can_close(&d, &A), Ok(()));
     rejects(&mut d, WrongSigner, |d| can_close(d, &C));
@@ -206,7 +215,7 @@ fn can_close_requires_authority_in_any_state() {
 
 #[test]
 fn every_op_rejects_wrong_tag() {
-    for at in [0, 7] {
+    for at in [0, 3, 7] {
         let mut d = sealed(&PROOF);
         d[TAG_AT + at] ^= 1;
         all_reject(&mut d, BadTag);
@@ -232,6 +241,24 @@ fn every_op_rejects_unknown_state() {
         let mut d = sealed(&PROOF);
         d[STATE_AT] = state;
         all_reject(&mut d, BadState);
+    }
+}
+
+/// An account of state `state` whose header says `total_len` and whose length agrees.
+fn forge_total_len(state: u8, total_len: u32) -> Vec<u8> {
+    let mut d = open(1);
+    d[STATE_AT] = state;
+    d[TOTAL_LEN_AT..HASH_AT].copy_from_slice(&total_len.to_le_bytes());
+    d.resize(HEADER_LEN + total_len as usize, 0);
+    d
+}
+
+#[test]
+fn every_op_rejects_forged_total_len() {
+    for state in [1, 2] {
+        for total_len in [0, MAX_PROOF_LEN + 1] {
+            all_reject(&mut forge_total_len(state, total_len), BadTotalLen);
+        }
     }
 }
 
