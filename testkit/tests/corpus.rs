@@ -13,10 +13,9 @@ macro_rules! report {
     }};
 }
 
-use aten_testkit::mutate::{Mutant, for_each_mutant, regions};
+use aten_testkit::mutate::{Mutant, for_each_mutant, limb, regions};
 use aten_testkit::*;
 use stwo::core::fields::m31::{M31, P};
-use stwo::core::fields::qm31::SecureField;
 use stwo::core::fri::FriParams;
 
 /// Classes of mutant the bare oracle accepts. Each one is a finding, listed in
@@ -51,32 +50,6 @@ fn expected_count(fixture: &str, class: &str) -> usize {
         N_QUERIES_UP => usize::from(fixture == "wf-keccak-default-log5"),
         _ => unreachable!(),
     }
-}
-
-thread_local! {
-    static PANIC_AT: std::cell::RefCell<String> = Default::default();
-    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `f` with this thread's panic messages silenced (the oracle catches upstream panics; thousands
-/// of them would flood the log). The location of the last panic on this thread is kept in `PANIC_AT`.
-/// The hook is installed once and is per thread, so tests running in parallel do not interfere.
-fn quietly<T>(f: impl FnOnce() -> T) -> T {
-    static HOOK: std::sync::Once = std::sync::Once::new();
-    HOOK.call_once(|| {
-        let default = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
-            PANIC_AT.with(|p| *p.borrow_mut() = at);
-            if !QUIET.get() {
-                default(info);
-            }
-        }));
-    });
-    QUIET.set(true);
-    let out = f();
-    QUIET.set(false);
-    out
 }
 
 #[test]
@@ -202,15 +175,6 @@ fn every_mutant_is_rejected_with_precheck() {
     assert!(accepted.is_empty(), "{} mutants pass precheck and verify", accepted.len());
     // Anything that reaches upstream must be well formed enough not to panic it.
     assert_eq!(panics, 0, "mutants that pass precheck still panic upstream");
-}
-
-fn limb(v: &mut SecureField, k: usize) -> &mut M31 {
-    match k {
-        0 => &mut v.0.0,
-        1 => &mut v.0.1,
-        2 => &mut v.1.0,
-        _ => &mut v.1.1,
-    }
 }
 
 /// Every container of field elements in a proof, every limb: P and u32::MAX must be rejected by
