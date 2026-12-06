@@ -57,7 +57,10 @@ jobs:
           cargo install cargo-fuzz --locked
           for target in $(cargo fuzz list); do
             echo "== fuzz $target"
-            cargo fuzz run "$target" -- -max_total_time=${{ github.event.inputs.fuzz_seconds }} -rss_limit_mb=4096
+            # Seed with the real proofs: from an empty corpus the fuzzer never gets past decoding.
+            mkdir -p "fuzz/corpus/$target"
+            cp ../fixtures/*.proof "fuzz/corpus/$target/" 2>/dev/null || echo "no fixtures to seed with"
+            cargo fuzz run "$target" -- -max_total_time=${{ github.event.inputs.fuzz_seconds }} -rss_limit_mb=4096 -max_len=65536
           done
       - if: failure()
         uses: actions/upload-artifact@v4
