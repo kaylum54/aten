@@ -22,15 +22,16 @@ fn never(_: &mut [u8]) -> R {
     panic!("work ran on a rejected step")
 }
 
-fn fresh_len(len: usize) -> Vec<u8> {
+/// A fresh state of `len` bytes begun with `n` steps.
+fn begun(len: usize, n: u16) -> Vec<u8> {
     let mut d = vec![0; len];
-    begin(&mut d, len, &A, &BIND).unwrap();
+    begin(&mut d, len, n, &A, &BIND).unwrap();
     d
 }
 
 /// A state of `n` steps after its first `k` steps succeeded.
 fn after(n: u16, k: u16) -> Vec<u8> {
-    let mut d = fresh_len(LEN);
+    let mut d = begun(LEN, n);
     for i in 0..k {
         step(&mut d, LEN, n, i, &BIND, ok).unwrap();
     }
@@ -42,7 +43,11 @@ fn next_step(d: &[u8]) -> u16 {
 }
 
 fn set_next_step(d: &mut [u8], v: u16) {
-    d[NEXT_STEP_AT..CREATOR_AT].copy_from_slice(&v.to_le_bytes());
+    d[NEXT_STEP_AT..N_STEPS_AT].copy_from_slice(&v.to_le_bytes());
+}
+
+fn set_n_steps(d: &mut [u8], v: u16) {
+    d[N_STEPS_AT..CREATOR_AT].copy_from_slice(&v.to_le_bytes());
 }
 
 /// `op` must fail with `want` and leave every byte of the account as it was.
@@ -52,13 +57,16 @@ fn rejects(d: &mut [u8], want: StateError, op: impl FnOnce(&mut [u8]) -> R) {
     assert!(*d == before[..], "account changed on error");
 }
 
-/// step, accepted and can_close must all fail with `want`. The step uses the stored
-/// `next_step`, the right binding and the creator, so only the header can reject it.
+/// step and accepted must both fail with `want`. The step uses the stored
+/// `next_step` and the right binding, so only the header can reject it.
 fn all_reject(d: &mut [u8], len: usize, n: u16, want: StateError) {
-    let i = d.get(NEXT_STEP_AT..CREATOR_AT).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+    let i = d.get(NEXT_STEP_AT..N_STEPS_AT).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
     rejects(d, want, |d| step(d, len, n, i, &BIND, never));
     rejects(d, want, |d| accepted(d, len, n).map(|_| ()).map_err(TestErr::from));
-    rejects(d, want, |d| can_close(d, len, n, &A).map_err(TestErr::from));
+}
+
+fn close(d: &[u8], signer: &[u8; 32]) -> R {
+    can_close(d, signer).map_err(TestErr::from)
 }
 
 #[test]
@@ -71,33 +79,34 @@ fn overflow_checks_are_on() {
 
 #[test]
 fn begin_writes_the_header() {
-    let d = fresh_len(LEN);
+    let d = begun(LEN, 0x0102);
     let mut want = Vec::new();
     want.extend_from_slice(b"ATENVST\0");
     want.push(1); // version
     want.push(1); // InProgress
     want.extend_from_slice(&[0, 0]); // next_step
+    want.extend_from_slice(&[2, 1]); // n_steps
     want.extend_from_slice(&A);
     want.extend_from_slice(&BIND.buffer);
     want.extend_from_slice(&BIND.proof_hash);
     want.extend_from_slice(&BIND.statement_id);
     want.extend_from_slice(&BIND.config_id);
-    assert_eq!(want.len(), 172);
+    assert_eq!(want.len(), 174);
     want.extend_from_slice(&[0; BODY]);
     assert_eq!(d, want);
-    assert_eq!(HEADER_LEN, 172);
+    assert_eq!(HEADER_LEN, 174);
 }
 
 #[test]
 fn begin_rejects_nonzero_account() {
     let mut d = after(N, 1);
-    rejects(&mut d, NotZeroed, |d| begin(d, LEN, &B, &BIND).map_err(TestErr::from));
-    // Someone else's bytes: the only non-zero byte is the first, in the middle of the
-    // header, in the middle of the body, or the last.
-    for at in [0, HEADER_LEN / 2, HEADER_LEN + BODY / 2, LEN - 1] {
+    rejects(&mut d, NotZeroed, |d| begin(d, LEN, N, &B, &BIND).map_err(TestErr::from));
+    // Someone else's bytes: the only non-zero byte is the first, either next_step byte,
+    // either n_steps byte, in the middle of the header, in the middle of the body, or the last.
+    for at in [0, 10, 11, 12, 13, HEADER_LEN / 2, HEADER_LEN + BODY / 2, LEN - 1] {
         let mut d = vec![0; LEN];
         d[at] = 1;
-        rejects(&mut d, NotZeroed, |d| begin(d, LEN, &A, &BIND).map_err(TestErr::from));
+        rejects(&mut d, NotZeroed, |d| begin(d, LEN, N, &A, &BIND).map_err(TestErr::from));
     }
 }
 
@@ -106,7 +115,7 @@ fn begin_rejects_wrong_account_length() {
     // One byte short, one byte long.
     for len in [LEN - 1, LEN + 1] {
         let mut d = vec![0; len];
-        rejects(&mut d, BadLength, |d| begin(d, LEN, &A, &BIND).map_err(TestErr::from));
+        rejects(&mut d, BadLength, |d| begin(d, LEN, N, &A, &BIND).map_err(TestErr::from));
     }
 }
 
@@ -115,10 +124,16 @@ fn begin_rejects_account_without_body() {
     // Exactly a header, shorter than a header, empty; expected_len agrees each time.
     for len in [HEADER_LEN, HEADER_LEN - 1, 0] {
         let mut d = vec![0; len];
-        rejects(&mut d, BadLength, |d| begin(d, len, &A, &BIND).map_err(TestErr::from));
+        rejects(&mut d, BadLength, |d| begin(d, len, N, &A, &BIND).map_err(TestErr::from));
     }
     // One body byte is enough.
-    assert_eq!(next_step(&fresh_len(HEADER_LEN + 1)), 0);
+    assert_eq!(next_step(&begun(HEADER_LEN + 1, N)), 0);
+}
+
+#[test]
+fn begin_rejects_zero_n_steps() {
+    let mut d = vec![0; LEN];
+    rejects(&mut d, BadStepCount, |d| begin(d, LEN, 0, &A, &BIND).map_err(TestErr::from));
 }
 
 // step
@@ -195,7 +210,7 @@ fn step_gives_work_exactly_the_body() {
     .unwrap();
     assert_eq!(d[..NEXT_STEP_AT], before[..NEXT_STEP_AT]);
     assert_eq!(next_step(&d), 1);
-    assert_eq!(d[CREATOR_AT..HEADER_LEN], before[CREATOR_AT..HEADER_LEN]);
+    assert_eq!(d[N_STEPS_AT..HEADER_LEN], before[N_STEPS_AT..HEADER_LEN]);
     assert!(d[HEADER_LEN..].iter().all(|&b| b == 0xab));
 }
 
@@ -250,7 +265,7 @@ fn next_step_uses_both_bytes() {
     let mut d = after(n, 0);
     for i in 0..n {
         step(&mut d, LEN, n, i, &BIND, ok).unwrap();
-        assert_eq!(d[NEXT_STEP_AT..CREATOR_AT], (i + 1).to_le_bytes());
+        assert_eq!(d[NEXT_STEP_AT..N_STEPS_AT], (i + 1).to_le_bytes());
     }
     assert_eq!(d[STATUS_AT], 2);
 }
@@ -267,6 +282,16 @@ fn full_run_of_u16_max_steps() {
     assert!(accepted(&d, LEN, n).is_ok());
 }
 
+#[test]
+fn schedule_change_is_rejected() {
+    // Steps 0..3 under n_steps = 10, then the program passes 4: step 3 would accept.
+    let mut d = after(10, 3);
+    rejects(&mut d, WrongStepCount, |d| step(d, LEN, 4, 3, &BIND, never));
+    // Accepted under 3 is not Accepted under 4, nor InProgress under 4.
+    let mut d = after(N, N);
+    all_reject(&mut d, LEN, N + 1, WrongStepCount);
+}
+
 // accepted
 
 #[test]
@@ -279,9 +304,10 @@ fn accepted_requires_accepted() {
 
 #[test]
 fn accepted_returns_the_bound_values() {
-    let d = after(N, N);
-    let want = Verdict { proof_hash: BIND.proof_hash, statement_id: BIND.statement_id, config_id: BIND.config_id };
-    assert_eq!(accepted(&d, LEN, N), Ok(want));
+    let v = accepted(&after(N, N), LEN, N).unwrap();
+    assert_eq!(v.proof_hash(), BIND.proof_hash);
+    assert_eq!(v.statement_id(), BIND.statement_id);
+    assert_eq!(v.config_id(), BIND.config_id);
 }
 
 // can_close
@@ -290,14 +316,60 @@ fn accepted_returns_the_bound_values() {
 fn can_close_requires_the_creator_in_any_state() {
     for k in [0, 1, N] {
         let mut d = after(N, k);
-        assert_eq!(can_close(&d, LEN, N, &A), Ok(()));
+        assert_eq!(close(&d, &A), Ok(()));
         for s in [B, C, D] {
-            rejects(&mut d, WrongSigner, |d| can_close(d, LEN, N, &s).map_err(TestErr::from));
+            rejects(&mut d, WrongSigner, |d| close(d, &s));
         }
     }
 }
 
-// Header checks, run by step, accepted and can_close
+#[test]
+fn can_close_ignores_version_status_and_progress() {
+    // What an upgrade or a changed constant leaves behind: the creator can still close.
+    let mut cases: Vec<Vec<u8>> = Vec::new();
+    for (at, v) in [(VERSION_AT, 2), (VERSION_AT, 0), (STATUS_AT, 0), (STATUS_AT, 9)] {
+        let mut d = after(N, 1);
+        d[at] = v;
+        cases.push(d);
+    }
+    let mut d = after(N, 1);
+    set_next_step(&mut d, u16::MAX);
+    cases.push(d);
+    let mut d = after(N, 1);
+    set_n_steps(&mut d, 0);
+    cases.push(d);
+    // Any length from a header up: exactly a header, and longer than expected.
+    cases.push(after(N, 1)[..HEADER_LEN].to_vec());
+    let mut d = after(N, N);
+    d.extend_from_slice(&[0; 40]);
+    cases.push(d);
+    for mut d in cases {
+        assert_eq!(close(&d, &A), Ok(()));
+        rejects(&mut d, WrongSigner, |d| close(d, &D));
+    }
+}
+
+#[test]
+fn can_close_rejects_wrong_tag() {
+    for at in [0, 3, 7] {
+        let mut d = after(N, 1);
+        d[TAG_AT + at] ^= 1;
+        rejects(&mut d, BadTag, |d| close(d, &A));
+    }
+    // An account never begun.
+    rejects(&mut vec![0; LEN], BadTag, |d| close(d, &[0; 32]));
+}
+
+#[test]
+fn can_close_rejects_account_shorter_than_header() {
+    for len in [HEADER_LEN - 1, BUFFER_AT, 0] {
+        let mut d = after(N, 1);
+        d.truncate(len);
+        rejects(&mut d, BadLength, |d| close(d, &A));
+    }
+}
+
+// Header checks, run by step and accepted
 
 #[test]
 fn every_op_rejects_wrong_length() {
@@ -364,10 +436,26 @@ fn every_op_rejects_zero_n_steps() {
         let mut d = after(N, k);
         all_reject(&mut d, LEN, 0, BadStepCount);
     }
-    // The header that passes every other check at n_steps = 0: Accepted at next_step 0.
+    // The forged header that passes every other check at n_steps = 0: stored 0,
+    // Accepted at next_step 0.
     let mut d = after(N, 0);
+    set_n_steps(&mut d, 0);
     d[STATUS_AT] = 2;
     all_reject(&mut d, LEN, 0, BadStepCount);
+}
+
+#[test]
+fn every_op_rejects_wrong_step_count() {
+    // Begun with N. N + 1 differs only in the low byte, N + 256 only in the high byte.
+    for k in [0, 1, N] {
+        for n in [1, N - 1, N + 1, N + 256, u16::MAX] {
+            let mut d = after(N, k);
+            all_reject(&mut d, LEN, n, WrongStepCount);
+        }
+    }
+    // Stored N + 256, passed N: equal in the low byte only.
+    let mut d = begun(LEN, N + 256);
+    all_reject(&mut d, LEN, N, WrongStepCount);
 }
 
 #[test]
@@ -394,6 +482,6 @@ fn accepted_state_is_frozen() {
     for i in [0, N - 1, N] {
         rejects(&mut d, NotInProgress, |d| step(d, LEN, N, i, &BIND, never));
     }
-    rejects(&mut d, NotZeroed, |d| begin(d, LEN, &A, &bind_with(1, 15)).map_err(TestErr::from));
-    assert_eq!(accepted(&d, LEN, N).unwrap().proof_hash, BIND.proof_hash);
+    rejects(&mut d, NotZeroed, |d| begin(d, LEN, N, &A, &bind_with(1, 15)).map_err(TestErr::from));
+    assert_eq!(accepted(&d, LEN, N).unwrap().proof_hash(), BIND.proof_hash);
 }

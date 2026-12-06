@@ -1,27 +1,33 @@
 //! Rules for the account that holds a split verification's progress.
 //!
 //! The account data is a fixed header followed by a body that only the steps' `work`
-//! reads and writes. The program passes two constants to every call: `expected_len`,
-//! the whole account's length, and `n_steps`, at least 1. Neither is stored. Every
-//! function validates the header first and changes nothing on error, except that a
-//! failing `work` may have written the body (see `step`).
+//! reads and writes. The program passes two constants: `expected_len`, the whole
+//! account's length, and `n_steps`, at least 1, which `begin` stores and every later
+//! call must match. `step` and `accepted` validate the whole header first; `can_close`
+//! checks only length, tag and creator. Every function changes nothing on error,
+//! except that a failing `work` may have written the body (see `step`).
+//!
+//! The library sees bytes only. It cannot tell a structurally valid forged header
+//! from a real one; only the program's ownership check can.
 #![no_std]
 
 /// Marks an account as a verification state.
 pub const TAG: [u8; 8] = *b"ATENVST\0";
 pub const VERSION: u8 = 1;
 
-// Header layout.
+// Header layout. TAG_AT and CREATOR_AT are frozen across versions so that
+// `can_close` works on accounts of any version.
 pub const TAG_AT: usize = 0;
 pub const VERSION_AT: usize = 8;
 pub const STATUS_AT: usize = 9;
 pub const NEXT_STEP_AT: usize = 10;
-pub const CREATOR_AT: usize = 12;
-pub const BUFFER_AT: usize = 44;
-pub const PROOF_HASH_AT: usize = 76;
-pub const STATEMENT_AT: usize = 108;
-pub const CONFIG_AT: usize = 140;
-pub const HEADER_LEN: usize = 172;
+pub const N_STEPS_AT: usize = 12;
+pub const CREATOR_AT: usize = 14;
+pub const BUFFER_AT: usize = 46;
+pub const PROOF_HASH_AT: usize = 78;
+pub const STATEMENT_AT: usize = 110;
+pub const CONFIG_AT: usize = 142;
+pub const HEADER_LEN: usize = 174;
 
 // Status bytes. A tagged account holds one of these two and nothing else.
 const IN_PROGRESS: u8 = 1;
@@ -39,12 +45,28 @@ pub struct Binding {
 }
 
 /// What an Accepted state records: the native verifier accepts the proof with this
-/// hash for this statement and config.
+/// hash for this statement and config. Only `accepted` makes one:
+///
+/// ```compile_fail
+/// let v = aten_vstate::Verdict { proof_hash: [0; 32], statement_id: [0; 32], config_id: [0; 32] };
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Verdict {
-    pub proof_hash: [u8; 32],
-    pub statement_id: [u8; 32],
-    pub config_id: [u8; 32],
+    proof_hash: [u8; 32],
+    statement_id: [u8; 32],
+    config_id: [u8; 32],
+}
+
+impl Verdict {
+    pub fn proof_hash(&self) -> [u8; 32] {
+        self.proof_hash
+    }
+    pub fn statement_id(&self) -> [u8; 32] {
+        self.statement_id
+    }
+    pub fn config_id(&self) -> [u8; 32] {
+        self.config_id
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +81,8 @@ pub enum StateError {
     BadStatus,
     /// `n_steps` is zero.
     BadStepCount,
+    /// The stored `n_steps` differs from the one passed.
+    WrongStepCount,
     /// `next_step` disagrees with the status and `n_steps`.
     BadNextStep,
     NotInProgress,
@@ -72,7 +96,8 @@ pub enum StateError {
 
 use StateError::*;
 
-/// Validates length, tag, version, status and `next_step`. Returns the status byte and `next_step`.
+/// Validates length, tag, version, status, the stored `n_steps` and `next_step`.
+/// Returns the status byte and `next_step`.
 fn header(data: &[u8], expected_len: usize, n_steps: u16) -> Result<(u8, u16), StateError> {
     if data.len() != expected_len {
         return Err(BadLength);
@@ -93,6 +118,10 @@ fn header(data: &[u8], expected_len: usize, n_steps: u16) -> Result<(u8, u16), S
     if n_steps == 0 {
         return Err(BadStepCount);
     }
+    let stored = u16::from_le_bytes([data[N_STEPS_AT], data[N_STEPS_AT + 1]]);
+    if stored != n_steps {
+        return Err(WrongStepCount);
+    }
     let next = u16::from_le_bytes([data[NEXT_STEP_AT], data[NEXT_STEP_AT + 1]]);
     if status == IN_PROGRESS && next >= n_steps {
         return Err(BadNextStep);
@@ -109,9 +138,16 @@ fn field(data: &[u8], at: usize) -> [u8; 32] {
     f
 }
 
-/// Writes a fresh header: InProgress, `next_step` 0, the creator and the binding. The
-/// account must be all zero, exactly `expected_len` bytes, and longer than the header.
-pub fn begin(data: &mut [u8], expected_len: usize, creator: &[u8; 32], binding: &Binding) -> Result<(), StateError> {
+/// Writes a fresh header: InProgress, `next_step` 0, `n_steps`, the creator and the
+/// binding. The account must be all zero, exactly `expected_len` bytes, and longer
+/// than the header; `n_steps` must be at least 1.
+pub fn begin(
+    data: &mut [u8],
+    expected_len: usize,
+    n_steps: u16,
+    creator: &[u8; 32],
+    binding: &Binding,
+) -> Result<(), StateError> {
     if data.iter().any(|&b| b != 0) {
         return Err(NotZeroed);
     }
@@ -121,10 +157,14 @@ pub fn begin(data: &mut [u8], expected_len: usize, creator: &[u8; 32], binding: 
     if expected_len <= HEADER_LEN {
         return Err(BadLength);
     }
+    if n_steps == 0 {
+        return Err(BadStepCount);
+    }
     data[TAG_AT..VERSION_AT].copy_from_slice(&TAG);
     data[VERSION_AT] = VERSION;
     data[STATUS_AT] = IN_PROGRESS;
     // next_step stays 0: the account was all zero.
+    data[N_STEPS_AT..CREATOR_AT].copy_from_slice(&n_steps.to_le_bytes());
     data[CREATOR_AT..BUFFER_AT].copy_from_slice(creator);
     data[BUFFER_AT..PROOF_HASH_AT].copy_from_slice(&binding.buffer);
     data[PROOF_HASH_AT..STATEMENT_AT].copy_from_slice(&binding.proof_hash);
@@ -133,10 +173,11 @@ pub fn begin(data: &mut [u8], expected_len: usize, creator: &[u8; 32], binding: 
     Ok(())
 }
 
-/// Runs step `index`. Requires a valid header, InProgress, `index == next_step` and
-/// `binding` equal to the stored binding in every field, then calls `work` on the
-/// body. On `Ok` it sets `next_step` to `index + 1`, and the status to Accepted when
-/// that equals `n_steps`. This is the only writer of `next_step` and of Accepted.
+/// Runs step `index`. Requires a valid header begun with this `n_steps`, InProgress,
+/// `index == next_step` and `binding` equal to the stored binding in every field, then
+/// calls `work` on the body. On `Ok` it sets `next_step` to `index + 1`, and the status
+/// to Accepted when that equals `n_steps`. This is the only writer of `next_step` and
+/// of Accepted.
 ///
 /// `index < n_steps` follows from `index == next_step` and the header rule
 /// `next_step < n_steps` while InProgress.
@@ -174,7 +215,7 @@ pub fn step<E: From<StateError>>(
     work(&mut data[HEADER_LEN..])?;
     // Cannot overflow: index == next_step < n_steps <= u16::MAX.
     let next = index + 1;
-    data[NEXT_STEP_AT..CREATOR_AT].copy_from_slice(&next.to_le_bytes());
+    data[NEXT_STEP_AT..N_STEPS_AT].copy_from_slice(&next.to_le_bytes());
     if next == n_steps {
         data[STATUS_AT] = ACCEPTED;
     }
@@ -194,9 +235,16 @@ pub fn accepted(data: &[u8], expected_len: usize, n_steps: u16) -> Result<Verdic
     })
 }
 
-/// The creator may close the state in any status. The program zeroes it and returns the rent.
-pub fn can_close(data: &[u8], expected_len: usize, n_steps: u16, signer: &[u8; 32]) -> Result<(), StateError> {
-    header(data, expected_len, n_steps)?;
+/// The creator may close the state in any status, version or progress, so rent is
+/// recoverable after an upgrade. Checks only length, tag and creator. The program
+/// zeroes the account and returns the rent.
+pub fn can_close(data: &[u8], signer: &[u8; 32]) -> Result<(), StateError> {
+    if data.len() < HEADER_LEN {
+        return Err(BadLength);
+    }
+    if data[TAG_AT..VERSION_AT] != TAG {
+        return Err(BadTag);
+    }
     if data[CREATOR_AT..BUFFER_AT] != signer[..] {
         return Err(WrongSigner);
     }
