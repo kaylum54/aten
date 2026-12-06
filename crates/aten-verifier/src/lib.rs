@@ -26,7 +26,10 @@ pub use transcript::bind_transcript;
 #[cfg(any(test, feature = "test-params"))]
 pub use config::SECURITY_TEST_SMALL;
 #[cfg(any(test, feature = "test-params"))]
-pub use decode::{ProofRegionOffsets, decode_checked, validate_proof_bytes_zero_alloc};
+pub use decode::{
+    KECCAK_HASH_BYTES, MAX_DECODE_ALLOC_BYTES, ProofRegionOffsets, decode_checked,
+    validate_proof_bytes_zero_alloc,
+};
 #[cfg(any(test, feature = "test-params"))]
 pub use statement::ProofShape;
 
@@ -131,6 +134,8 @@ pub enum VerifierError {
     NonCanonicalFieldElement,
     #[error("queried values count {actual} does not match sampled query count {expected}")]
     QueriedValuesCountMismatch { expected: usize, actual: usize },
+    #[error("decoded proof allocation {alloc_bytes} exceeds budget {max} bytes")]
+    AllocBudgetExceeded { alloc_bytes: usize, max: usize },
     #[error("stwo verification failed: {0}")]
     Verify(#[from] VerificationError),
 }
@@ -154,6 +159,7 @@ impl VerifierError {
             VerifierError::QueryDependentLengthExceeded => 13,
             VerifierError::NonCanonicalFieldElement => 14,
             VerifierError::QueriedValuesCountMismatch { .. } => 15,
+            VerifierError::AllocBudgetExceeded { .. } => 16,
         }
     }
 }
@@ -187,6 +193,16 @@ fn check_exact_queried_value_counts_inner<MC: MerkleChannel>(
 where
     MC::C: Default,
 {
+    if shape.n_trees < 2 || proof.commitments.0.len() != shape.n_trees {
+        return Err(VerifierError::CommitmentCountMismatch {
+            expected: shape.n_trees,
+            actual: proof.commitments.0.len(),
+        });
+    }
+    if proof.queried_values.len() != shape.n_trees {
+        return Err(VerifierError::QueriedValuesShapeMismatch);
+    }
+
     let mut channel = MC::C::default();
     bind_transcript(&mut channel, statement_id, config);
 
@@ -197,7 +213,7 @@ where
     let _random_coeff = channel.draw_secure_felt();
 
     // Composition commitment.
-    MC::mix_hash(&mut channel, *proof.commitments.last().unwrap());
+    MC::mix_hash(&mut channel, proof.commitments.0[shape.n_trees - 1]);
 
     // OODS PoW + OODS point.
     if !channel.verify_pow_nonce(OODS_POW_BITS, proof.oods_proof_of_work) {
@@ -234,6 +250,9 @@ where
 
     for (tree_idx, tree_vals) in proof.queried_values.iter().enumerate() {
         if tree_idx == 0 && shape.preprocessed_empty {
+            if !tree_vals.is_empty() {
+                return Err(VerifierError::PreprocessedNotEmpty);
+            }
             continue;
         }
         let expected_len = if tree_idx == 0 {
@@ -269,7 +288,10 @@ fn verify_inner<MC, S>(
 where
     MC: MerkleChannel,
     MC::C: Default,
-    MC::H: serde::de::DeserializeOwned,
+    MC::H: serde::de::DeserializeOwned
+        + stwo::core::vcs_lifted::hasher::Hasher<
+            Hash = stwo::core::vcs::keccak256_hash::Keccak256Hash,
+        >,
     StarkProof<MC::H>: serde::de::DeserializeOwned,
     S: Statement,
 {
@@ -532,6 +554,56 @@ mod tests {
 
         // Ensure BaseField import is exercised.
         assert_eq!(BaseField::from_u32_unchecked(1).0, 1);
+    }
+
+    /// Re-review E2 finding 3: public `check_exact_queried_value_counts` must return
+    /// an ordinary error rather than panicking when called on an unchecked `StarkProof`
+    /// (e.g. cleared `commitments.0`, wrong `queried_values` tree count, or non-empty
+    /// preprocessed tree 0).
+    #[test]
+    fn check_exact_queried_value_counts_returns_error_on_unchecked_structure() {
+        let s4 = WideFibonacciStatement::new(4).unwrap();
+        let shape = ProofShape::for_test_small(&s4).unwrap();
+        let base = decode_checked::<Keccak256MerkleHasher>(small_bytes(), &shape).unwrap();
+
+        let mut empty_comm = base.clone();
+        empty_comm.0.commitments.0.clear();
+        assert!(matches!(
+            check_exact_queried_value_counts::<Keccak256MerkleChannel>(
+                &empty_comm,
+                s4.id(),
+                shape.pcs_config(),
+                &shape
+            ),
+            Err(VerifierError::CommitmentCountMismatch {
+                expected: 3,
+                actual: 0
+            })
+        ));
+
+        let mut empty_qv = base.clone();
+        empty_qv.0.queried_values.0.clear();
+        assert!(matches!(
+            check_exact_queried_value_counts::<Keccak256MerkleChannel>(
+                &empty_qv,
+                s4.id(),
+                shape.pcs_config(),
+                &shape
+            ),
+            Err(VerifierError::QueriedValuesShapeMismatch)
+        ));
+
+        let mut bad_pp = base;
+        bad_pp.0.queried_values.0[0].push(vec![M31(1)]);
+        assert!(matches!(
+            check_exact_queried_value_counts::<Keccak256MerkleChannel>(
+                &bad_pp,
+                s4.id(),
+                shape.pcs_config(),
+                &shape
+            ),
+            Err(VerifierError::PreprocessedNotEmpty)
+        ));
     }
 
     /// D5 exhaustive single-bit flip coverage on the small fixture:
