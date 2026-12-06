@@ -26,3 +26,7 @@ opt-level = 3
 
 [profile.dev]
 opt-level = 1
+
+# Overflow panics instead of wrapping, the arithmetic D1 asks the kit and the program to share.
+[profile.release]
+overflow-checks = true

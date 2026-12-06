@@ -28,3 +28,7 @@ bench = false
 
 [workspace]
 members = ["."]
+
+# Same arithmetic as testkit's release profile and the program: an overflow panics.
+[profile.release]
+overflow-checks = true

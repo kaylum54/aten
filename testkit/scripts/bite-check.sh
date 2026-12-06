@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# For CI or a machine with more than 8 GB of memory only. It builds upstream three times and has no
+# memory cap, so AGENTS.md forbids running it on the shared WSL host.
+#
 # Bite check for the rejection corpus. Clones upstream at the pinned commit, makes one copy per
 # disabled check, and runs the corpus test against each copy through cargo's `--config` patch
 # override. Exits 0 only if the corpus test passes on the unpatched copy and fails, by accepting
@@ -46,7 +49,7 @@ make_copy no-merkle pcs/verifier.rs \
 # run_corpus COPY: corpus test against upstream copy COPY; output in $WORK/COPY.log; returns cargo's status.
 run_corpus() {
     local copy=$1 key="patch.\"$UPSTREAM\""
-    (cd "$WORK/repo/testkit" && cargo test --release --test corpus \
+    (cd "$WORK/repo/testkit" && cargo test -j 2 --release --test corpus \
         --config "$key.stwo.path=\"$WORK/$copy/crates/stwo\"" \
         --config "$key.stwo-constraint-framework.path=\"$WORK/$copy/crates/constraint-framework\"" \
         -- --test-threads 1) >"$WORK/$copy.log" 2>&1

@@ -48,7 +48,7 @@ Release-build corpus run: UNVERIFIED. Run `cargo test --release` in `testkit/`; 
 
 ## Accepted mutants
 
-All 1,049 accepted mutants fall into the five classes below. The test lists them in `KNOWN_ACCEPTED` (`testkit/tests/corpus.rs`) and fails on any accepted mutant outside them, or on any class that stops matching. The per-class counts come from the full accepted list in the first run's output. That list was cut off partway through the last fixture (wf-keccak-small-log8), so its 262 is split the same way as the other two small and default-log8 fixtures (256 + 4 + 1 + 1). The class sum 1,024 + 16 + 4 + 4 + 1 = 1,049 matches the printed total.
+All 1,049 accepted mutants fall into the five classes below. The test (`known_class` and `expected_count` in `testkit/tests/corpus.rs`, since the fix round after 213c90f) merges the two config rows into one class. A mutant counts there only if every changed byte lies inside the 32-byte config field. The test asserts the exact count of each class per fixture and fails on any accepted mutant outside the classes. The per-class counts come from the full accepted list in the first run's output. That list was cut off partway through the last fixture (wf-keccak-small-log8), so its 262 is split the same way as the other two small and default-log8 fixtures (256 + 4 + 1 + 1). The class sum 1,024 + 16 + 4 + 4 + 1 = 1,049 matches the printed total.
 
 | Class (label pattern) | Count | Why it is accepted | What the program must check |
 |---|---|---|---|
@@ -123,6 +123,38 @@ UNVERIFIED: the target (`testkit/fuzz/fuzz_targets/verify_native.rs`) has never 
 - Expected catches:
   - The proof-of-work patch should be caught by `statement:pow_bits - 1` and `pow_bits / 2`. Nothing mixes `pow_bits` into the channel, so only the nonce check notices them.
   - The Merkle patch should be caught by `struct:decommitments[t] ...` and by byte flips in `[decommitments]`.
+
+## CI results at 213c90f (advisor's GitHub Actions run)
+
+- **Corpus:** 4 of 4 proofs accepted. 14,021 mutants checked: 1,049 accepted (the five known classes), 12,959 rejected by an error, 13 rejected by an upstream panic.
+- **With precheck:** 14,021 checked. 3,500 rejected by precheck, 10,521 rejected by an error after precheck, 0 panics after precheck, none accepted.
+- **Fuzz, seeded, 601 s each:** `verify_native` made 219,263 runs and `verify_strict` 221,538 runs. Neither made a wrong acceptance, and the panic hook worked.
+- **Bite check:**
+  - The clean copy passes.
+  - `no-pow` fails on `statement:pow_bits - 1` and `pow_bits / 2`, 4 each.
+  - `no-merkle` fails on 880 decommitment bit flips, 30 zeroed ranges and the structural decommitment mutants.
+
+**New upstream panic at `core/poly/line.rs:146`.** Both fuzz targets found it, including after precheck. It is in `LinePoly::len`: `debug_assert_eq!(self.coeffs.len(), 1 << self.log_size)`.
+- `log_size` is deserialized separately from `coeffs`, so a proof can claim a last-layer size that does not match its coefficients.
+- Column 9 is the `debug_assert_eq!` itself, which is compiled out in release.
+- Column 45 is the shift `1 << self.log_size`. It panics under overflow checks when `log_size` is 64 or more, which includes release builds with `overflow-checks = true`.
+- What the program must check: `log_size` equals `fri_params.log_last_layer_degree_bound`, and `coeffs.len()` equals `1 << log_size`. This is part of precheck shape validation, which is deferred to the next step with Astra's finding 1.
+
+## Fix round after 213c90f (Astra review on main: REVIEW-0.1b-testkit.astra.md)
+
+- **Exact allowlist (Astra 4).** See "Accepted mutants" above. Per fixture the expected counts are: 260 config-only (256 bit flips + 4 structural), 1 extra root, 1 `pow_bits = 0`, and 1 `n_queries + 1` on wf-keccak-default-log5 only.
+- **Direct precheck tests (Astra 3).** `precheck_rejects_non_canonical_values_in_every_container` sets each limb to P, then to u32::MAX, in the first element of:
+  - sampled values;
+  - queried values;
+  - the FRI first-layer witness;
+  - the first inner-layer witness;
+  - the last-layer coefficients.
+
+  It requires precheck's own non-canonical error for each, and fails if no fixture has a given container. The strict corpus test now also asserts 0 panics after precheck.
+- **Fuzz reproducers and overflow checks (Astra 5).** The first time the fuzz hook sees a panic location, it saves the input as `fixtures/crashes/panic-<file>-<line>.bin`. `overflow-checks = true` is now set in the release profiles of `testkit/Cargo.toml` and `testkit/fuzz/Cargo.toml`. Expected effect on the corpus: about 40 mutants with non-canonical sampled values move from "rejected by an error" to "rejected by an upstream panic" at `m31.rs:82` and `:98`. Accepted counts do not change. UNVERIFIED until CI runs.
+- **Memory warnings (Astra 7).** `bite-check.sh` runs `cargo test -j 2`, and the fuzz README uses `CARGO_BUILD_JOBS=2`. Both start with a note that they are for CI or a machine with more than 8 GB.
+- **Acceptance comment (Astra 6).** Both fuzz targets now say why a byte-different accepted proof is treated as a finding, and that this changes once the statement has public inputs.
+- **Deferred to the next brief, as the advisor directed:** precheck shape validation (Astra 1, which also covers `line.rs:146`), coordinated configuration mutants (Astra 2), and the wider targeted mutation coverage.
 
 ## Against DECISIONS.md D1 (main at 488b435)
 
