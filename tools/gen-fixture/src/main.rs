@@ -10,19 +10,21 @@ use itertools::Itertools;
 use num_traits::{One, Zero};
 use serde::Serialize;
 use stwo::core::air::Component;
-use stwo::core::channel::Keccak256Channel;
+use stwo::core::channel::{Channel, Keccak256Channel, MerkleChannel};
+use stwo::core::circle::CirclePoint;
 use stwo::core::fields::m31::BaseField;
-use stwo::core::fields::qm31::SecureField;
+use stwo::core::fields::qm31::{SECURE_EXTENSION_DEGREE, SecureField};
 use stwo::core::fri::FriParams;
 use stwo::core::pcs::{CommitmentSchemeVerifier, PcsConfig};
 use stwo::core::poly::circle::CanonicCoset;
+use stwo::core::proof::StarkProof;
 use stwo::core::proof_of_work::OODS_POW_BITS;
 use stwo::core::vcs_lifted::keccak256_merkle::Keccak256MerkleChannel;
-use stwo::core::verifier::verify;
-use stwo::prover::backend::Column;
+use stwo::core::verifier::{PREPROCESSED_TRACE_IDX, verify};
 use stwo::prover::backend::simd::SimdBackend;
+use stwo::prover::backend::{BackendForChannel, Column};
 use stwo::prover::poly::circle::PolyOps;
-use stwo::prover::{CommitmentSchemeProver, prove};
+use stwo::prover::{CommitmentSchemeProver, ComponentProver, ComponentProvers, prove};
 use stwo_constraint_framework::TraceLocationAllocator;
 use stwo_examples::wide_fibonacci::{
     FibInput, WideFibonacciComponent, WideFibonacciEval, generate_trace,
@@ -185,6 +187,55 @@ fn parse_args() -> Args {
     }
 }
 
+/// Copy of upstream `stwo::prover::prove_ex` (`vendor/stwo/src/prover/mod.rs:39-135`)
+/// with ONLY the prover's OODS self-check (`mod.rs:123-132`) removed, so `--break-constraint`
+/// can produce a genuine proof for a false trace without modifying `vendor/stwo`.
+fn prove_without_self_check<B: BackendForChannel<MC>, MC: MerkleChannel>(
+    components: &[&dyn ComponentProver<B>],
+    channel: &mut MC::C,
+    mut commitment_scheme: CommitmentSchemeProver<'_, B, MC>,
+) -> StarkProof<MC::H> {
+    let n_preprocessed_columns = commitment_scheme.trees[PREPROCESSED_TRACE_IDX].polynomials.len();
+    let component_provers = ComponentProvers {
+        components: components.to_vec(),
+        n_preprocessed_columns,
+    };
+    let trace = commitment_scheme.trace();
+
+    let random_coeff = channel.draw_secure_felt();
+    let composition_poly = component_provers.compute_composition_polynomial(
+        random_coeff,
+        &trace,
+        commitment_scheme.twiddles,
+        commitment_scheme.config.fri_params.log_blowup_factor,
+    );
+
+    let mut tree_builder = commitment_scheme.tree_builder();
+    let (left_comp_poly_half, right_comp_poly_half) = composition_poly.split_at_mid();
+    tree_builder.extend_polys(left_comp_poly_half.into_coordinate_polys());
+    tree_builder.extend_polys(right_comp_poly_half.into_coordinate_polys());
+    tree_builder.commit(channel);
+
+    let oods_proof_of_work = B::grind(channel, OODS_POW_BITS);
+    channel.mix_u64(oods_proof_of_work);
+    let oods_point = CirclePoint::<SecureField>::get_random_point(channel);
+
+    let lifting_log_size =
+        commitment_scheme.trees.last().unwrap().commitment.layers.len() as u32 - 1;
+    let max_log_degree_bound =
+        lifting_log_size - commitment_scheme.config.fri_params.log_blowup_factor;
+
+    let mut sample_points =
+        component_provers
+            .components()
+            .mask_points(oods_point, max_log_degree_bound, false);
+    sample_points.push(vec![vec![oods_point]; 2 * SECURE_EXTENSION_DEGREE]);
+
+    let commitment_scheme_proof =
+        commitment_scheme.prove_values(sample_points, channel, oods_proof_of_work);
+    StarkProof(commitment_scheme_proof.proof)
+}
+
 fn main() {
     let args = parse_args();
     let statement = WideFibonacciStatement::new(args.log_n_instances)
@@ -237,12 +288,20 @@ fn main() {
         SecureField::zero(),
     );
 
-    let proof = prove::<SimdBackend, Keccak256MerkleChannel>(
-        &[&component],
-        prover_channel,
-        commitment_scheme,
-    )
-    .expect("proving wide_fibonacci with Keccak256MerkleChannel failed");
+    let proof = if args.break_constraint {
+        prove_without_self_check::<SimdBackend, Keccak256MerkleChannel>(
+            &[&component],
+            prover_channel,
+            commitment_scheme,
+        )
+    } else {
+        prove::<SimdBackend, Keccak256MerkleChannel>(
+            &[&component],
+            prover_channel,
+            commitment_scheme,
+        )
+        .expect("proving wide_fibonacci with Keccak256MerkleChannel failed")
+    };
     let prove_elapsed = t0.elapsed();
 
     let proof_bytes = bincode::serialize(&proof).expect("bincode serialization failed");

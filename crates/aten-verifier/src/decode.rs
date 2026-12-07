@@ -79,11 +79,28 @@ pub struct ProofRegionOffsets {
     pub decode_alloc_bytes: usize,
 }
 
+/// Maximum FRI inner layer offsets recorded on the stack by the zero-allocation walk.
+pub(crate) const MAX_FRI_INNER_LAYERS: usize = 32;
+
+/// Maximum Merkle trees recorded on the stack by the zero-allocation walk.
+pub(crate) const MAX_TREES: usize = 3;
+
+/// Per-tree and per-layer byte offsets returned by the single shared zero-allocation walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DetailedProofOffsets {
+    pub regions: ProofRegionOffsets,
+    pub decommitments: [u32; MAX_TREES],
+    pub queried_values: [u32; MAX_TREES],
+    pub fri_inner_layers: [u32; MAX_FRI_INNER_LAYERS],
+    pub n_fri_inner_layers: usize,
+}
+
 #[inline]
 fn add_alloc(
     alloc_bytes: &mut usize,
     len: usize,
     elem_bytes: usize,
+    enforce_budget: bool,
 ) -> Result<(), VerifierError> {
     let added = len
         .checked_mul(elem_bytes)
@@ -97,7 +114,7 @@ fn add_alloc(
             alloc_bytes: usize::MAX,
             max: MAX_DECODE_ALLOC_BYTES,
         })?;
-    if next > MAX_DECODE_ALLOC_BYTES {
+    if enforce_budget && next > MAX_DECODE_ALLOC_BYTES {
         return Err(VerifierError::AllocBudgetExceeded {
             alloc_bytes: next,
             max: MAX_DECODE_ALLOC_BYTES,
@@ -196,12 +213,28 @@ pub fn validate_proof_bytes_zero_alloc(
     shape: &ProofShape,
     hash_bytes: usize,
 ) -> Result<ProofRegionOffsets, VerifierError> {
+    Ok(validate_proof_bytes_inner(bytes, shape, hash_bytes, true)?.regions)
+}
+
+/// Shared zero-allocation single-pass validator used by both the one-transaction path
+/// (`enforce_alloc_budget = true`) and split verification Step 0 (`enforce_alloc_budget = false`).
+///
+/// There is one implementation of every decode rule.
+pub(crate) fn validate_proof_bytes_inner(
+    bytes: &[u8],
+    shape: &ProofShape,
+    hash_bytes: usize,
+    enforce_alloc_budget: bool,
+) -> Result<DetailedProofOffsets, VerifierError> {
     // 1. Hard upper bound on serialized proof byte length.
     if bytes.len() > shape.max_proof_bytes {
         return Err(VerifierError::ProofTooLarge {
             len: bytes.len(),
             max: shape.max_proof_bytes,
         });
+    }
+    if shape.n_trees > MAX_TREES || shape.n_fri_inner_layers > MAX_FRI_INNER_LAYERS {
+        return Err(VerifierError::InvalidStatement);
     }
 
     let mut cur = BincodeCursor::new(bytes);
@@ -238,7 +271,7 @@ pub fn validate_proof_bytes_zero_alloc(
             actual: usize::try_from(n_comm).unwrap_or(usize::MAX),
         });
     }
-    add_alloc(&mut alloc_bytes, shape.n_trees, hash_bytes)?;
+    add_alloc(&mut alloc_bytes, shape.n_trees, hash_bytes, enforce_alloc_budget)?;
     let comm_bytes = shape
         .n_trees
         .checked_mul(hash_bytes)
@@ -255,19 +288,24 @@ pub fn validate_proof_bytes_zero_alloc(
     if sv_trees != shape.n_trees as u64 {
         return Err(VerifierError::SampledValuesShapeMismatch);
     }
-    add_alloc(&mut alloc_bytes, shape.n_trees, VEC_HEADER_BYTES)?;
+    add_alloc(&mut alloc_bytes, shape.n_trees, VEC_HEADER_BYTES, enforce_alloc_budget)?;
     for expected_tree_cols in &shape.sampled_values_lens {
         let sv_cols = cur.read_u64()?;
         if sv_cols != expected_tree_cols.len() as u64 {
             return Err(VerifierError::SampledValuesShapeMismatch);
         }
-        add_alloc(&mut alloc_bytes, expected_tree_cols.len(), VEC_HEADER_BYTES)?;
+        add_alloc(
+            &mut alloc_bytes,
+            expected_tree_cols.len(),
+            VEC_HEADER_BYTES,
+            enforce_alloc_budget,
+        )?;
         for &expected_pts in expected_tree_cols {
             let sv_pts = cur.read_u64()?;
             if sv_pts != expected_pts as u64 {
                 return Err(VerifierError::SampledValuesShapeMismatch);
             }
-            add_alloc(&mut alloc_bytes, expected_pts, QM31_BYTES)?;
+            add_alloc(&mut alloc_bytes, expected_pts, QM31_BYTES, enforce_alloc_budget)?;
             let m31_words = expected_pts.checked_mul(4).ok_or_else(decode_eof_err)?;
             cur.check_m31_words(m31_words)?;
         }
@@ -283,8 +321,10 @@ pub fn validate_proof_bytes_zero_alloc(
     if dc_trees != shape.n_trees as u64 {
         return Err(VerifierError::DecommitmentShapeMismatch);
     }
-    add_alloc(&mut alloc_bytes, shape.n_trees, DECOMMITMENT_BYTES)?;
+    add_alloc(&mut alloc_bytes, shape.n_trees, DECOMMITMENT_BYTES, enforce_alloc_budget)?;
+    let mut decomm_tree_offsets = [0u32; MAX_TREES];
     for tree_idx in 0..shape.n_trees {
+        decomm_tree_offsets[tree_idx] = u32::try_from(cur.pos).map_err(|_| decode_eof_err())?;
         let n_hashes = cur.read_u64()?;
         if tree_idx == 0 && shape.preprocessed_empty {
             if n_hashes != 0 {
@@ -296,7 +336,7 @@ pub fn validate_proof_bytes_zero_alloc(
             return Err(VerifierError::QueryDependentLengthExceeded);
         }
         let n_hashes_usize = n_hashes as usize;
-        add_alloc(&mut alloc_bytes, n_hashes_usize, hash_bytes)?;
+        add_alloc(&mut alloc_bytes, n_hashes_usize, hash_bytes, enforce_alloc_budget)?;
         let skip_bytes = n_hashes_usize
             .checked_mul(hash_bytes)
             .ok_or_else(decode_eof_err)?;
@@ -309,9 +349,11 @@ pub fn validate_proof_bytes_zero_alloc(
     if qv_trees != shape.n_trees as u64 {
         return Err(VerifierError::QueriedValuesShapeMismatch);
     }
-    add_alloc(&mut alloc_bytes, shape.n_trees, VEC_HEADER_BYTES)?;
+    add_alloc(&mut alloc_bytes, shape.n_trees, VEC_HEADER_BYTES, enforce_alloc_budget)?;
     let mut shared_query_len: Option<usize> = None;
+    let mut qv_tree_offsets = [0u32; MAX_TREES];
     for (tree_idx, &expected_cols) in shape.queried_column_counts.iter().enumerate() {
+        qv_tree_offsets[tree_idx] = u32::try_from(cur.pos).map_err(|_| decode_eof_err())?;
         let qv_cols = cur.read_u64()?;
         if tree_idx == 0 && shape.preprocessed_empty {
             if qv_cols != 0 {
@@ -322,7 +364,7 @@ pub fn validate_proof_bytes_zero_alloc(
         if qv_cols != expected_cols as u64 {
             return Err(VerifierError::QueriedValuesShapeMismatch);
         }
-        add_alloc(&mut alloc_bytes, expected_cols, VEC_HEADER_BYTES)?;
+        add_alloc(&mut alloc_bytes, expected_cols, VEC_HEADER_BYTES, enforce_alloc_budget)?;
         for _ in 0..expected_cols {
             let n_vals = cur.read_u64()?;
             if n_vals == 0 || n_vals > n_queries as u64 {
@@ -338,7 +380,7 @@ pub fn validate_proof_bytes_zero_alloc(
                     Some(_) => {}
                 }
             }
-            add_alloc(&mut alloc_bytes, n_vals_usize, M31_BYTES)?;
+            add_alloc(&mut alloc_bytes, n_vals_usize, M31_BYTES, enforce_alloc_budget)?;
             cur.check_m31_words(n_vals_usize)?;
         }
     }
@@ -357,7 +399,7 @@ pub fn validate_proof_bytes_zero_alloc(
         return Err(VerifierError::QueryDependentLengthExceeded);
     }
     let first_fw_usize = first_fw as usize;
-    add_alloc(&mut alloc_bytes, first_fw_usize, QM31_BYTES)?;
+    add_alloc(&mut alloc_bytes, first_fw_usize, QM31_BYTES, enforce_alloc_budget)?;
     let first_fw_words = first_fw_usize
         .checked_mul(4)
         .ok_or_else(decode_eof_err)?;
@@ -368,7 +410,7 @@ pub fn validate_proof_bytes_zero_alloc(
         return Err(VerifierError::QueryDependentLengthExceeded);
     }
     let first_hw_usize = first_hw as usize;
-    add_alloc(&mut alloc_bytes, first_hw_usize, hash_bytes)?;
+    add_alloc(&mut alloc_bytes, first_hw_usize, hash_bytes, enforce_alloc_budget)?;
     let first_hw_bytes = first_hw_usize
         .checked_mul(hash_bytes)
         .ok_or_else(decode_eof_err)?;
@@ -384,8 +426,15 @@ pub fn validate_proof_bytes_zero_alloc(
             actual: usize::try_from(n_layers).unwrap_or(usize::MAX),
         });
     }
-    add_alloc(&mut alloc_bytes, shape.n_fri_inner_layers, FRI_LAYER_PROOF_BYTES)?;
+    add_alloc(
+        &mut alloc_bytes,
+        shape.n_fri_inner_layers,
+        FRI_LAYER_PROOF_BYTES,
+        enforce_alloc_budget,
+    )?;
+    let mut inner_layer_offsets = [0u32; MAX_FRI_INNER_LAYERS];
     for layer_idx in 0..shape.n_fri_inner_layers {
+        inner_layer_offsets[layer_idx] = u32::try_from(cur.pos).map_err(|_| decode_eof_err())?;
         let layer_height =
             trace_height.saturating_sub((layer_idx + 1).saturating_mul(fold_step_usize));
         let max_layer_hashes = n_queries
@@ -397,7 +446,7 @@ pub fn validate_proof_bytes_zero_alloc(
             return Err(VerifierError::QueryDependentLengthExceeded);
         }
         let fw_usize = fw as usize;
-        add_alloc(&mut alloc_bytes, fw_usize, QM31_BYTES)?;
+        add_alloc(&mut alloc_bytes, fw_usize, QM31_BYTES, enforce_alloc_budget)?;
         let fw_words = fw_usize.checked_mul(4).ok_or_else(decode_eof_err)?;
         cur.check_m31_words(fw_words)?;
 
@@ -406,7 +455,7 @@ pub fn validate_proof_bytes_zero_alloc(
             return Err(VerifierError::QueryDependentLengthExceeded);
         }
         let hw_usize = hw as usize;
-        add_alloc(&mut alloc_bytes, hw_usize, hash_bytes)?;
+        add_alloc(&mut alloc_bytes, hw_usize, hash_bytes, enforce_alloc_budget)?;
         let hw_bytes = hw_usize
             .checked_mul(hash_bytes)
             .ok_or_else(decode_eof_err)?;
@@ -422,7 +471,7 @@ pub fn validate_proof_bytes_zero_alloc(
     if n_coeffs != shape.last_layer_len as u64 {
         return Err(VerifierError::LastLayerPolyShapeMismatch);
     }
-    add_alloc(&mut alloc_bytes, shape.last_layer_len, QM31_BYTES)?;
+    add_alloc(&mut alloc_bytes, shape.last_layer_len, QM31_BYTES, enforce_alloc_budget)?;
     let last_words = shape
         .last_layer_len
         .checked_mul(4)
@@ -442,19 +491,25 @@ pub fn validate_proof_bytes_zero_alloc(
         return Err(decode_trailing_err());
     }
 
-    Ok(ProofRegionOffsets {
-        config: config_offset,
-        commitments: commitments_offset,
-        oods_proof_of_work: oods_pow_offset,
-        sampled_values: sampled_values_offset,
-        decommitments: decommitments_offset,
-        queried_values: queried_values_offset,
-        fri_first_layer: fri_first_layer_offset,
-        fri_inner_layers: fri_inner_layers_offset,
-        fri_last_layer_poly: fri_last_layer_poly_offset,
-        fri_proof_of_work: fri_pow_offset,
-        total_bytes: cur.pos,
-        decode_alloc_bytes: alloc_bytes,
+    Ok(DetailedProofOffsets {
+        regions: ProofRegionOffsets {
+            config: config_offset,
+            commitments: commitments_offset,
+            oods_proof_of_work: oods_pow_offset,
+            sampled_values: sampled_values_offset,
+            decommitments: decommitments_offset,
+            queried_values: queried_values_offset,
+            fri_first_layer: fri_first_layer_offset,
+            fri_inner_layers: fri_inner_layers_offset,
+            fri_last_layer_poly: fri_last_layer_poly_offset,
+            fri_proof_of_work: fri_pow_offset,
+            total_bytes: cur.pos,
+            decode_alloc_bytes: alloc_bytes,
+        },
+        decommitments: decomm_tree_offsets,
+        queried_values: qv_tree_offsets,
+        fri_inner_layers: inner_layer_offsets,
+        n_fri_inner_layers: shape.n_fri_inner_layers,
     })
 }
 
