@@ -785,20 +785,10 @@ fn upload_measurements() {
     expect_ok(&out, "close");
     println!("upload measure: CloseBuffer at {} account bytes = {} CU", HEADER_LEN + LOG5_LEN, program_cu(&out.logs, &env.program));
 
-    // InitBuffer at MAX_PROOF_LEN in one transaction of at most 1.4M CU.
-    let fits = |env: &mut Env, total_len: u32| {
-        let out = env.create_and_init(&Keypair::new(), &authority, total_len);
-        (out.ok, out.cu, out.err)
-    };
-    let (ok, cu, err) = fits(&mut env, MAX_PROOF_LEN);
-    println!("upload measure: create + InitBuffer at MAX_PROOF_LEN ({MAX_PROOF_LEN}) fits one transaction = {ok} (tx CU {cu}, err {err:?})");
-    if !ok {
-        let (mut lo, mut hi) = (LOG10_LEN as u32, MAX_PROOF_LEN);
-        assert!(fits(&mut env, lo).0);
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            if fits(&mut env, mid).0 { lo = mid } else { hi = mid }
-        }
-        println!("upload measure: largest total_len whose create + InitBuffer fits 1.4M CU = {lo} (account {} bytes)", HEADER_LEN + lo as usize);
-    }
+    // MAX_PROOF_LEN is set so InitBuffer's zero scan fits one transaction with room to spare.
+    let out = env.create_and_init(&Keypair::new(), &authority, MAX_PROOF_LEN);
+    expect_ok(&out, "create and init at MAX_PROOF_LEN");
+    let cu = program_cu(&out.logs, &env.program);
+    println!("upload measure: InitBuffer at MAX_PROOF_LEN ({MAX_PROOF_LEN}) = {cu} CU (create + init tx {} CU)", out.cu);
+    assert!(out.cu <= 1_200_000, "create + InitBuffer at MAX_PROOF_LEN took {} CU", out.cu);
 }

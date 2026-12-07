@@ -37,7 +37,7 @@ Line numbers are in `src/lib.rs` at this commit and match `scripts/bite-buffer.s
 |---|---|---|---|
 | init only on an all-zero account | `init_rejects_nonzero_account` | 93 `return Err(NotZeroed)`; 92 weakened to the first and last byte | re-init, and accounts whose only non-zero byte is the last byte, the middle of the header or the middle of the proof region, return `Ok` |
 | init: `total_len` above zero | `init_rejects_zero_total_len` | 96 `return Err(BadTotalLen)` | `Ok` on a header-only account |
-| init: `total_len` at most `MAX_PROOF_LEN` (1 MiB) | `init_rejects_total_len_above_max` | 99 `return Err(BadTotalLen)` | `Ok` on a 1 MiB + 1 account. The same test checks that exactly 1 MiB is accepted. |
+| init: `total_len` at most `MAX_PROOF_LEN` (192 KiB since 0.3b) | `init_rejects_total_len_above_max` | 99 `return Err(BadTotalLen)` | `Ok` on a `MAX_PROOF_LEN` + 1 account. The same test checks that exactly `MAX_PROOF_LEN` is accepted. |
 | init: length equals header plus `total_len` | `init_rejects_wrong_account_length` | 102 `return Err(BadLength)` | one-short and one-long accounts return `Ok`; the below-header one panics on the slice |
 | init writes tag, version, Open, authority, `total_len` | `init_writes_the_header` | 104, 105, 106, 107, 108 | byte-for-byte compare with the layout above |
 | write: state Open | `write_requires_open` | 117 `return Err(NotOpen)` | a sealed proof is overwritten and `Ok` returned |
@@ -92,6 +92,6 @@ Astra also notes that a reused address can receive delayed writes meant for an e
 
 ## Holes found in the design
 
-1. `init`'s all-zero scan reads every byte. At `MAX_PROOF_LEN` = 1 MiB a byte loop on SBF may not fit one transaction's compute budget. UNVERIFIED; measure when wiring. A 70 KB proof is much smaller. If it is too costly, scan in 8-byte words or lower the maximum.
+1. `init`'s all-zero scan reads every byte. At `MAX_PROOF_LEN` = 1 MiB a byte loop on SBF may not fit one transaction's compute budget. UNVERIFIED; measure when wiring. A 70 KB proof is much smaller. If it is too costly, scan in 8-byte words or lower the maximum. Measured in 0.3b: about 5 CU a byte, so InitBuffer stops fitting 1.4M CU above 279,527 bytes; `MAX_PROOF_LEN` is now 196,608 (192 KiB). See `NOTES-0.3b.md`.
 2. `can_close` rejects an all-zero, never-initialised account (`BadTag`), so the rent of an account created but not initialised is stuck. Rule 7 above avoids it.
 3. Fixed in this round: `header` accepted a forged or resized header with `total_len` of 0 or above `MAX_PROOF_LEN` when the account length agreed. It now returns `BadTotalLen`.

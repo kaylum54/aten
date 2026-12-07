@@ -7,8 +7,8 @@
 /// Marks an account as a proof buffer.
 pub const TAG: [u8; 8] = *b"ATENBUF\0";
 pub const VERSION: u8 = 1;
-/// Largest proof the buffer accepts: 1 MiB.
-pub const MAX_PROOF_LEN: u32 = 1 << 20;
+/// Largest proof the buffer accepts: 192 KiB, set by the measured InitBuffer zero scan (5 CU a byte, `upload_measurements` in tests/vm-tests/tests/upload_vm.rs).
+pub const MAX_PROOF_LEN: u32 = 196_608;
 
 // Header layout.
 pub const TAG_AT: usize = 0;
