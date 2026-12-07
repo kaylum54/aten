@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 
 use num_traits::Zero;
 use stwo::core::air::Component;
+use stwo::core::circle::CirclePoint;
 use stwo::core::fields::FieldExpOps;
 use stwo::core::fields::qm31::{SECURE_EXTENSION_DEGREE, SecureField};
 use stwo::core::pcs::{PcsConfig, TreeVec};
@@ -205,6 +206,8 @@ fn compute_max_proof_bytes(
 mod sealed {
     use alloc::vec::Vec;
     use stwo::core::air::Component;
+    use stwo::core::circle::CirclePoint;
+    use stwo::core::fields::qm31::SecureField;
     use stwo::core::pcs::TreeVec;
 
     pub trait Sealed {
@@ -221,6 +224,15 @@ mod sealed {
 
         /// Expected mask sample count per column for every tree (including composition tree).
         fn sampled_values_lens(&self) -> Vec<Vec<usize>>;
+
+        /// Exact out-of-domain sample points per tree and column for `oods_point` and
+        /// `max_log_degree_bound`, matching upstream `Components::mask_points(..., false)`
+        /// plus the composition tree's `2 * SECURE_EXTENSION_DEGREE` columns at `[oods_point]`.
+        fn sample_points(
+            &self,
+            oods_point: CirclePoint<SecureField>,
+            max_log_degree_bound: u32,
+        ) -> TreeVec<Vec<Vec<CirclePoint<SecureField>>>>;
     }
 }
 
@@ -382,6 +394,21 @@ impl sealed::Sealed for WideFibonacciStatement {
             // Tree 2: split composition polynomial (8 columns, 1 mask point each at OODS).
             vec![1usize; 2 * SECURE_EXTENSION_DEGREE],
         ]
+    }
+
+    fn sample_points(
+        &self,
+        oods_point: CirclePoint<SecureField>,
+        _max_log_degree_bound: u32,
+    ) -> TreeVec<Vec<Vec<CirclePoint<SecureField>>>> {
+        TreeVec(vec![
+            // Tree 0: preprocessed (empty).
+            vec![],
+            // Tree 1: main trace (100 columns, each sampled once at `oods_point`, offset 0).
+            vec![vec![oods_point]; FIB_SEQUENCE_LENGTH],
+            // Tree 2: split composition polynomial (8 columns, each sampled once at `oods_point`).
+            vec![vec![oods_point]; 2 * SECURE_EXTENSION_DEGREE],
+        ])
     }
 }
 
