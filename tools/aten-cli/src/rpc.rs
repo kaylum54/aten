@@ -72,10 +72,6 @@ impl RpcClient {
         }
     }
 
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
     fn call_raw(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json!({
