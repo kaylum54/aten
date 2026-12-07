@@ -343,7 +343,26 @@ FIGURE cairo1_tiny_bootloader.keccak.tree0_root 53709e5d066246cf1364536d8d0bda05
 
 This supports "the root depends on the variant and the channel, not the program" for the Auto policy. The standalone computation panicked (`PEDERSEN_TABLE_9 accessed before initialization`), because `prove_cairo` calls `warm_pedersen_pp_trace` first and the driver did not. Fixed in the next commit. `step=preprocessed` now only computes the two roots and compares them with the constants above.
 
-Figures for the computed roots: pending.
+### Run 47738888457 (`a5cb5bd`): the computed roots equal the roots in the proofs
+
+As printed:
+
+```
+FIGURE driver_build.wall 9:28.45
+FIGURE driver_build.peak_rss_kb 3324228
+FIGURE preprocessed.keccak_root 53709e5d066246cf1364536d8d0bda0558c90c1eb6f0bf35bee013287b2362e3
+FIGURE preprocessed.keccak_seconds 3.99
+FIGURE preprocessed.keccak_lifting_log_size 21
+FIGURE preprocessed.blake2s_root 068d1166c9f9f0ec247641ca391ee8396170e69343dfcacc632f9638670d2bec
+FIGURE preprocessed.blake2s_seconds 0.14
+FIGURE preprocessed.blake2s_lifting_log_size 21
+FIGURE preprocessed.wall 0:04.16
+FIGURE preprocessed.peak_rss_kb 1226096
+FIGURE blake2s.root_equals_proofs yes
+FIGURE keccak.root_equals_proofs yes
+```
+
+For `canonical_small`, blowup 1 (log) and the Auto policy, the Keccak preprocessed root is `53709e5d066246cf1364536d8d0bda0558c90c1eb6f0bf35bee013287b2362e3`. It takes 3.99 s to compute on the runner, within a 4.16 s process with a 1.2 GB peak. That is cheap enough to recompute in CI as a check of any pinned constant. The Blake2s root takes 0.14 s.
 
 ## Step 5: the recursive route
 

@@ -156,11 +156,57 @@ preprocessed() {
   return "$status"
 }
 
+# A memory cap below the runner's 15.9 GB, so an oversized command is killed and the runner
+# survives (run 47738900488 lost the runner after 54 minutes with no log).
+set_memory_cap() {
+  if sudo -n systemd-run --scope --quiet -p MemoryMax=13G -p MemorySwapMax=0 true 2>/dev/null; then
+    CAP=(sudo -n -E systemd-run --scope --quiet -p MemoryMax=13G -p MemorySwapMax=0 --uid="$(id -u)" --gid="$(id -g)")
+    echo "memory cap: systemd-run scope, MemoryMax=13G, MemorySwapMax=0"
+  else
+    # shortcut: caps address space, not resident memory, so a large reservation can fail early.
+    CAP=(prlimit --as=13000000000 --)
+    echo "memory cap: prlimit --as=13000000000 (systemd-run scope not available)"
+  fi
+}
+
+# heavy <name> <command...>: like measured, inside the memory cap, with a PHASE line and an outcome.
+heavy() {
+  local name="$1"; shift
+  echo "PHASE $name start $(date -u +%FT%TZ)"
+  local status=0
+  "${CAP[@]}" /usr/bin/time -v -o "$OUT_DIR/$name.time" "$@" 2>&1 | tee "$OUT_DIR/$name.log" || status=$?
+  echo "PHASE $name end $(date -u +%FT%TZ) status $status"
+  grep -E "Elapsed \(wall clock\)|Maximum resident set size|Exit status|terminated by signal" "$OUT_DIR/$name.time" 2>/dev/null || true
+  figure "$name.wall" "$(sed -n 's/.*Elapsed (wall clock) time (h:mm:ss or m:ss): //p' "$OUT_DIR/$name.time" 2>/dev/null)"
+  figure "$name.peak_rss_kb" "$(sed -n 's/.*Maximum resident set size (kbytes): //p' "$OUT_DIR/$name.time" 2>/dev/null)"
+  if [ "$status" -eq 0 ]; then
+    figure "$name.outcome" ok
+  elif [ "$status" -eq 137 ] || grep -q "terminated by signal 9" "$OUT_DIR/$name.time" 2>/dev/null; then
+    figure "$name.outcome" killed_memory_cap
+    sudo -n dmesg 2>/dev/null | grep -i -E "oom|killed process" | tail -3 || true
+  else
+    figure "$name.outcome" "failed_exit_$status"
+  fi
+  return "$status"
+}
+
+# Prints the largest process's RSS and the available memory every 20 seconds.
+start_sampler() {
+  while true; do
+    echo "SAMPLE $(date -u +%FT%TZ) rss_kb=$(ps -eo rss= --sort=-rss | head -1 | tr -d ' ') mem_available_kb=$(awk '/MemAvailable/ {print $2}' /proc/meminfo)"
+    sleep 20
+  done &
+  SAMPLER=$!
+}
+
 # Step 5: upstream's end-to-end recursive route on its committed test registry (the only full
 # registry upstream commits; production has a definition only, and generating it is not attempted).
 # leaf_prover proves the leaf bootloader running our tiny Cairo 1 executable and wraps that proof in
 # the leaf verifier circuit; stwo_run_and_prove_recursive_tree folds the leaf to a root.
 recursive() {
+  start_sampler
+  trap 'kill "$SAMPLER" 2>/dev/null || true' EXIT
+  set_memory_cap
   clone_upstream
   install_scarb
   compile_program
@@ -190,14 +236,17 @@ for p in json.load(sys.stdin)['packages']:
     fi
     printf '{"tasks": [%s], "fact_topologies_path": null, "single_page": true, "output_preimage_dump_path": "%s", "output_hash_func": "blake"}\n' \
       "$spec" "$OUT_DIR/leaf_$task.preimage.json" > "$OUT_DIR/leaf_$task.input.json"
-    if measured "leaf_$task" "$BIN/leaf-prover" --program "$UPSTREAM/compiled_cairo_programs/leaf_simple_bootloader_compiled.json" \
+    if heavy "leaf_$task" "$BIN/leaf-prover" --program "$UPSTREAM/compiled_cairo_programs/leaf_simple_bootloader_compiled.json" \
         --program_input "$OUT_DIR/leaf_$task.input.json" --circuit_registry_json "$registry" --output_path "$OUT_DIR/leaf_$task.json"; then
       figure "leaf_$task.bytes" "$(stat -c %s "$OUT_DIR/leaf_$task.json")"
       leaf="$task"
       break
     fi
   done
-  test -n "$leaf"
+  if [ -z "$leaf" ]; then
+    echo "no leaf proved; no fold to run"
+    return 1
+  fi
 
   # The tree's leaf file: the leaf_prover output with the output preimage added (LeafInput, src/leaf_io.rs).
   python3 -c "import json,sys; d=json.load(open(sys.argv[1])); d['output']={'hash_type': 'blake2s', 'preimage': json.load(open(sys.argv[2]))}; json.dump(d, open(sys.argv[3], 'w'))" \
@@ -207,7 +256,7 @@ for p in json.load(sys.stdin)['packages']:
   # Default format first (the Cairo verifier's felt stream), then the circuit format (binary bytes).
   local format status=0
   for format in cairo_verifier circuit; do
-    if measured "root_$format" "$BIN/stwo_run_and_prove_recursive_tree" --program_input "$OUT_DIR/leaves.json" \
+    if heavy "root_$format" "$BIN/stwo_run_and_prove_recursive_tree" --program_input "$OUT_DIR/leaves.json" \
         --proof_path "$OUT_DIR/root_$format.proof" --program_output "$OUT_DIR/root_$format.output.json" \
         --packed_node_tree_path "$OUT_DIR/root_$format.packed.json" --circuit_registry_json "$registry" --proof_format "$format"; then
       figure "root_$format.bytes" "$(stat -c %s "$OUT_DIR/root_$format.proof")"
