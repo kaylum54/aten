@@ -2285,14 +2285,19 @@ fn vm_profile_split_steps_0_4a() {
             "step", "tx_cu", "peak_bump", "peak_live", "allocs", "outcome"
         );
 
-        let report = |name: &str, r: &VmRunOutcome, expect_profile_ok: bool| {
-            let (pb, pl, _ta, cnt) = parse_heap_stats(&r.logs).unwrap_or((0, 0, 0, 0));
-            let err_str = match &r.err {
-                Some(TransactionError::InstructionError(_, InstructionError::Custom(c))) => {
-                    format!("Custom({c})")
-                }
-                other => format!("{other:?}"),
-            };
+        let report = |name: &str, r: &VmRunOutcome, expected_code: u32| {
+            assert_custom_error(r, expected_code, &format!("{label}/{name}"));
+            let (pb, pl, _ta, cnt) = parse_heap_stats(&r.logs).unwrap_or_else(|| {
+                panic!(
+                    "{label}/{name}: missing `aten-profile heap:` log line (logs={:?})",
+                    r.logs
+                )
+            });
+            assert!(
+                pb > 0 && cnt > 0,
+                "{label}/{name}: expected non-zero heap stats, got peak_bump={pb} allocs={cnt}"
+            );
+            let err_str = format!("Custom({expected_code})");
             let phases = parse_phase_cus(&r.logs);
             let detail = if phases.is_empty() {
                 String::new()
@@ -2307,9 +2312,6 @@ fn vm_profile_split_steps_0_4a() {
                 "  {:<26} {:>10} {:>10} {:>10} {:>10} {:>12}  {}",
                 name, r.compute_units, pb, pl, cnt, err_str, detail
             );
-            if expect_profile_ok {
-                assert_custom_error(r, ERR_PROFILE_ONLY, &format!("{label}/{name}"));
-            }
         };
 
         // 1. Zero-allocation walk (one-tx walk & split walk without decode budget)
@@ -2321,7 +2323,12 @@ fn vm_profile_split_steps_0_4a() {
             SUFFICIENT_CU_BUDGET,
             MAX_SOLANA_HEAP,
         );
-        report("walk_one_tx", &r_walk10, !is_malformed && log_n < 14);
+        let walk_one_tx_code = if !is_malformed && log_n < 14 {
+            ERR_PROFILE_ONLY
+        } else {
+            16 // AllocBudgetExceeded
+        };
+        report("walk_one_tx", &r_walk10, walk_one_tx_code);
 
         let r_walk19 = run_in_litesvm_with_ctx(
             &profile_bytes,
@@ -2331,7 +2338,7 @@ fn vm_profile_split_steps_0_4a() {
             SUFFICIENT_CU_BUDGET,
             MAX_SOLANA_HEAP,
         );
-        report("walk_split_no_budget", &r_walk19, true);
+        report("walk_split_no_budget", &r_walk19, ERR_PROFILE_ONLY);
 
         // 2. Transcript phase (P1+P2+P3+P5+P6+exact q check)
         let r_tr = run_in_litesvm_with_ctx(
@@ -2342,7 +2349,7 @@ fn vm_profile_split_steps_0_4a() {
             SUFFICIENT_CU_BUDGET,
             MAX_SOLANA_HEAP,
         );
-        report("transcript", &r_tr, true);
+        report("transcript", &r_tr, ERR_PROFILE_ONLY);
 
         // 3. OODS check (P4)
         let r_oods = run_in_litesvm_with_ctx(
@@ -2353,7 +2360,7 @@ fn vm_profile_split_steps_0_4a() {
             SUFFICIENT_CU_BUDGET,
             MAX_SOLANA_HEAP,
         );
-        report("oods_check", &r_oods, true);
+        report("oods_check", &r_oods, ERR_PROFILE_ONLY);
 
         // 4. Each Merkle tree (0, 1, 2)
         for t in 0..3u8 {
@@ -2365,11 +2372,12 @@ fn vm_profile_split_steps_0_4a() {
                 SUFFICIENT_CU_BUDGET,
                 MAX_SOLANA_HEAP,
             );
-            report(
-                &format!("merkle_tree_{t}"),
-                &r_m,
-                !is_malformed || t == 0,
-            );
+            let merkle_code = if !is_malformed || t == 0 {
+                ERR_PROFILE_ONLY
+            } else {
+                4 // VerificationError (Merkle WitnessTooLong)
+            };
+            report(&format!("merkle_tree_{t}"), &r_m, merkle_code);
         }
 
         // 5. fri_answers for 1 row, 10 rows, and 14 rows
@@ -2382,7 +2390,7 @@ fn vm_profile_split_steps_0_4a() {
                 SUFFICIENT_CU_BUDGET,
                 MAX_SOLANA_HEAP,
             );
-            report(&format!("fri_answers_{n_rows}row"), &r_fa, true);
+            report(&format!("fri_answers_{n_rows}row"), &r_fa, ERR_PROFILE_ONLY);
         }
 
         // 6. Replay of FriVerifier::commit from stored digest
@@ -2394,7 +2402,7 @@ fn vm_profile_split_steps_0_4a() {
             SUFFICIENT_CU_BUDGET,
             MAX_SOLANA_HEAP,
         );
-        report("fri_commit_replay", &r_rep, true);
+        report("fri_commit_replay", &r_rep, ERR_PROFILE_ONLY);
 
         // 7. First FRI layer (commit replay + first_layer.verify + fold_circle + queries.fold)
         let ctx_first = make_ctx(
@@ -2411,7 +2419,8 @@ fn vm_profile_split_steps_0_4a() {
             SUFFICIENT_CU_BUDGET,
             MAX_SOLANA_HEAP,
         );
-        report("fri_first_layer", &r_f0, !is_malformed);
+        let fri_layer_code = if is_malformed { 4 } else { ERR_PROFILE_ONLY };
+        report("fri_first_layer", &r_f0, fri_layer_code);
 
         // 8. Each inner FRI layer (commit replay + inner_layers[k].verify_and_fold)
         for (k, (iq, ie)) in trace.inner_inputs.iter().enumerate() {
@@ -2424,7 +2433,7 @@ fn vm_profile_split_steps_0_4a() {
                 SUFFICIENT_CU_BUDGET,
                 MAX_SOLANA_HEAP,
             );
-            report(&format!("fri_inner_{k}"), &r_fk, !is_malformed);
+            report(&format!("fri_inner_{k}"), &r_fk, fri_layer_code);
         }
 
         // 9. Last-layer check (commit replay + decommit_last_layer)
@@ -2442,7 +2451,7 @@ fn vm_profile_split_steps_0_4a() {
             SUFFICIENT_CU_BUDGET,
             MAX_SOLANA_HEAP,
         );
-        report("fri_last_layer", &r_last, true);
+        report("fri_last_layer", &r_last, ERR_PROFILE_ONLY);
     };
 
     run_suite("1. wide_fib_cairo_defaults", 10, &bytes10, &trace10, false);
@@ -2467,6 +2476,9 @@ fn vm_profile_split_steps_0_4a() {
         MAX_SOLANA_HEAP,
     );
     assert_custom_error(&r_w1, ERR_PROFILE_ONLY, "mal_onetx_first walk_one_tx");
+    let (pb_w1, _, _, cnt_w1) = parse_heap_stats(&r_w1.logs)
+        .expect("mal_onetx_first walk_one_tx: missing `aten-profile heap:` log line");
+    assert!(pb_w1 > 0 && cnt_w1 > 0);
     let ctx_f1 = make_ctx(
         &off_mal1,
         &trace14,
@@ -2481,7 +2493,10 @@ fn vm_profile_split_steps_0_4a() {
         SUFFICIENT_CU_BUDGET,
         MAX_SOLANA_HEAP,
     );
-    let (pb_f1, pl_f1, _, cnt_f1) = parse_heap_stats(&r_f1.logs).unwrap_or((0, 0, 0, 0));
+    assert_custom_error(&r_f1, 4, "mal_onetx_first fri_first_layer");
+    let (pb_f1, pl_f1, _, cnt_f1) = parse_heap_stats(&r_f1.logs)
+        .expect("mal_onetx_first fri_first_layer: missing `aten-profile heap:` log line");
+    assert!(pb_f1 > 0 && cnt_f1 > 0);
     println!(
         "\n--- 3b. mal_onetx_first (admitted by one-tx walk, first_layer=2100 hashes=67200 B) ---\n  \
          walk_one_tx: cu={} err={:?}\n  \

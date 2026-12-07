@@ -34,3 +34,6 @@ opt-level = 1
 # Overflow panics instead of wrapping, the arithmetic D1 asks the kit and the program to share.
 [profile.release]
 overflow-checks = true
+
+[patch."https://github.com/starkware-libs/proving"]
+stwo = { path = "../vendor/stwo" }
