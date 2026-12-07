@@ -94,8 +94,9 @@ use crate::{Verdict, VerifierError, bind_transcript, proof_hash};
 /// Fixed byte length of the scalar prefix in every split verification payload (`0..152`).
 pub const PAYLOAD_FIXED_HEADER_LEN: usize = 152;
 
-/// Maximum query rows evaluated per [`StepKind::AnswersBatch`] step (D9).
-pub const ANSWERS_BATCH_ROWS: u16 = 18;
+/// Maximum query rows evaluated per [`StepKind::AnswersBatch`] step (D9: split from 18 to 12
+/// after VM measurement showed 18 rows took 1,275,824 CU > 1,200,000 CU limit).
+pub const ANSWERS_BATCH_ROWS: u16 = 12;
 
 // Fixed header byte offsets inside `payload`.
 const OFF_Q: usize = 0;
@@ -797,19 +798,21 @@ fn read_queried_values_row_slice(
     start_row: usize,
     n_rows: usize,
     expected_q: usize,
-) -> Result<TreeVec<Vec<Vec<BaseField>>>, VerifierError> {
+) -> Result<(Vec<BaseField>, usize), VerifierError> {
     let end_row = start_row.checked_add(n_rows).ok_or_else(decode_eof)?;
     if end_row > expected_q {
         return Err(VerifierError::SplitStateCorrupt);
     }
-    let mut trees = Vec::with_capacity(shape.n_trees);
+    let total_cols: usize = shape.queried_column_counts.iter().copied().sum();
+    let total_elems = n_rows.checked_mul(total_cols).ok_or_else(decode_eof)?;
+    let mut rows = vec![BaseField::zero(); total_elems];
+    let mut col_offset = 0usize;
     for (tree_idx, &expected_cols) in shape.queried_column_counts.iter().enumerate() {
         let mut cur = ProofCursor::at(proof_bytes, off_trees[tree_idx])?;
         let n_cols = cur.read_usize()?;
         if n_cols != expected_cols {
             return Err(VerifierError::QueriedValuesShapeMismatch);
         }
-        let mut cols = Vec::with_capacity(n_cols);
         for _ in 0..n_cols {
             let total_rows = cur.read_usize()?;
             if total_rows != expected_q {
@@ -827,16 +830,14 @@ fn read_queried_values_row_slice(
                 .filter(|&e| e <= proof_bytes.len())
                 .ok_or_else(decode_eof)?;
             cur.pos = slice_start;
-            let mut vals = Vec::with_capacity(n_rows);
-            for _ in 0..n_rows {
-                vals.push(cur.read_m31()?);
+            for local_row in 0..n_rows {
+                rows[local_row * total_cols + col_offset] = cur.read_m31()?;
             }
             cur.pos = col_end;
-            cols.push(vals);
+            col_offset += 1;
         }
-        trees.push(cols);
     }
-    Ok(TreeVec(trees))
+    Ok((rows, total_cols))
 }
 
 fn read_fri_layer_witness_only(
@@ -1629,20 +1630,15 @@ fn exec_answers_batch<S: Statement>(
         read_u32(payload, OFF_PROOF_QUERIED_VALUES + 4)? as usize,
         read_u32(payload, OFF_PROOF_QUERIED_VALUES + 8)? as usize,
     ];
-    let qvals_slice =
+    let (flat_rows, total_cols) =
         read_queried_values_row_slice(proof_bytes, off_qv, shape, start, batch_len, q)?;
-    let flat_qvals = qvals_slice.flatten();
     let lifting_domain = CanonicCoset::new(lifting_log_size).circle_domain();
 
-    let mut row_buf = Vec::with_capacity(flat_qvals.len());
     for local_idx in 0..batch_len {
-        row_buf.clear();
-        for col in &flat_qvals {
-            row_buf.push(col[local_idx]);
-        }
+        let row_slice = &flat_rows[local_idx * total_cols..(local_idx + 1) * total_cols];
         let pos = trace_positions[start + local_idx];
         let domain_point = lifting_domain.at(bit_reverse_index(pos, lifting_log_size));
-        let answer = accumulate_row_quotients(&sample_batches, &row_buf, &qc, domain_point);
+        let answer = accumulate_row_quotients(&sample_batches, row_slice, &qc, domain_point);
         write_qm31(payload, layout.off_layer_evals + (start + local_idx) * 16, answer)?;
     }
 
@@ -2161,7 +2157,7 @@ mod tests {
         // cairo-log5
         let s5 = WideFibonacciStatement::new(5).unwrap();
         let p5 = plan(&s5).unwrap();
-        assert_eq!(p5.n_steps(), 12);
+        assert_eq!(p5.n_steps(), 14);
         let v5_soft = run_all_steps(&p5, cairo_log5_bytes(), false).unwrap();
         let v5_sys = run_all_steps(&p5, cairo_log5_bytes(), true).unwrap();
         assert_eq!(v5_soft, verify(cairo_log5_bytes(), &s5).unwrap());
@@ -2170,7 +2166,7 @@ mod tests {
         // cairo-defaults (log10)
         let s10 = WideFibonacciStatement::new(10).unwrap();
         let p10 = plan(&s10).unwrap();
-        assert_eq!(p10.n_steps(), 21);
+        assert_eq!(p10.n_steps(), 23);
         assert_eq!(p10.payload_len(), 7_052);
         let v10_soft = run_all_steps(&p10, cairo_defaults_bytes(), false).unwrap();
         let v10_sys = run_all_steps(&p10, cairo_defaults_bytes(), true).unwrap();
@@ -2180,7 +2176,7 @@ mod tests {
         // cairo-log14 (one-tx returns AllocBudgetExceeded; split verifies and agrees with raw upstream)
         let s14 = WideFibonacciStatement::new(14).unwrap();
         let p14 = plan(&s14).unwrap();
-        assert_eq!(p14.n_steps(), 29);
+        assert_eq!(p14.n_steps(), 31);
         assert_eq!(p14.payload_len(), 7_068);
         assert!(matches!(
             verify(cairo_log14_bytes(), &s14),
@@ -2315,7 +2311,7 @@ mod tests {
             )
             .unwrap();
 
-            for batch_size in [1u16, 18, 70] {
+            for batch_size in [1u16, 12, 18, 70] {
                 let mut payload = base_payload.clone();
                 let mut start = 0usize;
                 let max_q = p.layout.max_queries;

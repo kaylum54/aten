@@ -2664,7 +2664,7 @@ fn vm_profile_real_split_steps_0_4c() {
                        kind: StepKind,
                        r: &VmRunOutcome,
                        expected_code: u32|
-     -> (u64, u32) {
+     -> (u64, usize) {
         let name = format_step_kind(kind);
         assert_custom_error(r, expected_code, &format!("{suite}/step[{idx}] {name}"));
         let (pb, pl, _ta, cnt) = parse_heap_stats(&r.logs).unwrap_or_else(|| {
@@ -2681,11 +2681,16 @@ fn vm_profile_real_split_steps_0_4c() {
             "  {:>2}  {:<28} {:>10} {:>10} {:>10} {:>8}  Custom({})",
             idx, name, r.compute_units, pb, pl, cnt, expected_code
         );
+        assert!(
+            r.compute_units <= 1_200_000,
+            "{suite}/step[{idx}] {name}: exceeded D9 1,200,000 CU ceiling ({} CU)",
+            r.compute_units
+        );
         (r.compute_units, pb)
     };
 
     // Helper: run a full valid proof end-to-end, recording every intermediate input payload.
-    let run_valid_suite = |label: &str, log_n: u8, proof_bytes: &[u8]| -> (Vec<Vec<u8>>, u64, String, u32) {
+    let run_valid_suite = |label: &str, log_n: u8, proof_bytes: &[u8]| -> (Vec<Vec<u8>>, u64, String, usize) {
         let stmt = WideFibonacciStatement::new(u32::from(log_n)).unwrap();
         let p = plan(&stmt).unwrap();
         println!(
@@ -2702,7 +2707,7 @@ fn vm_profile_real_split_steps_0_4c() {
         let mut pre_step_payloads = Vec::with_capacity(usize::from(p.n_steps()));
         let mut max_cu = 0u64;
         let mut max_step = String::new();
-        let mut max_heap = 0u32;
+        let mut max_heap = 0usize;
         let mut total_cu = 0u64;
         let mut final_verdict = None;
 
@@ -2812,7 +2817,7 @@ fn vm_profile_real_split_steps_0_4c() {
     );
     let mut max_cu_mal = 0u64;
     let mut max_step_mal = String::new();
-    let mut max_heap_mal = 0u32;
+    let mut max_heap_mal = 0usize;
     for idx in 0..p14.n_steps() {
         let kind = p14.step_kind(idx).unwrap();
         let mut payload = if idx == 0 {
@@ -2928,7 +2933,7 @@ fn vm_profile_real_split_steps_0_4c() {
     );
     let mut max_cu_adv = 0u64;
     let mut max_step_adv = String::new();
-    let mut max_heap_adv = 0u32;
+    let mut max_heap_adv = 0usize;
 
     let spread_trace = spread_positions(trace_h as u32, n_q);
 
