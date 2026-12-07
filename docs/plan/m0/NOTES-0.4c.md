@@ -155,7 +155,22 @@ Build: `aten_profile.so` (`704,912` B, default release profile, SHA-256 `2b2c923
 
 (`C4` denotes `Custom(4)` `VerificationError`; unmarked steps returned `Custom(99)` `ERR_PROFILE_ONLY`.)
 
-Note on `FriInnerCombined(7..8)` (`layer_log_size = 7`): with 64 adversarial subsets (the maximum possible at domain size 128), `verify` alone took `403,689` CU; on a valid proof with 64 distinct subsets, verify + fold combined would take roughly `404k + 64/70 * 740k - 60k ≈ 1.02M` CU (under 1.2M).
+### Table 3: Measured justification of every FRI split and grouping threshold in `split::build_plan`
+
+Every threshold in `crates/aten-verifier/src/split.rs` (`build_plan`) is justified directly by LiteSVM measurements (`vm_profile_fri_threshold_boundaries_0_4c` and `vm_profile_real_split_steps_0_4c`, `aten_profile.so` SHA-256 `2b2c923f2e6b0b59cb6bbc907c3d9f02444fe61f002fb90581e29440a5e942c7`, 256 KiB heap). For the combined-step boundary checks (`L <= 7`), the test builds valid `Keccak256MerkleHasher` roots over all `2^L` leaves so BOTH Merkle verification AND full `fold_circle` / `fold_line` execute to completion (`Custom(99)`).
+
+| Threshold in `build_plan` | Boundary input tested | Measured TX CU | Peak heap (B) | Why this threshold |
+|---|---|---:|---:|---|
+| `n_queries <= 16` (all inner layers in `FriTailAndLast`) | `wide_fib_small` (`n_queries = 3`), whole FRI decommit (`after_fri_decommit`) | 101,450 | 77,616 (whole proof) | All FRI layers combined stay far under 1.0M CU for small test parameters (`n_queries = 3`). |
+| `trace_log_size >= 8` (split `FriFirstVerify` + `FriFirstFold`) | `log 14` (`L = 15`, 70 subsets): verify `648,887` + fold `893,110` | 648,887 / 893,110 | 190,496 / 22,416 | Unsplit verify + fold exceeds 1.4M CU (and at `L = 8` with 70 cosets, fold_circle + Merkle verify exceeds 1.2M CU). Splitting keeps both halves under 900k CU. |
+| `trace_log_size <= 7` (`FriFirstVerifyAndFold` combined) | `log 6` (`L = 7`, **64/64 cosets**, 128 leaves, full verify + `fold_circle`) | **1,038,750** | 38,208 | Mathematical worst case at `L = 7` (100% of cosets) fits under D9's 1.2M CU ceiling with 361k CU headroom below 1.4M. At `L = 6` (`wide_fib_cairo_log5`, real fixture), `FriFirstVerifyAndFold` takes 509,885 CU (`19,808` B heap). |
+| `layer_log_size >= 8` (split `FriInnerVerify` + `FriInnerFold`) | `log 14` `inner_6` (`L = 8`, **70 subsets**): verify `457,211` + fold `801,566` | 457,211 / 801,566 | 91,968 / 22,416 | At `L = 8`, 70 distinct cosets fit in 128 cosets; sum of halves is 1,258,777 CU (even minus one ~60k commit replay, right at D9's 1.2M ceiling). Splitting keeps both halves <= 802k CU. |
+| `layer_log_size == 7` (1 layer `FriInnerCombined`) | `log 14` `inner_7` (`L = 7`, **64/64 cosets**, 128 leaves, full verify + `fold_line`) | **1,008,084** | 39,904 | Mathematical worst case at `L = 7` (all 64 cosets) fits under 1.2M CU as one combined step (702,507 CU on valid `log 14`). Cannot pair with `L = 6` (`+525,685` CU would exceed 1.4M). |
+| `layer_log_size == 6` (1 layer `FriInnerCombined`) | `log 14` `inner_8` (`L = 6`, **32/32 cosets**, 64 leaves, full verify + `fold_line`) | **525,685** | 21,040 | Mathematical worst case at `L = 6` fits with 674k CU headroom below 1.2M (487,486 CU on valid `log 14`). Kept separate from `L = 5..4` for margin under 1.0M. |
+| `layer_log_size in 4..=5` (2 layers `FriInnerCombined`) | `log 14` `inner_9..11` (`L = 5, 4`, **16/16 + 8/8 cosets**, 32 + 16 leaves, both pass Merkle + fold) | **409,362** | 14,080 | Mathematical worst case across both layers combined stays under 410k CU (400,180 CU on real `wide_fib_cairo_log5`). |
+| `layer_log_size <= 3` (`FriTailAndLast`) | `log 14` `inner_11..13` + `decommit_last_layer` (`L = 3, 2`, **4/4 + 2/2 cosets**, 8 + 4 + 2 leaves) | **302,122** | 9,648 | Mathematical worst case for tail layers plus last-layer check stays under 303k CU (160,899 CU on real `wide_fib_cairo_log5`). |
+
+On real `wide_fib_cairo_log5` (`log_n_rows = 5`, `trace_log_size = 6`, `q = 42` distinct queries, 14 steps), `AnswersBatch(12..+12)` is the largest step at **1,036,725 CU** (`57,728` B heap), steps 9 and 10 (`start >= q` no-op batches) take 10,504 CU (`2,016` B heap), `FriFirstVerifyAndFold` takes 509,885 CU, `FriInnerCombined(0..2)` takes 400,180 CU, and `FriTailAndLast(2..4)` takes 160,899 CU.
 
 ## 6. Corpus differential gate (`testkit/tests/split_gate.rs`)
 

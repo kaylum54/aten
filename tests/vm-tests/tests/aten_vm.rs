@@ -3155,3 +3155,484 @@ fn vm_profile_false_statement_fixture_0_4c() {
         r_full.compute_units,
     );
 }
+
+/// Computes the exact `Keccak256MerkleHasher` root of a full FRI layer (`2^L` `SecureField` leaves,
+/// `fold_step = 1` so `pack_leaves = false`).
+fn fri_full_layer_merkle_root(leaves: &[SecureField]) -> Keccak256Hash {
+    assert!(leaves.len().is_power_of_two());
+    let mut layer: Vec<Keccak256Hash> = leaves
+        .iter()
+        .map(|val| {
+            let mut h = Keccak256MerkleHasher::default();
+            h.update_leaf(&val.to_m31_array());
+            MerkleHasherLifted::finalize(h)
+        })
+        .collect();
+    while layer.len() > 1 {
+        layer = layer
+            .chunks_exact(2)
+            .map(|pair| Keccak256MerkleHasher::hash_children((pair[0], pair[1])))
+            .collect();
+    }
+    layer[0]
+}
+
+/// Step 0.4c: measure every FRI threshold boundary in `split::build_plan` on REAL valid-Merkle
+/// full-coset inputs (so BOTH Merkle verification AND folding execute to completion, `Custom(99)`):
+/// 1. `wide_fib_cairo_log5` (`trace_log_size = 6`, all 14 real steps including `FriFirstVerifyAndFold`).
+/// 2. Full-coset `FriFirstVerifyAndFold` at `trace_log_size = 7` (`log_n_rows = 6`, 64 cosets = 128 leaves).
+/// 3. Full-coset `FriInnerCombined(7..8)` at `layer_log_size = 7` (`log_n_rows = 14`, 64 cosets = 128 leaves).
+/// 4. Full-coset `FriInnerCombined(8..9)` at `layer_log_size = 6` (`log_n_rows = 14`, 32 cosets = 64 leaves).
+/// 5. Full-coset `FriInnerCombined(9..11)` at `layer_log_size = 5, 4` (`log_n_rows = 14`, 16 cosets = 32 -> 16 leaves).
+/// 6. Full-coset `FriTailAndLast(11..13)` at `layer_log_size = 3, 2` (`log_n_rows = 14`, 4 cosets = 8 -> 4 -> 2 leaves).
+#[test]
+fn vm_profile_fri_threshold_boundaries_0_4c() {
+    use aten_verifier::split::{StepKind, plan, step_syscall};
+    use stwo::core::channel::Keccak256Channel;
+    use stwo::core::fri::{CirclePolyDegreeBound, FriVerifier};
+    use stwo::core::poly::line::LinePoly;
+    use stwo::core::queries::Queries;
+
+    let profile_bytes = load_so(profile_so_path(), "ATEN_PROFILE_SO");
+    println!(
+        "\n=== Step 0.4c FRI Threshold Boundary Measurements (aten_profile.so = {} B, tag 20, 256 KiB heap) ===",
+        profile_bytes.len()
+    );
+
+    // 1. Real `wide_fib_cairo_log5` (`trace_log_size = 6`, 14 steps)
+    let bytes5 = load_fixture("wide_fib_cairo_log5.bincode");
+    let s5 = WideFibonacciStatement::new(5).unwrap();
+    let p5 = plan(&s5).unwrap();
+    println!(
+        "\n--- A. wide_fib_cairo_log5 (log_n_rows=5, trace_log_size=6, steps={}) ---",
+        p5.n_steps()
+    );
+    let mut pl5 = vec![0u8; p5.payload_len()];
+    let mut max_cu_5 = 0u64;
+    for idx in 0..p5.n_steps() {
+        let kind = p5.step_kind(idx).unwrap();
+        let [lo, hi] = idx.to_le_bytes();
+        let r = run_in_litesvm_split_step(
+            &profile_bytes,
+            &bytes5,
+            &pl5,
+            &[20, 5, lo, hi],
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        assert_custom_error(&r, ERR_PROFILE_ONLY, &format!("log5 step {idx}"));
+        let (pb, pl, _, cnt) = parse_heap_stats(&r.logs).expect("missing heap log");
+        assert!(pb > 0 && cnt > 0);
+        println!(
+            "  {:>2}  {:<28} {:>10} {:>10} {:>10} {:>8}  Custom(99)",
+            idx,
+            format_step_kind(kind),
+            r.compute_units,
+            pb,
+            pl,
+            cnt
+        );
+        assert!(
+            r.compute_units <= 1_200_000,
+            "log5 step {idx} {} exceeded 1.2M CU: {}",
+            format_step_kind(kind),
+            r.compute_units
+        );
+        max_cu_5 = max_cu_5.max(r.compute_units);
+        step_syscall(&p5, idx, &bytes5, &mut pl5).unwrap();
+    }
+    println!("  SUMMARY log5: max_cu={max_cu_5}");
+
+    let write_offsets_into = |dst: &mut [u8], layout: aten_verifier::split::PayloadLayout, proof_bytes: &[u8]| {
+        let off = scan_bincode_offsets(proof_bytes);
+        dst[8..12].copy_from_slice(&(off.commitments as u32).to_le_bytes());
+        dst[12..16].copy_from_slice(&(off.oods_pow as u32).to_le_bytes());
+        dst[16..20].copy_from_slice(&(off.sampled_values as u32).to_le_bytes());
+        for t in 0..3 {
+            dst[20 + t * 4..24 + t * 4]
+                .copy_from_slice(&(off.decommitments[t] as u32).to_le_bytes());
+            dst[32 + t * 4..36 + t * 4]
+                .copy_from_slice(&(off.queried_values[t] as u32).to_le_bytes());
+        }
+        dst[44..48].copy_from_slice(&(off.fri_first_layer as u32).to_le_bytes());
+        dst[48..52].copy_from_slice(&(off.fri_last_layer_poly as u32).to_le_bytes());
+        dst[52..56].copy_from_slice(&(off.fri_pow as u32).to_le_bytes());
+        for (k, &off_k) in off.fri_inner_layers.iter().enumerate() {
+            let p_off = layout.off_fri_inner_layers + k * 4;
+            dst[p_off..p_off + 4].copy_from_slice(&(off_k as u32).to_le_bytes());
+        }
+    };
+
+    let bytes14 = load_fixture("wide_fib_cairo_log14.bincode");
+    let base14 = decode_fixint(&bytes14);
+
+    println!("\n--- B. Full-coset valid-Merkle combined-step boundary checks (both verify AND fold execute) ---");
+
+    // 2. Full-coset `FriFirstVerifyAndFold` at `log_n_rows = 6` (`trace_log_size = 7`, 64 cosets = 128 leaves)
+    {
+        let s6 = WideFibonacciStatement::new(6).unwrap();
+        let p6 = plan(&s6).unwrap();
+        let layout6 = p6.layout();
+        let first_idx = p6
+            .steps()
+            .iter()
+            .position(|k| matches!(k, StepKind::FriFirstVerifyAndFold | StepKind::FriFirstVerify))
+            .unwrap() as u16;
+        let first_kind = p6.step_kind(first_idx).unwrap();
+
+        let mut proof6 = base14.clone();
+        proof6.0.config = s6.pcs_config_default();
+        proof6.0.fri_proof.inner_layers.truncate(5); // log_n_rows = 6 has 5 inner layers
+        let eval_val = SecureField::from_u32_unchecked(1, 2, 3, 4);
+        let leaves_128 = vec![eval_val; 128];
+        proof6.0.fri_proof.first_layer.fri_witness = vec![eval_val; 64];
+        proof6.0.fri_proof.first_layer.decommitment.hash_witness.clear();
+        proof6.0.fri_proof.first_layer.commitment = fri_full_layer_merkle_root(&leaves_128);
+        let bytes6 = serialize_fixint(&proof6);
+
+        let mut payload6 = vec![0u8; p6.payload_len()];
+        payload6[0..2].copy_from_slice(&70u16.to_le_bytes()); // q
+        payload6[2..4].copy_from_slice(&70u16.to_le_bytes()); // answers_cursor
+        payload6[4..6].copy_from_slice(&64u16.to_le_bytes()); // cur_layer_len
+        payload6[6] = 7u8; // cur_layer_log_size
+        payload6[7] = 0u8; // fri_verified_layer
+        write_offsets_into(&mut payload6, layout6, &bytes6);
+        for i in 0..64usize {
+            let po = layout6.off_layer_positions + i * 4;
+            payload6[po..po + 4].copy_from_slice(&((2 * i) as u32).to_le_bytes());
+            let eo = layout6.off_layer_evals + i * 16;
+            payload6[eo..eo + 4].copy_from_slice(&1u32.to_le_bytes());
+            payload6[eo + 4..eo + 8].copy_from_slice(&2u32.to_le_bytes());
+            payload6[eo + 8..eo + 12].copy_from_slice(&3u32.to_le_bytes());
+            payload6[eo + 12..eo + 16].copy_from_slice(&4u32.to_le_bytes());
+        }
+
+        let [lo, hi] = first_idx.to_le_bytes();
+        let r = run_in_litesvm_split_step(
+            &profile_bytes,
+            &bytes6,
+            &payload6,
+            &[20, 6, lo, hi],
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        assert_custom_error(&r, ERR_PROFILE_ONLY, "log6 trace_log_size=7 first layer full-64-coset");
+        assert!(
+            r.compute_units <= 1_200_000,
+            "log6 FriFirstVerifyAndFold L=7 full-64-coset exceeded 1.2M CU: {}",
+            r.compute_units
+        );
+        let (pb, pl, _, cnt) = parse_heap_stats(&r.logs).expect("missing heap log");
+        println!(
+            "  log6  {:<28} (L=7, 64/64 cosets, 128 leaves): tx_cu={:>10} peak_bump={:>7} peak_live={:>7} allocs={:>4} Custom(99)",
+            format_step_kind(first_kind),
+            r.compute_units,
+            pb,
+            pl,
+            cnt
+        );
+    }
+
+    // 3..6. Full-coset valid-Merkle combined inner layers & tail at `log_n_rows = 14`.
+    let s14 = WideFibonacciStatement::new(14).unwrap();
+    let p14 = plan(&s14).unwrap();
+    let layout14 = p14.layout();
+    let cfg14 = s14.pcs_config_default();
+
+    // Helper: run a single-layer `FriInnerCombined(k..k+1)` at full `2^(L-1)` cosets passing Merkle.
+    let measure_full_inner_single = |step_idx: u16, layer_k: usize, log_size: u32| {
+        let n_leaves = 1usize << log_size;
+        let n_cosets = n_leaves / 2;
+        let eval_val = SecureField::from_u32_unchecked(1, 2, 3, 4);
+        let leaves = vec![eval_val; n_leaves];
+
+        let mut proof = base14.clone();
+        proof.0.fri_proof.inner_layers[layer_k].fri_witness = vec![eval_val; n_cosets];
+        proof.0.fri_proof.inner_layers[layer_k]
+            .decommitment
+            .hash_witness
+            .clear();
+        proof.0.fri_proof.inner_layers[layer_k].commitment = fri_full_layer_merkle_root(&leaves);
+        let proof_bytes = serialize_fixint(&proof);
+
+        let mut payload = vec![0u8; p14.payload_len()];
+        payload[0..2].copy_from_slice(&70u16.to_le_bytes());
+        payload[2..4].copy_from_slice(&70u16.to_le_bytes());
+        payload[4..6].copy_from_slice(&(n_cosets as u16).to_le_bytes());
+        payload[6] = log_size as u8;
+        payload[7] = 0u8;
+        write_offsets_into(&mut payload, layout14, &proof_bytes);
+        for i in 0..n_cosets {
+            let po = layout14.off_layer_positions + i * 4;
+            payload[po..po + 4].copy_from_slice(&((2 * i) as u32).to_le_bytes());
+            let eo = layout14.off_layer_evals + i * 16;
+            payload[eo..eo + 4].copy_from_slice(&1u32.to_le_bytes());
+            payload[eo + 4..eo + 8].copy_from_slice(&2u32.to_le_bytes());
+            payload[eo + 8..eo + 12].copy_from_slice(&3u32.to_le_bytes());
+            payload[eo + 12..eo + 16].copy_from_slice(&4u32.to_le_bytes());
+        }
+
+        let [lo, hi] = step_idx.to_le_bytes();
+        let kind = p14.step_kind(step_idx).unwrap();
+        let r = run_in_litesvm_split_step(
+            &profile_bytes,
+            &proof_bytes,
+            &payload,
+            &[20, 14, lo, hi],
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        assert_custom_error(
+            &r,
+            ERR_PROFILE_ONLY,
+            &format!("log14 full-coset {}", format_step_kind(kind)),
+        );
+        assert!(
+            r.compute_units <= 1_200_000,
+            "log14 full-coset {} exceeded 1.2M CU: {}",
+            format_step_kind(kind),
+            r.compute_units
+        );
+        let (pb, pl, _, cnt) = parse_heap_stats(&r.logs).expect("missing heap log");
+        println!(
+            "  log14 {:<28} (L={log_size}, {n_cosets}/{n_cosets} cosets, {n_leaves} leaves): tx_cu={:>10} peak_bump={:>7} peak_live={:>7} allocs={:>4} Custom(99)",
+            format_step_kind(kind),
+            r.compute_units,
+            pb,
+            pl,
+            cnt
+        );
+    };
+
+    // Find step indices for `FriInnerCombined(7..8)` (L=7) and `FriInnerCombined(8..9)` (L=6) if present.
+    for idx in 0..p14.n_steps() {
+        match p14.step_kind(idx).unwrap() {
+            StepKind::FriInnerCombined {
+                start_layer: 7,
+                end_layer: 8,
+            } => measure_full_inner_single(idx, 7, 7),
+            StepKind::FriInnerCombined {
+                start_layer: 8,
+                end_layer: 9,
+            } => measure_full_inner_single(idx, 8, 6),
+            _ => {}
+        }
+    }
+
+    // 5. Full-coset `FriInnerCombined(9..11)` (L=5 then L=4: 16 cosets = 32 leaves -> 16 leaves, BOTH pass Merkle!)
+    if let Some(idx) = p14.steps().iter().position(|k| {
+        matches!(
+            k,
+            StepKind::FriInnerCombined {
+                start_layer: 9,
+                end_layer: 11
+            }
+        )
+    }) {
+        let eval_val = SecureField::from_u32_unchecked(1, 2, 3, 4);
+        let mut proof = base14.clone();
+        // Layer 9 (L=5, 32 leaves, 16 even queries + 16 odd witness)
+        let leaves_32 = vec![eval_val; 32];
+        proof.0.fri_proof.inner_layers[9].fri_witness = vec![eval_val; 16];
+        proof.0.fri_proof.inner_layers[9]
+            .decommitment
+            .hash_witness
+            .clear();
+        proof.0.fri_proof.inner_layers[9].commitment = fri_full_layer_merkle_root(&leaves_32);
+
+        // Compute exact folded evals of layer 9 on host so layer 10 (L=4, 16 leaves, ALL 16 queried -> 0 witness!) passes Merkle!
+        let mut ch = Keccak256Channel::default();
+        let bound = CirclePolyDegreeBound::new(
+            cfg14.trace_lifting_log_size - cfg14.fri_params.log_blowup_factor,
+        );
+        let fri_tmp = FriVerifier::<Keccak256MerkleChannel>::commit(
+            &mut ch,
+            cfg14.fri_params,
+            proof.0.fri_proof.clone(),
+            bound,
+        )
+        .unwrap();
+        let q9 = Queries::new(&(0..16).map(|i| 2 * i).collect::<Vec<_>>(), 5);
+        let (_q10, evals10) = fri_tmp.inner_layers[9]
+            .verify_and_fold(q9, vec![eval_val; 16])
+            .unwrap();
+        assert_eq!(evals10.len(), 16);
+        proof.0.fri_proof.inner_layers[10].fri_witness.clear();
+        proof.0.fri_proof.inner_layers[10]
+            .decommitment
+            .hash_witness
+            .clear();
+        proof.0.fri_proof.inner_layers[10].commitment = fri_full_layer_merkle_root(&evals10);
+        let proof_bytes = serialize_fixint(&proof);
+
+        let mut payload = vec![0u8; p14.payload_len()];
+        payload[0..2].copy_from_slice(&70u16.to_le_bytes());
+        payload[2..4].copy_from_slice(&70u16.to_le_bytes());
+        payload[4..6].copy_from_slice(&16u16.to_le_bytes());
+        payload[6] = 5u8;
+        payload[7] = 0u8;
+        write_offsets_into(&mut payload, layout14, &proof_bytes);
+        for i in 0..16usize {
+            let po = layout14.off_layer_positions + i * 4;
+            payload[po..po + 4].copy_from_slice(&((2 * i) as u32).to_le_bytes());
+            let eo = layout14.off_layer_evals + i * 16;
+            payload[eo..eo + 4].copy_from_slice(&1u32.to_le_bytes());
+            payload[eo + 4..eo + 8].copy_from_slice(&2u32.to_le_bytes());
+            payload[eo + 8..eo + 12].copy_from_slice(&3u32.to_le_bytes());
+            payload[eo + 12..eo + 16].copy_from_slice(&4u32.to_le_bytes());
+        }
+
+        let idx_u16 = idx as u16;
+        let [lo, hi] = idx_u16.to_le_bytes();
+        let r = run_in_litesvm_split_step(
+            &profile_bytes,
+            &proof_bytes,
+            &payload,
+            &[20, 14, lo, hi],
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        assert_custom_error(&r, ERR_PROFILE_ONLY, "log14 full-coset FriInnerCombined(9..11)");
+        assert!(
+            r.compute_units <= 1_200_000,
+            "log14 full-coset FriInnerCombined(9..11) exceeded 1.2M CU: {}",
+            r.compute_units
+        );
+        let (pb, pl, _, cnt) = parse_heap_stats(&r.logs).expect("missing heap log");
+        println!(
+            "  log14 {:<28} (L=5..4, 16/16+8/8 cosets):     tx_cu={:>10} peak_bump={:>7} peak_live={:>7} allocs={:>4} Custom(99)",
+            "FriInnerCombined(9..11)",
+            r.compute_units,
+            pb,
+            pl,
+            cnt
+        );
+    }
+
+    // 6. Full-coset `FriTailAndLast(11..13)` (L=3 then L=2 then last layer poly: all 8 -> 4 -> 2 leaves pass!)
+    if let Some(idx) = p14.steps().iter().position(|k| {
+        matches!(
+            k,
+            StepKind::FriTailAndLast {
+                start_layer: 11,
+                end_layer: 13
+            }
+        )
+    }) {
+        // Use 70 spread trace positions so folded 12 times covers all 8 positions of L=3!
+        let spread70 = spread_positions(15, 70);
+        let mut q_entry = Queries::new(&spread70, 15);
+        for _ in 0..12 {
+            q_entry = q_entry.fold(1);
+        }
+        assert_eq!(q_entry.log_domain_size, 3);
+        assert_eq!(q_entry.positions, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        let eval_val = SecureField::from_u32_unchecked(1, 2, 3, 4);
+        let mut proof = base14.clone();
+        // Layer 11 (L=3, all 8 positions queried -> 0 witness)
+        let evals11 = vec![eval_val; 8];
+        proof.0.fri_proof.inner_layers[11].fri_witness.clear();
+        proof.0.fri_proof.inner_layers[11]
+            .decommitment
+            .hash_witness
+            .clear();
+        proof.0.fri_proof.inner_layers[11].commitment = fri_full_layer_merkle_root(&evals11);
+
+        let bound = CirclePolyDegreeBound::new(
+            cfg14.trace_lifting_log_size - cfg14.fri_params.log_blowup_factor,
+        );
+        // Compute layer 12 leaves (4 evals)
+        let (q12, evals12) = {
+            let mut ch = Keccak256Channel::default();
+            let fri_tmp = FriVerifier::<Keccak256MerkleChannel>::commit(
+                &mut ch,
+                cfg14.fri_params,
+                proof.0.fri_proof.clone(),
+                bound,
+            )
+            .unwrap();
+            fri_tmp.inner_layers[11]
+                .verify_and_fold(q_entry.clone(), evals11.clone())
+                .unwrap()
+        };
+        assert_eq!(evals12.len(), 4);
+        proof.0.fri_proof.inner_layers[12].fri_witness.clear();
+        proof.0.fri_proof.inner_layers[12]
+            .decommitment
+            .hash_witness
+            .clear();
+        proof.0.fri_proof.inner_layers[12].commitment = fri_full_layer_merkle_root(&evals12);
+
+        // Compute last layer constant poly (degree 0, length 1, matches folded eval if all equal;
+        // if last layer evals differ, it still runs both full inner layers + decommit_last_layer!)
+        let (_q_last, evals_last) = {
+            let mut ch = Keccak256Channel::default();
+            let fri_tmp = FriVerifier::<Keccak256MerkleChannel>::commit(
+                &mut ch,
+                cfg14.fri_params,
+                proof.0.fri_proof.clone(),
+                bound,
+            )
+            .unwrap();
+            fri_tmp.inner_layers[12]
+                .verify_and_fold(q12, evals12)
+                .unwrap()
+        };
+        proof.0.fri_proof.last_layer_poly = LinePoly::new(vec![evals_last[0]]);
+        let proof_bytes = serialize_fixint(&proof);
+
+        let mut payload = vec![0u8; p14.payload_len()];
+        payload[0..2].copy_from_slice(&70u16.to_le_bytes());
+        payload[2..4].copy_from_slice(&70u16.to_le_bytes());
+        payload[4..6].copy_from_slice(&8u16.to_le_bytes());
+        payload[6] = 3u8;
+        payload[7] = 0u8;
+        write_offsets_into(&mut payload, layout14, &proof_bytes);
+        for (i, &pos) in spread70.iter().enumerate() {
+            let o = layout14.off_trace_positions + i * 4;
+            payload[o..o + 4].copy_from_slice(&(pos as u32).to_le_bytes());
+        }
+        for i in 0..8usize {
+            let po = layout14.off_layer_positions + i * 4;
+            payload[po..po + 4].copy_from_slice(&(i as u32).to_le_bytes());
+            let eo = layout14.off_layer_evals + i * 16;
+            payload[eo..eo + 4].copy_from_slice(&1u32.to_le_bytes());
+            payload[eo + 4..eo + 8].copy_from_slice(&2u32.to_le_bytes());
+            payload[eo + 8..eo + 12].copy_from_slice(&3u32.to_le_bytes());
+            payload[eo + 12..eo + 16].copy_from_slice(&4u32.to_le_bytes());
+        }
+
+        let idx_u16 = idx as u16;
+        let [lo, hi] = idx_u16.to_le_bytes();
+        let r = run_in_litesvm_split_step(
+            &profile_bytes,
+            &proof_bytes,
+            &payload,
+            &[20, 14, lo, hi],
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        // Either Custom(99) (if last evals all matched constant poly) or Custom(4) at decommit_last_layer.
+        let expected_tail = if evals_last.iter().all(|&e| e == evals_last[0]) {
+            ERR_PROFILE_ONLY
+        } else {
+            4
+        };
+        assert_custom_error(&r, expected_tail, "log14 full-coset FriTailAndLast(11..13)");
+        assert!(
+            r.compute_units <= 1_200_000,
+            "log14 full-coset FriTailAndLast(11..13) exceeded 1.2M CU: {}",
+            r.compute_units
+        );
+        let (pb, pl, _, cnt) = parse_heap_stats(&r.logs).expect("missing heap log");
+        println!(
+            "  log14 {:<28} (L=3..2+last, 4/4+2/2 cosets):  tx_cu={:>10} peak_bump={:>7} peak_live={:>7} allocs={:>4} Custom({expected_tail})",
+            "FriTailAndLast(11..13)",
+            r.compute_units,
+            pb,
+            pl,
+            cnt
+        );
+    }
+}
