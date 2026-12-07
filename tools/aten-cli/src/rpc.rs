@@ -31,7 +31,8 @@ pub struct RpcAccount {
 #[derive(Clone, Debug, Default)]
 pub struct ConfirmedTx {
     pub signature: String,
-    pub fee: u64,
+    /// `None` when the RPC had no record of the transaction to read its fee from.
+    pub fee: Option<u64>,
     pub compute_units: Option<u64>,
     pub logs: Vec<String>,
 }
@@ -316,8 +317,9 @@ impl RpcClient {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if conf == "confirmed" || conf == "finalized" {
-                    let (logs, fee, compute_units) =
-                        self.fetch_tx_meta_with_retry(&sig).unwrap_or((Vec::new(), 5_000, None));
+                    let (logs, fee, compute_units) = self
+                        .fetch_tx_meta_with_retry(&sig)
+                        .map_or((Vec::new(), None, None), |(l, f, c)| (l, Some(f), c));
                     return Ok(ConfirmedTx {
                         signature: sig,
                         fee,

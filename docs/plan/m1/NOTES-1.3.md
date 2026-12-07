@@ -142,3 +142,21 @@ The old client did not count requests, so there is no measured before figure. Fr
 The three fixtures, same run, against run 47751639940 before the change: transactions and fees unchanged (43 and 225,000; 99 and 505,000; 181 and 915,000), wall time 8.32 to 7.83 s, 14.66 to 11.89 s, 22.21 to 16.21 s.
 
 Not tested on a validator: an interrupted upload finished by `resume` (the unit test and its mutant cover the chunk filter only), the expiry path that moves an unseen Write to a later window (no Write was lost in this run), and the public devnet RPC.
+
+## Review M: three client findings
+
+The reviewer found nothing against `aten-buffer` or the handlers. Three findings on the client, all about fees or recoverable rent. Each has a test in `tools/aten-cli/tests/upload_rpc.rs` that runs `aten-cli upload --keep` on 2,500 bytes (three Writes) against a fake RPC on a local `TcpListener`. The fake keeps the buffer with `aten_buffer::init`, `write` and `seal`, so a Write that lands really changes the bytes the client reads back. The tests were committed alone first (`61d16b3`), then the fixes.
+
+| # | Finding | Test | Fix |
+|---|---|---|---|
+| 1 | A fee lookup that keeps answering null after a confirmed Write exits through `?` before Seal, leaving rent in an Open buffer | `a_fee_lookup_that_finds_nothing_does_not_stop_the_upload`: `getTransaction` always null; the upload must seal and report 5 transactions, 5 with unknown fee, 0 lamports | `ConfirmedTx::fee` is `Option<u64>`; a missing record counts in `fee_unknown_txs` instead of failing (and instead of the old silent 5,000 in `send_and_confirm`). The Write fee is looked up once whatever the answer |
+| 2 | `buffer=` is printed only after every Write and Seal succeed | `the_buffer_address_is_printed_before_the_first_write`: every Write refused with Custom(110); stdout must still name the buffer InitBuffer created, and stderr the `resume` line | `upload_and_seal_buffer` prints `buffer=` and the `resume` command as soon as InitBuffer is confirmed; the later prints in `verify` and `upload` are gone |
+| 3 | A Write that landed but whose status left the node's cache reads as null after expiry and is sent again: a second fee, counted once | `writes_whose_status_was_lost_are_not_sent_again`: Writes land but their statuses read null and the blockhash has expired; each Write must be sent once, 3 with unknown fee, fees 10,000 (InitBuffer and Seal) | after expiry, signatures still unseen are checked against the buffer: a chunk whose bytes are there counts as landed with unknown fee, only the others are requeued. If the buffer cannot be read they are all requeued, as before |
+
+Failing before the fix: CI run on `61d16b3` (to be filled in from its log).
+
+Passing after the fix: CI run on the fix commit (to be filled in).
+
+Limit of fix 3: a chunk whose bytes were already in the buffer (for example a chunk of zeros) counts as landed even if its Write never did. That can only overcount transactions by those chunks, never leave wrong bytes in the buffer.
+
+`docs/CLIENT.md` now also says that Seal's priority fee is charged on 1,400,000 requested units: at 1,000,000 micro-lamports a unit, 1,400,000 lamports against 200,000 before.

@@ -86,6 +86,8 @@ fn native_preflight_verify(proof_bytes: &[u8], log_n_rows: u8) -> Result<Verdict
 pub struct RunMetrics {
     pub txs_sent: usize,
     pub total_fee_lamports: u64,
+    /// Transactions that landed but whose fee the RPC could not report: not in `total_fee_lamports`.
+    pub fee_unknown_txs: usize,
     pub rent_locked_lamports: u64,
     pub rent_returned_lamports: u64,
     pub max_step_cu: u64,
@@ -95,7 +97,10 @@ pub struct RunMetrics {
 impl RunMetrics {
     pub fn record_tx(&mut self, tx: &ConfirmedTx, step_index: Option<u16>) {
         self.txs_sent += 1;
-        self.total_fee_lamports = self.total_fee_lamports.saturating_add(tx.fee);
+        match tx.fee {
+            Some(fee) => self.total_fee_lamports = self.total_fee_lamports.saturating_add(fee),
+            None => self.fee_unknown_txs += 1,
+        }
         if let (Some(idx), Some(cu)) = (step_index, tx.compute_units)
             && cu > self.max_step_cu
         {
@@ -112,6 +117,7 @@ impl RunMetrics {
         println!("summary:");
         println!("  transactions_sent      = {}", self.txs_sent);
         println!("  total_fee_lamports     = {}", self.total_fee_lamports);
+        println!("  fee_unknown_txs        = {}", self.fee_unknown_txs);
         println!("  rent_locked_lamports   = {}", self.rent_locked_lamports);
         println!("  rent_returned_lamports = {}", self.rent_returned_lamports);
         println!("  wall_seconds           = {:.2}", elapsed_secs);
@@ -188,7 +194,8 @@ fn write_chunks_and_seal(
     metrics: &mut RunMetrics,
 ) -> Result<(), String> {
     let mut pending = chunks_to_write(proof_bytes, write_chunk_size(priority_micro_lamports), on_chain);
-    let mut write_fee: Option<u64> = None;
+    // Read once: `Some(None)` when the RPC had no record of the first confirmed Write.
+    let mut write_fee: Option<Option<u64>> = None;
     let mut empty_windows = 0;
     while !pending.is_empty() {
         let window: Vec<(u32, &[u8])> = pending.drain(..pending.len().min(WRITE_WINDOW)).collect();
@@ -239,10 +246,11 @@ fn write_chunks_and_seal(
             let want: Vec<&str> = open.iter().map(|&i| sigs[i].as_str()).collect();
             let Ok(statuses) = rpc.get_signature_statuses(&want) else { continue };
             let mut still_open = Vec::new();
+            let mut unseen = Vec::new();
             for (&i, st) in open.iter().zip(&statuses) {
                 if st.is_null() {
                     if expired {
-                        pending.push(window[i]);
+                        unseen.push(i);
                     } else {
                         still_open.push(i);
                     }
@@ -259,14 +267,26 @@ fn write_chunks_and_seal(
                     ));
                 } else if matches!(st.get("confirmationStatus").and_then(|v| v.as_str()), Some("confirmed" | "finalized")) {
                     // Every Write has the same signer and instructions, so the same fee: read it once.
-                    let fee = match write_fee {
-                        Some(f) => f,
-                        None => *write_fee.insert(rpc.fetch_tx_meta_with_retry(&sigs[i])?.1),
-                    };
+                    let fee = *write_fee.get_or_insert_with(|| rpc.fetch_tx_meta_with_retry(&sigs[i]).ok().map(|m| m.1));
                     metrics.record_tx(&ConfirmedTx { fee, ..ConfirmedTx::default() }, None);
                     confirmed += 1;
                 } else {
                     still_open.push(i);
+                }
+            }
+            if !unseen.is_empty() {
+                // A status can leave the node's cache before it is read, so ask the buffer which of these
+                // Writes landed. Their fee is unknown. If the buffer cannot be read, send them all again.
+                let body = rpc.get_account_info(buffer_addr).ok().flatten().map(|a| a.data);
+                for i in unseen {
+                    let (off, c) = window[i];
+                    let at = BUF_HEADER_LEN + off as usize;
+                    if body.as_ref().and_then(|b| b.get(at..at + c.len())) == Some(c) {
+                        metrics.record_tx(&ConfirmedTx::default(), None);
+                        confirmed += 1;
+                    } else {
+                        pending.push(window[i]);
+                    }
                 }
             }
             open = still_open;
@@ -322,6 +342,13 @@ pub fn upload_and_seal_buffer(
     .map_err(|e| format!("CreateAccount+InitBuffer failed: {}", e.format_human()))?;
     metrics.record_tx(&init_confirmed, None);
     metrics.rent_locked_lamports = metrics.rent_locked_lamports.saturating_add(buffer_rent);
+    // The buffer now holds rent: name it before the first Write, so a stopped upload can be finished.
+    println!("buffer={}", format_address(&buffer_addr));
+    eprintln!(
+        "info: if the upload stops, finish it with: aten-cli resume --url <rpc> --keypair <path> --program {} --buffer {} --proof <file> --log-n-rows <n>",
+        format_address(program_id),
+        format_address(&buffer_addr)
+    );
 
     write_chunks_and_seal(
         rpc,
@@ -760,7 +787,6 @@ fn cmd_verify(mut args: pico_args::Arguments) -> Result<(), String> {
         concurrency,
         &mut metrics,
     )?;
-    println!("buffer={}", format_address(&buffer_addr));
 
     let state_addr = create_and_begin_state(
         &rpc,
@@ -1125,7 +1151,6 @@ fn cmd_upload(mut args: pico_args::Arguments) -> Result<(), String> {
         concurrency,
         &mut metrics,
     )?;
-    println!("buffer={}", format_address(&buffer_addr));
     let acc = rpc
         .get_account_info(&buffer_addr)?
         .ok_or_else(|| format!("buffer {} not found after Seal", format_address(&buffer_addr)))?;

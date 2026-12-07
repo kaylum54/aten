@@ -38,9 +38,11 @@ Options:
 
 ## How the upload is sent
 
-`Write` chunks go out in windows of 128. Each window uses one blockhash (one `getLatestBlockhash`), sends its 128 transactions, then reads their statuses with one `getSignatureStatuses` request a second until each is `confirmed`. The RPC node resends each transaction until its blockhash expires. A chunk the cluster has still not seen once the blockhash has expired goes into a later window; writing the same bytes twice leaves the buffer unchanged. A chunk refused at preflight or failed on chain stops the upload with its error code. The fee of one `Write` is read once with `getTransaction` and counted for every confirmed `Write`, since all of them have the same signer and instructions.
+`Write` chunks go out in windows of 128. Each window uses one blockhash (one `getLatestBlockhash`), sends its 128 transactions, then reads their statuses with one `getSignatureStatuses` request a second until each is `confirmed`. The RPC node resends each transaction until its blockhash expires. Once the blockhash has expired, a status the node no longer reports may belong to a `Write` that landed and dropped out of its cache, so the client reads the buffer: a chunk whose bytes are already there counts as landed, and only the others go into a later window. Writing the same bytes twice leaves the buffer unchanged. A chunk refused at preflight or failed on chain stops the upload with its error code. The fee of one `Write` is read once with `getTransaction` and counted for every confirmed `Write`, since all of them have the same signer and instructions.
 
-At the end every command prints `rpc_requests`, the number of HTTP requests it made, and one `rpc.<method>` line per method. A request repeated after a 429 answer counts again.
+As soon as `InitBuffer` lands, the client prints `buffer=<address>` and, on stderr, the `resume` command that finishes the upload, so the address of a funded buffer is known even if the run stops before `Seal`.
+
+At the end every command prints `total_fee_lamports` and `fee_unknown_txs`: the number of transactions that landed but whose fee the RPC could not report (no `getTransaction` record, or a `Write` found in the buffer rather than by its status). Those fees are not in `total_fee_lamports`. It also prints `rpc_requests`, the number of HTTP requests it made, and one `rpc.<method>` line per method. A request repeated after a 429 answer counts again.
 
 `InitBuffer` and `Seal` each request `1,400,000` CU: at a megabyte they need about `426,000` and `567,000`.
 
@@ -114,4 +116,4 @@ These figures predate step 1.3 (the windowed `Write` sender); the megabyte uploa
 | `wide_fib_cairo_defaults` (`log 10`) | 72,220 | 71 | 23 | 99 | 505,000 | 555,282,720 | 14.66 | 1,006,081 |
 | `wide_fib_cairo_log14` (`log 14`) | 147,516 | 145 | 31 | 181 | 915,000 | 1,079,454,240 | 22.21 | 1,005,117 |
 
-Every step transaction requests `1,400,000` CU and a `256 KiB` heap frame. Rent locked in the buffer and state accounts is returned in full when closed (default behavior without `--keep`).
+Every step transaction requests `1,400,000` CU and a `256 KiB` heap frame. Since step 1.3 `Seal` also requests `1,400,000` CU, like `InitBuffer`. With `--priority-micro-lamports` set, the priority fee is charged on the requested units whatever the transaction uses: at `1,000,000` micro-lamports a unit, `Seal` pays `1,400,000` lamports of priority fee, against `200,000` before step 1.3. Rent locked in the buffer and state accounts is returned in full when closed (default behavior without `--keep`).
