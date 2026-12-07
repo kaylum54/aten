@@ -79,6 +79,9 @@ solana --url "$RPC" --keypair "$KP1" program deploy \
   --output json >"$DEPLOY_JSON"
 PROG_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["programId"])' "$DEPLOY_JSON")"
 echo "Deployed aten.so at program id: $PROG_ID"
+# A program deployed in slot N is callable from slot N+1; before that every call fails with UnsupportedProgramId.
+SLOT0="$(solana --url "$RPC" slot --commitment confirmed)"
+until [ "$(solana --url "$RPC" slot --commitment confirmed)" -gt "$((SLOT0 + 1))" ]; do sleep 0.2; done
 
 # Helper: extract key=value or key = value field from aten-cli output.
 extract_field() {
