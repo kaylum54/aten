@@ -38,6 +38,15 @@ vm_compile() {
   echo "== distinct error lines"
   grep -E "^error(\[E[0-9]+\])?:" "$OUT_DIR/vm_build.log" | sort | uniq -c | sort -rn | head -60 || true
   figure vm_build.failed_crates "$(grep -cE "could not compile" "$OUT_DIR/vm_build.log" || true)"
+  # Run 47760481471 failed in cairo-air with no `error:` line, so print what else can end rustc:
+  # LLVM fatal errors, panics, stack overflows, signals, and the exit reason at the end of
+  # cargo's (very long) "process didn't exit successfully" line.
+  echo "== other failure lines"
+  grep -nE "LLVM ERROR|panicked|overflowed|SIGSEGV|SIGABRT|SIGKILL|memory allocation|Caused by|^error" "$OUT_DIR/vm_build.log" | cut -c1-300 | head -40 || true
+  echo "== rustc exit reasons"
+  grep -oE "\((exit status|signal): [^)]*\)" "$OUT_DIR/vm_build.log" | sort | uniq -c || true
+  echo "== the 40 lines before the first failure"
+  grep -m1 -B40 "could not compile" "$OUT_DIR/vm_build.log" | cut -c1-300 || true
 
   echo "SBF rustc: $("$HOME/.cache/solana/$SBF_TOOLS/platform-tools/rust/bin/rustc" --version 2>&1)"
   local so="$dir/target/deploy/m1_vm_program.so"

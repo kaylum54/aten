@@ -33,4 +33,8 @@ SBF rustc `1.95.0-dev (ae660768a 2026-08-17)` from platform-tools v1.57. One cra
 
 Patch 1, `spikes/m1-vm/patches/cairo-air-sbf.patch` (cairo-air only, cfg lines, 18 added and 6 removed): on `target_os = "solana"`, `clap`, `bzip2` and `sonic-rs` are not dependencies; the `ValueEnum` derive is skipped; the `json` helper uses `serde_json`; and the four proof-file functions (`binary_serialize_to_file`, `binary_deserialize_from_file`, `serialize_proof_to_file`, `deserialize_proof_from_file`) are not compiled. Nothing the verifier calls is touched. `verifier.rs` keeps `serde_json` (it pretty-prints relation uses for a log line and a panic message). The workflow applies it to a fresh clone in `spikes/m1-vm/upstream`, and `program/Cargo.toml` points `cairo-air` and `stwo` there with `[patch]`. `git apply --check` passes against the pinned commit (checked locally, no build).
 
+### Run 47760481471 (`f5bd7f4`): `cairo-air` fails with no diagnostic
+
+With patch 1, `is_terminal_polyfill` is gone and every crate below `cairo-air` compiles. `cairo-air` itself fails after the build has run `4:04.89` (peak 926,992 KB, so not memory): cargo reports `could not compile cairo-air (lib); 10 warnings emitted` and `process didn't exit successfully`, but the log has no `error:` line from rustc. UNVERIFIED cause: an LLVM fatal error in the SBF backend (printed as `LLVM ERROR`, exit status 1), a rustc crash, or a stack overflow would each look like this. The next run prints those lines and rustc's exit reason; no patch is guessed until it is known.
+
 Figures: pending.
