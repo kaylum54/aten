@@ -683,7 +683,7 @@ fn vm_verify_bound_fixtures_and_measure_heap_and_cu() {
             .expect("native verify_syscall must accept valid bound fixture");
         assert_eq!(native_verdict, verify(&proof_bytes, &stmt).unwrap());
 
-        let capped = run_in_litesvm(&aten_bytes, &proof_bytes, &[log_n], 1_400_000, MAX_SOLANA_HEAP);
+        let capped = run_in_litesvm(&aten_bytes, &proof_bytes, &[0, log_n], 1_400_000, MAX_SOLANA_HEAP);
         println!(
             "[{label} ({} B), 1.4M CU, 256 KiB] ok={} cu={} err={:?}",
             proof_bytes.len(),
@@ -695,7 +695,7 @@ fn vm_verify_bound_fixtures_and_measure_heap_and_cu() {
         let valid = run_in_litesvm(
             &aten_bytes,
             &proof_bytes,
-            &[log_n],
+            &[0, log_n],
             SUFFICIENT_CU_BUDGET,
             MAX_SOLANA_HEAP,
         );
@@ -1088,7 +1088,7 @@ fn vm_rejects_every_rule_with_exact_error_code() {
     let pass = run_in_litesvm(
         &aten_bytes,
         &valid_log5,
-        &[5],
+        &[0, 5],
         SUFFICIENT_CU_BUDGET,
         MAX_SOLANA_HEAP,
     );
@@ -1145,7 +1145,7 @@ fn vm_rejects_every_rule_with_exact_error_code() {
         let ix = Instruction {
             program_id,
             accounts: vec![AccountMeta::new_readonly(proof_account, false)],
-            data: vec![*log_n],
+            data: vec![0, *log_n],
         };
         let tx = Transaction::new(
             &[&payer],
@@ -1188,7 +1188,7 @@ fn vm_rejects_every_rule_with_exact_error_code() {
     let pass10 = run_in_litesvm(
         &aten_bytes,
         &valid_log10,
-        &[10],
+        &[0, 10],
         SUFFICIENT_CU_BUDGET,
         MAX_SOLANA_HEAP,
     );
@@ -1201,7 +1201,7 @@ fn vm_rejects_every_rule_with_exact_error_code() {
     let r10 = run_in_litesvm(
         &aten_bytes,
         &mut10_merkle,
-        &[10],
+        &[0, 10],
         SUFFICIENT_CU_BUDGET,
         MAX_SOLANA_HEAP,
     );
@@ -1296,7 +1296,7 @@ fn native_and_vm_agree_on_220_mutants() {
         let ix = Instruction {
             program_id,
             accounts: vec![AccountMeta::new_readonly(proof_account, false)],
-            data: vec![5u8],
+            data: vec![0u8, 5],
         };
         let tx = Transaction::new(
             &[&payer],
@@ -1345,7 +1345,7 @@ fn vm_rejects_too_small_heap_frame() {
         let r = run_in_litesvm(
             &aten_bytes,
             &log5_proof,
-            &[5],
+            &[0, 5],
             SUFFICIENT_CU_BUDGET,
             kib * 1024,
         );
@@ -1380,7 +1380,7 @@ fn vm_rejects_too_small_heap_frame() {
         let r = run_in_litesvm(
             &aten_bytes,
             &log10_proof,
-            &[10],
+            &[0, 10],
             SUFFICIENT_CU_BUDGET,
             kib * 1024,
         );
@@ -1421,7 +1421,7 @@ fn vm_rejects_too_small_heap_frame() {
     let r_astra = run_in_litesvm(
         &aten_bytes,
         &astra_12000,
-        &[5],
+        &[0, 5],
         SUFFICIENT_CU_BUDGET,
         log5_ok * 1024,
     );
@@ -1510,7 +1510,7 @@ fn vm_enforces_decode_alloc_budget_for_astra_and_at_budget_proofs() {
     let vm_astra = run_in_litesvm(
         &aten_bytes,
         &astra_bytes,
-        &[10],
+        &[0, 10],
         SUFFICIENT_CU_BUDGET,
         MAX_SOLANA_HEAP,
     );
@@ -1558,7 +1558,7 @@ fn vm_enforces_decode_alloc_budget_for_astra_and_at_budget_proofs() {
     let vm_near_a = run_in_litesvm(
         &aten_bytes,
         &near_a_bytes,
-        &[10],
+        &[0, 10],
         SUFFICIENT_CU_BUDGET,
         MAX_SOLANA_HEAP,
     );
@@ -1629,7 +1629,7 @@ fn vm_enforces_decode_alloc_budget_for_astra_and_at_budget_proofs() {
     let vm_near_d = run_in_litesvm(
         &aten_bytes,
         &near_d_bytes,
-        &[10],
+        &[0, 10],
         SUFFICIENT_CU_BUDGET,
         MAX_SOLANA_HEAP,
     );

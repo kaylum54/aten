@@ -6,6 +6,7 @@ members = [
     "programs/aten-profile",
 ]
 exclude = [
+    "crates/aten-buffer",
     "crates/foldhash-patch",
     "tools/gen-fixture",
     "tests/vm-tests",
