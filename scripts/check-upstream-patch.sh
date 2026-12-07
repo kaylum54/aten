@@ -5,12 +5,14 @@
 set -euo pipefail
 
 PINNED_COMMIT="303c0167b2cfaab57d1e4eb9e22bb76b605a6e28"
+EXPECTED_PATCH_SHA256="c89c4c1e35739f451b2bf3de6ce1a4f235ef2258d49119e5f544659721c5c05d"
 UPSTREAM_REPO="${UPSTREAM_PROVING_REPO:-https://github.com/starkware-libs/proving}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 VENDOR_DIR="${ATEN_VENDOR_DIR:-$REPO_ROOT/vendor/stwo}"
 PATCH_FILE="${ATEN_PATCH_FILE:-$REPO_ROOT/patches/stwo-visibility.patch}"
+PATCHES_DOC="${ATEN_PATCHES_DOC:-$REPO_ROOT/docs/UPSTREAM-PATCHES.md}"
 
 if [ ! -d "$VENDOR_DIR" ]; then
   echo "ERROR: vendored stwo directory not found: $VENDOR_DIR" >&2
@@ -18,6 +20,35 @@ if [ ! -d "$VENDOR_DIR" ]; then
 fi
 if [ ! -f "$PATCH_FILE" ]; then
   echo "ERROR: patch file not found: $PATCH_FILE" >&2
+  exit 1
+fi
+if [ ! -f "$PATCHES_DOC" ]; then
+  echo "ERROR: upstream patches doc not found: $PATCHES_DOC" >&2
+  exit 1
+fi
+
+ACTUAL_PATCH_SHA256="$(sha256sum "$PATCH_FILE" | awk '{print $1}')"
+if [ "$ACTUAL_PATCH_SHA256" != "$EXPECTED_PATCH_SHA256" ]; then
+  echo "ERROR: patch SHA-256 mismatch for $PATCH_FILE" >&2
+  echo "  expected: $EXPECTED_PATCH_SHA256" >&2
+  echo "  actual:   $ACTUAL_PATCH_SHA256" >&2
+  exit 1
+fi
+
+DOC_PATCH_SHA256="$(python3 - "$PATCHES_DOC" <<'PYDOC'
+import re, sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+matches = re.findall(r"Patch SHA-256 \(`patches/stwo-visibility\.patch`\): `([0-9a-f]{64})`", text)
+if len(matches) != 1:
+    raise SystemExit(f"ERROR: expected exactly one Patch SHA-256 entry in {sys.argv[1]}, found {len(matches)}")
+print(matches[0])
+PYDOC
+)"
+if [ "$DOC_PATCH_SHA256" != "$EXPECTED_PATCH_SHA256" ]; then
+  echo "ERROR: docs/UPSTREAM-PATCHES.md Patch SHA-256 disagrees with scripts/check-upstream-patch.sh" >&2
+  echo "  script: $EXPECTED_PATCH_SHA256" >&2
+  echo "  doc:    $DOC_PATCH_SHA256" >&2
   exit 1
 fi
 
@@ -65,9 +96,15 @@ patch_path = Path(sys.argv[4])
 
 
 def list_files(root: Path) -> set[str]:
+    if root.is_symlink():
+        raise SystemExit(f"ERROR: unexpected root symlink: {root}")
     out = set()
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames.sort()
+        for dn in dirnames:
+            dp = Path(dirpath) / dn
+            if dp.is_symlink():
+                raise SystemExit(f"ERROR: unexpected directory symlink in {root}: {dp}")
         for fn in filenames:
             p = Path(dirpath) / fn
             if p.is_symlink():

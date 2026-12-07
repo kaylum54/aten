@@ -22,6 +22,7 @@ cargo-build-sbf \
   --sbf-out-dir target/deploy
 
 ls -la target/deploy/aten.so target/deploy/aten_profile.so
+sha256sum target/deploy/aten.so target/deploy/aten_profile.so
 readelf -S -W target/deploy/aten.so
 readelf -S -W target/deploy/aten_profile.so
 

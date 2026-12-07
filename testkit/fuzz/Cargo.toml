@@ -32,3 +32,6 @@ members = ["."]
 # Same arithmetic as testkit's release profile and the program: an overflow panics.
 [profile.release]
 overflow-checks = true
+
+[patch."https://github.com/starkware-libs/proving"]
+stwo = { path = "../../vendor/stwo" }

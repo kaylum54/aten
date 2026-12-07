@@ -26,8 +26,9 @@ pub const WIDE_FIB_AIR_NAME: &[u8] = b"wide_fibonacci";
 pub const FIB_SEQUENCE_LENGTH: usize = 100;
 pub const WIDE_FIB_MIN_LOG_N_ROWS: u32 = 4;
 /// Largest `log_n_rows` accepted by `WideFibonacciStatement::new` (DECISIONS.md D7).
-/// With 70 queries, `log_n_rows = 14` is the largest statement whose valid proofs fit
-/// under `MAX_DECODE_ALLOC_BYTES` (147,456 B) in the one-transaction path.
+/// 14 is the largest size the split path is measured for; the one-transaction path
+/// takes every proof measured so far up to 13 and only some at 14 (decoded size depends
+/// on query positions relative to `MAX_DECODE_ALLOC_BYTES`).
 pub const WIDE_FIB_MAX_LOG_N_ROWS: u32 = 14;
 
 /// Exact structural shape of a `StarkProof` fixed by a statement and security configuration.

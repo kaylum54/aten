@@ -5,7 +5,8 @@
 Pinned commit: `303c0167b2cfaab57d1e4eb9e22bb76b605a6e28` (workspace version `2.4.0`).
 
 - `stwo-constraint-framework`: **none (0 lines changed)**, consumed directly from Git at the pinned commit.
-- `stwo`: vendored copy at `vendor/stwo/`, wired via `[patch."https://github.com/starkware-libs/proving"]` in root `Cargo.toml`, `tests/vm-tests/Cargo.toml`, and `tools/gen-fixture/Cargo.toml` so `stwo-constraint-framework` and all workspace crates resolve to the same copy. The full diff is recorded in `patches/stwo-visibility.patch` and enforced in CI by `scripts/check-upstream-patch.sh` (DECISIONS.md D6).
+- `stwo`: vendored copy at `vendor/stwo/`, wired via `[patch."https://github.com/starkware-libs/proving"]` in root `Cargo.toml`, `tests/vm-tests/Cargo.toml`, `tools/gen-fixture/Cargo.toml`, `testkit/Cargo.toml`, and `testkit/fuzz/Cargo.toml` so `stwo-constraint-framework` and all workspace crates resolve to the same copy. The full diff is recorded in `patches/stwo-visibility.patch` and enforced in CI by `scripts/check-upstream-patch.sh` (DECISIONS.md D6).
+- Patch SHA-256 (`patches/stwo-visibility.patch`): `c89c4c1e35739f451b2bf3de6ce1a4f235ef2258d49119e5f544659721c5c05d`
 
 ### Reason
 
