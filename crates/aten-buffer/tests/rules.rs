@@ -63,19 +63,13 @@ fn init_rejects_nonzero_account() {
         d[at] = 1;
         rejects(&mut d, NotZeroed, |d| init(d, &A, 10));
     }
-    // The word scan: the first byte, the second word, the last whole word and the tail.
-    // 82 bytes: ten 8-byte words, then 2 tail bytes, when the vector is 8-aligned.
-    for at in [0, 8, 79, 80] {
-        let mut d = account(4);
+    // The word scan: the first byte, the second word, the last whole word and the remainder.
+    // 82 bytes: ten 8-byte words and a 2-byte remainder; 88 bytes: eleven words, no remainder.
+    for (total_len, at) in [(4, 0), (4, 8), (4, 79), (4, 80), (4, 81), (10, 0), (10, 8), (10, 87)] {
+        let mut d = account(total_len);
         d[at] = 1;
-        rejects(&mut d, NotZeroed, |d| init(d, &A, 4));
+        rejects(&mut d, NotZeroed, |d| init(d, &A, total_len));
     }
-    // An account starting one byte past an aligned address: the 7 bytes before the first word.
-    let mut storage = vec![0u8; HEADER_LEN + 4 + 1];
-    storage[3] = 1;
-    rejects(&mut storage[1..], NotZeroed, |d| init(d, &A, 4));
-    storage[3] = 0;
-    assert_eq!(init(&mut storage[1..], &A, 4), Ok(()));
 }
 
 #[test]

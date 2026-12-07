@@ -29,13 +29,12 @@ MUTANTS=(
   "157|s/HEADER_LEN\.\./HEADER_LEN + 1../"
   "162|d"
   "164|$NORET"
-  # all_zero (step 1.3): the first byte, a word, the last whole word, the head and the tail skipped
-  "173|s/data.align_to/data[1..].align_to/"
-  "174|s/head.iter().all(|&b| b == 0)/true/"
-  "175|s/words.iter().fold/words.iter().skip(1).fold/"
-  "175|s/words.iter().fold/words.iter().step_by(2).fold/"
-  "175|s/words.iter().fold/words[..words.len().saturating_sub(1)].iter().fold/"
-  "176|s/tail.iter().all(|&b| b == 0)/true/"
+  # all_zero (step 1.3): the first byte, a word, every other word, the last whole word, the remainder skipped
+  "172|s/data.chunks_exact(8)/data[1..].chunks_exact(8)/"
+  "174|s/words.fold/words.skip(1).fold/"
+  "174|s/words.fold/words.step_by(2).fold/"
+  "174|s/words.fold/words.rev().skip(1).fold/"
+  "175|s/rest.iter().all(|&b| b == 0)/true/"
 )
 
 cargo test --release >/dev/null 2>&1 || { echo "baseline tests fail"; exit 1; }

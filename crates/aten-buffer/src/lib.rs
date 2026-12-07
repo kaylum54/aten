@@ -166,12 +166,11 @@ pub fn can_close(data: &[u8], signer: &[u8; 32]) -> Result<(), BufferError> {
     Ok(())
 }
 
-/// Whether every byte is zero: the bytes before the first aligned machine word one by one, then
-/// the words, then the bytes after the last whole word. A byte loop cost 5 CU a byte on SBF.
+/// Whether every byte is zero: 8-byte words, then the bytes after the last whole word.
+/// A byte loop cost 5 CU a byte on SBF.
 fn all_zero(data: &[u8]) -> bool {
-    // SAFETY: every bit pattern is a valid u64, and `align_to` only yields whole aligned words.
-    let (head, words, tail) = unsafe { data.align_to::<u64>() };
-    head.iter().all(|&b| b == 0)
-        && words.iter().fold(0, |acc, &w| acc | w) == 0
-        && tail.iter().all(|&b| b == 0)
+    let words = data.chunks_exact(8);
+    let rest = words.remainder();
+    words.fold(0, |acc, w| acc | u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]])) == 0
+        && rest.iter().all(|&b| b == 0)
 }
