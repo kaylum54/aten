@@ -130,7 +130,15 @@ fn verify_raw(accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     };
     let proof_bytes = proof_account.try_borrow_data()?;
     let verdict = verify(&proof_bytes, log_n_rows)?;
-    log_verdict(&verdict);
+    let mut h_buf = [0u8; 64];
+    let mut s_buf = [0u8; 64];
+    let mut c_buf = [0u8; 64];
+    msg!(
+        "aten raw verdict: proof_hash={} statement_id={} config_id={}",
+        format_hex32(verdict.proof_hash(), &mut h_buf),
+        format_hex32(verdict.statement_id(), &mut s_buf),
+        format_hex32(verdict.config_id(), &mut c_buf),
+    );
     Ok(())
 }
 
@@ -210,7 +218,17 @@ fn verify_sealed(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> 
         msg!("aten: verdict proof hash differs from the sealed hash");
         return Err(custom(ERR_HASH_MISMATCH));
     }
-    log_verdict(&verdict);
+    let mut b_buf = [0u8; 64];
+    let mut h_buf = [0u8; 64];
+    let mut s_buf = [0u8; 64];
+    let mut c_buf = [0u8; 64];
+    msg!(
+        "aten sealed verdict: buffer={} proof_hash={} statement_id={} config_id={}",
+        format_hex32(buffer.key.as_array(), &mut b_buf),
+        format_hex32(verdict.proof_hash(), &mut h_buf),
+        format_hex32(verdict.statement_id(), &mut s_buf),
+        format_hex32(verdict.config_id(), &mut c_buf),
+    );
     Ok(())
 }
 
@@ -236,16 +254,4 @@ fn verify(proof_bytes: &[u8], log_n_rows: u8) -> Result<Verdict, ProgramError> {
         msg!("aten verification error ({}): {}", err.error_code(), err);
         custom(err.error_code())
     })
-}
-
-fn log_verdict(verdict: &Verdict) {
-    let mut h_buf = [0u8; 64];
-    let mut s_buf = [0u8; 64];
-    let mut c_buf = [0u8; 64];
-    msg!(
-        "aten verdict: proof_hash={} statement_id={} config_id={}",
-        format_hex32(verdict.proof_hash(), &mut h_buf),
-        format_hex32(verdict.statement_id(), &mut s_buf),
-        format_hex32(verdict.config_id(), &mut c_buf),
-    );
 }

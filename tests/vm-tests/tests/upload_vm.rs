@@ -5,7 +5,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use aten_buffer::{HASH_AT, HEADER_LEN, MAX_PROOF_LEN};
+use aten_buffer::{HASH_AT, HEADER_LEN, MAX_PROOF_LEN, STATE_AT, VERSION_AT};
 use aten_verifier::{Verdict, WideFibonacciStatement, proof_hash, verify, verify_syscall};
 use litesvm::LiteSVM;
 use solana_account::Account;
@@ -28,6 +28,10 @@ const LOG10_LEN: usize = 72_220;
 // NOTES-0.2.md: VerifyRaw on cairo-log5 takes 4,821,798 transaction CU inside a 128 KiB heap frame.
 const VERIFY_CU: u64 = 5_000_000;
 const VERIFY_HEAP: u32 = 128 * 1024;
+// NOTES-0.2.md: VerifyRaw on cairo-defaults (log 10) takes 11,511,608 program CU inside 192 KiB.
+const DEFAULTS: &str = "wide_fib_cairo_defaults.bincode";
+const VERIFY_DEFAULTS_CU: u64 = 13_000_000;
+const MAX_HEAP: u32 = 256 * 1024;
 const SYSTEM: Address = Address::new_from_array([0; 32]);
 
 // Instruction tags.
@@ -40,11 +44,16 @@ const VERIFY_SEALED: u8 = 5;
 
 // Error codes the program must return, written out here as the specification.
 const NOT_ZEROED: u32 = 100;
+const BAD_TOTAL_LEN: u32 = 101;
+const BAD_LENGTH: u32 = 102;
 const BAD_TAG: u32 = 103;
+const BAD_VERSION: u32 = 104;
+const BAD_STATE: u32 = 105;
 const NOT_OPEN: u32 = 106;
 const NOT_SEALED: u32 = 107;
 const WRONG_SIGNER: u32 = 108;
 const EMPTY_CHUNK: u32 = 109;
+const OUT_OF_BOUNDS: u32 = 110;
 const NOT_OWNED: u32 = 200;
 const MISSING_SIGNER: u32 = 201;
 const BAD_RECIPIENT: u32 = 202;
@@ -92,14 +101,20 @@ fn expect_ok(out: &Out, ctx: &str) {
     assert!(out.ok, "{ctx}: expected success, got {:?}\n{}", out.err, out.logs.join("\n"));
 }
 
-fn assert_logged_verdict(logs: &[String], expected: &Verdict, ctx: &str) {
-    let needle = format!(
-        "Program log: aten verdict: proof_hash={} statement_id={} config_id={}",
+/// The verdict line of VerifySealed (`Some(buffer)`) or VerifyRaw (`None`), and none of the other kind.
+fn assert_logged_verdict(logs: &[String], buffer: Option<&Address>, expected: &Verdict, ctx: &str) {
+    let ids = format!(
+        "proof_hash={} statement_id={} config_id={}",
         hex32(expected.proof_hash()),
         hex32(expected.statement_id()),
         hex32(expected.config_id()),
     );
+    let (needle, other) = match buffer {
+        Some(b) => (format!("Program log: aten sealed verdict: buffer={} {ids}", hex32(b.as_array())), "aten raw verdict"),
+        None => (format!("Program log: aten raw verdict: {ids}"), "aten sealed verdict"),
+    };
     assert!(logs.iter().any(|l| l == &needle), "{ctx}: no `{needle}` in\n{}", logs.join("\n"));
+    assert!(!logs.iter().any(|l| l.contains(other)), "{ctx}: an `{other}` line in\n{}", logs.join("\n"));
 }
 
 /// Compute units the program itself consumed, from its `consumed N of M` log line.
@@ -147,9 +162,13 @@ impl Env {
 
     /// The budget NOTES-0.2.md measured for verifying cairo-log5 in one instruction.
     fn verifying() -> Self {
+        Self::budget(VERIFY_CU, VERIFY_HEAP)
+    }
+
+    fn budget(compute_unit_limit: u64, heap_size: u32) -> Self {
         let mut budget = ComputeBudget::new_with_defaults(false);
-        budget.compute_unit_limit = VERIFY_CU;
-        budget.heap_size = VERIFY_HEAP;
+        budget.compute_unit_limit = compute_unit_limit;
+        budget.heap_size = heap_size;
         Self::with(LiteSVM::new().with_compute_budget(budget))
     }
 
@@ -344,7 +363,7 @@ fn upload_seal_verify_close_cairo_log5() {
 
     let out = env.send(&[env.verify_ix(&b, 5)], &[]);
     expect_ok(&out, "VerifySealed");
-    assert_logged_verdict(&out.logs, &native, "VerifySealed");
+    assert_logged_verdict(&out.logs, Some(&b), &native, "VerifySealed");
     println!(
         "upload path: {} writes of {chunk} bytes, VerifySealed tx CU = {} (limit {VERIFY_CU}, heap {} KiB)",
         writes.len(),
@@ -702,6 +721,192 @@ fn wrong_account_count_is_refused_for_every_tag() {
     // The same accounts without the extra one are accepted, so the count is what was refused.
     assert!(env.data(&buffer.pubkey()).iter().all(|&b| b == 0));
     expect_ok(&env.send(&[env.init_ix(&buffer.pubkey(), &a, 16)], &[&buffer, &authority]), "InitBuffer");
+}
+
+#[test]
+fn verify_raw_with_empty_data_uses_the_default_size() {
+    let proof = load_fixture(DEFAULTS);
+    let native = verify(&proof, &WideFibonacciStatement::new(10).unwrap()).expect("native verify accepts log 10");
+    let mut env = Env::budget(VERIFY_DEFAULTS_CU, MAX_HEAP);
+    let raw = Address::new_unique();
+    env.put(raw, env.program, proof);
+    for data in [vec![], vec![VERIFY_RAW]] {
+        let ctx = format!("VerifyRaw {data:?}");
+        let ix = env.ix(data, vec![AccountMeta::new_readonly(raw, false)]);
+        let out = env.send(&[ix], &[]);
+        expect_ok(&out, &ctx);
+        assert_logged_verdict(&out.logs, None, &native, &ctx);
+    }
+}
+
+/// System `Transfer` of `lamports` from the payer.
+fn transfer_ix(env: &Env, to: &Address, lamports: u64) -> Instruction {
+    let mut data = 2u32.to_le_bytes().to_vec();
+    data.extend(lamports.to_le_bytes());
+    let accounts = vec![AccountMeta::new(env.payer.pubkey(), true), AccountMeta::new(*to, false)];
+    Instruction { program_id: SYSTEM, accounts, data }
+}
+
+#[test]
+fn close_zeroes_every_byte_even_when_the_account_is_funded_again() {
+    let mut env = Env::new();
+    let authority = Keypair::new();
+    let a = authority.pubkey();
+    let buffer = env.open_buffer(&authority, 16);
+    expect_ok(&env.send(&[env.write_ix(&buffer, &a, 0, &[0xff; 16])], &[&authority]), "write");
+    expect_ok(&env.seal(&buffer, &authority), "seal");
+    let len = env.data(&buffer).len();
+    let rent = env.svm.minimum_balance_for_rent_exemption(len);
+    let recipient = Address::new_unique();
+    let ixs = [env.close_ix(&buffer, &a, &recipient), transfer_ix(&env, &buffer, rent)];
+    expect_ok(&env.send(&ixs, &[&authority]), "close, then fund the address again");
+    let account = env.svm.get_account(&buffer).expect("funded again, the account survives");
+    assert_eq!(account.owner, env.program);
+    assert_eq!(account.data.len(), len);
+    assert!(account.data.iter().all(|&b| b == 0), "a byte survived the close: {:?}", account.data);
+}
+
+#[test]
+fn close_refuses_a_recipient_balance_that_would_overflow() {
+    let mut env = Env::new();
+    let authority = Keypair::new();
+    let buffer = env.open_buffer(&authority, 16);
+    let held = env.lamports(&buffer);
+    let recipient = Address::new_unique();
+    let near_max = u64::MAX - held + 1;
+    let account = Account { lamports: near_max, data: vec![], owner: SYSTEM, executable: false, rent_epoch: 0 };
+    env.svm.set_account(recipient, account).unwrap();
+    let before = env.data(&buffer);
+    let out = env.send(&[env.close_ix(&buffer, &authority.pubkey(), &recipient)], &[&authority]);
+    match &out.err {
+        Some(TransactionError::InstructionError(0, InstructionError::ArithmeticOverflow)) => {}
+        other => panic!("expected ArithmeticOverflow, got {other:?}\n{}", out.logs.join("\n")),
+    }
+    assert_eq!(env.lamports(&recipient), near_max);
+    assert_eq!(env.lamports(&buffer), held);
+    assert_eq!(env.data(&buffer), before);
+}
+
+// Exact codes for the BufferError mappings no other test reaches.
+
+#[test]
+fn total_len_zero_or_above_the_maximum_is_101() {
+    let mut env = Env::new();
+    let authority = Keypair::new();
+    let a = authority.pubkey();
+    for (total_len, space) in [(0, 0), (MAX_PROOF_LEN + 1, 16)] {
+        let buffer = created_not_initialised(&mut env, space);
+        let out = env.send(&[env.init_ix(&buffer.pubkey(), &a, total_len)], &[&buffer, &authority]);
+        expect(&out, BAD_TOTAL_LEN, &format!("InitBuffer total_len {total_len}"));
+    }
+}
+
+#[test]
+fn account_length_disagreeing_with_total_len_is_102() {
+    let mut env = Env::new();
+    let authority = Keypair::new();
+    let a = authority.pubkey();
+    let buffer = created_not_initialised(&mut env, 16);
+    let out = env.send(&[env.init_ix(&buffer.pubkey(), &a, 17)], &[&buffer, &authority]);
+    expect(&out, BAD_LENGTH, "InitBuffer total_len 17 on a 16-byte proof region");
+    // A header no instruction writes: total_len 16 in an account one byte longer.
+    let mut data = open_bytes(&a, 16);
+    data.push(0);
+    let forged = Address::new_unique();
+    env.put(forged, env.program, data);
+    expect(&env.send(&[env.write_ix(&forged, &a, 0, &[1])], &[&authority]), BAD_LENGTH, "Write on a resized account");
+}
+
+#[test]
+fn unknown_version_is_104() {
+    let mut env = Env::new();
+    let authority = Keypair::new();
+    let a = authority.pubkey();
+    let mut data = open_bytes(&a, 16);
+    data[VERSION_AT] = 2;
+    let forged = Address::new_unique();
+    env.put(forged, env.program, data);
+    expect(&env.send(&[env.write_ix(&forged, &a, 0, &[1])], &[&authority]), BAD_VERSION, "Write on version 2");
+}
+
+#[test]
+fn unknown_state_byte_is_105() {
+    let mut env = Env::new();
+    let authority = Keypair::new();
+    let a = authority.pubkey();
+    for state in [0u8, 3] {
+        let mut data = open_bytes(&a, 16);
+        data[STATE_AT] = state;
+        let forged = Address::new_unique();
+        env.put(forged, env.program, data);
+        let out = env.send(&[env.write_ix(&forged, &a, 0, &[1])], &[&authority]);
+        expect(&out, BAD_STATE, &format!("Write on state {state}"));
+        expect(&env.send(&[env.verify_ix(&forged, 5)], &[]), BAD_STATE, &format!("VerifySealed on state {state}"));
+    }
+}
+
+#[test]
+fn write_past_the_end_or_overflowing_is_110() {
+    let mut env = Env::new();
+    let authority = Keypair::new();
+    let a = authority.pubkey();
+    let open = env.open_buffer(&authority, 16);
+    let cases: [(u32, &[u8]); 3] = [(16, &[1]), (15, &[1, 2]), (u32::MAX, &[1])];
+    for (offset, chunk) in cases {
+        let out = env.send(&[env.write_ix(&open, &a, offset, chunk)], &[&authority]);
+        expect(&out, OUT_OF_BOUNDS, &format!("Write {} bytes at {offset}", chunk.len()));
+    }
+    assert_eq!(env.data(&open), open_bytes(&a, 16));
+}
+
+// Account arrangements the program does not check itself.
+
+#[test]
+fn an_executable_buffer_cannot_be_made() {
+    // Only a loader marks an account executable, and only one it owns. LiteSVM loads any executable
+    // account as a program when it is stored, which fails for an account this program owns.
+    let mut env = Env::new();
+    let address = Address::new_unique();
+    let data = open_bytes(&env.payer.pubkey(), 16);
+    let lamports = env.svm.minimum_balance_for_rent_exemption(data.len());
+    let account = Account { lamports, data, owner: env.program, executable: true, rent_epoch: 0 };
+    assert!(env.svm.set_account(address, account).is_err());
+    assert!(env.svm.get_account(&address).is_none());
+}
+
+#[test]
+fn a_buffer_below_rent_exemption_cannot_be_created_and_works_if_it_exists() {
+    let mut env = Env::new();
+    let authority = Keypair::new();
+    let a = authority.pubkey();
+    let space = HEADER_LEN + 16;
+    let short = env.svm.minimum_balance_for_rent_exemption(space) / 2;
+
+    // CreateAccount below the minimum: the whole transaction is refused.
+    let buffer = Keypair::new();
+    let mut create = env.create_ix(&buffer.pubkey(), space);
+    create.data[4..12].copy_from_slice(&short.to_le_bytes());
+    let out = env.send(&[create, env.init_ix(&buffer.pubkey(), &a, 16)], &[&buffer, &authority]);
+    assert!(
+        matches!(out.err, Some(TransactionError::InsufficientFundsForRent { .. })),
+        "expected InsufficientFundsForRent, got {:?}",
+        out.err
+    );
+    assert!(env.svm.get_account(&buffer.pubkey()).is_none());
+
+    // Planted directly, it behaves like any buffer: no rule depends on the balance,
+    // and Close hands its lamports to the recipient.
+    let planted = Address::new_unique();
+    let account = Account { lamports: short, data: open_bytes(&a, 16), owner: env.program, executable: false, rent_epoch: 0 };
+    env.svm.set_account(planted, account).unwrap();
+    expect_ok(&env.send(&[env.write_ix(&planted, &a, 0, &[7; 16])], &[&authority]), "write");
+    expect_ok(&env.seal(&planted, &authority), "seal");
+    let recipient = Address::new_unique();
+    env.svm.airdrop(&recipient, LAMPORTS_PER_SOL).unwrap();
+    let before = env.lamports(&recipient);
+    expect_ok(&env.send(&[env.close_ix(&planted, &a, &recipient)], &[&authority]), "close");
+    assert_eq!(env.lamports(&recipient), before + short);
+    assert!(env.svm.get_account(&planted).is_none());
 }
 
 // 4. A sealed buffer cannot change.

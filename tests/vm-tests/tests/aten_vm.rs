@@ -162,7 +162,7 @@ fn assert_custom_error(outcome: &VmRunOutcome, expected_code: u32, context: &str
 
 fn assert_logged_verdict(logs: &[String], expected: &Verdict, context: &str) {
     let needle = format!(
-        "Program log: aten verdict: proof_hash={} statement_id={} config_id={}",
+        "Program log: aten raw verdict: proof_hash={} statement_id={} config_id={}",
         hex32(expected.proof_hash()),
         hex32(expected.statement_id()),
         hex32(expected.config_id()),
@@ -714,7 +714,7 @@ fn vm_verify_bound_fixtures_and_measure_heap_and_cu() {
             valid.compute_units
         );
         for l in &valid.logs {
-            if l.contains("aten heap:") || l.contains("aten verdict:") || l.contains("consumed") {
+            if l.contains("aten heap:") || l.contains("aten raw verdict:") || l.contains("consumed") {
                 println!("  {l}");
             }
         }
