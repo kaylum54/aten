@@ -6,7 +6,7 @@ Branch: `t3/s-two-vm-spike`
 
 - `tools/aten-cli/`: standalone Cargo workspace excluded from the root `Cargo.toml`.
   - `Cargo.toml` / `Cargo.lock`: modular Solana transaction crates matching `tests/vm-tests` (`solana-address`, `solana-compute-budget-interface`, `solana-hash`, `solana-instruction`, `solana-keypair`, `solana-message`, `solana-signer`, `solana-transaction` with `wincode`), `ureq 2.12` (pure-Rust `tls` + `json`, no `cmake`/`aws-lc-sys`), `pico-args 0.5`, `base64`, `bs58`, `hex`, `serde`, `serde_json`, plus path dependencies `aten-buffer`, `aten-vstate`, and `aten-verifier` (patched to `vendor/stwo` and `crates/foldhash-patch`).
-  - `src/wire.rs`: exact instruction builders for tags `1..=4` (`InitBuffer`, `Write`, `Seal`, `CloseBuffer`) and `6..=8` (`BeginVerify`, `VerifyStep`, `CloseState`), top-level System `CreateAccount`, legacy wire serialization, `<= 1,232`-byte size checks, `ATENBUF`/`ATENVST` header decoders, custom error name table (`1..=20`, `100..=110`, `200..=205`, `220`, `300..=312`), and `dry_run_build_all`.
+  - `src/wire.rs`: exact instruction builders for tags `1..=4` (`InitBuffer`, `Write`, `Seal`, `CloseBuffer`) and `6..=8` (`BeginVerify`, `VerifyStep`, `CloseState`), top-level System `CreateAccount`, legacy wire serialization, `<= 1,232`-byte size checks, `ATENBUF`/`ATENVST` header decoders, custom error name table (`1..=21`, `100..=110`, `200..=205`, `220`, `300..=312`), and `dry_run_build_all`.
   - `src/rpc.rs`: blocking JSON-RPC client over `ureq` (`getMinimumBalanceForRentExemption`, `getLatestBlockhash`, `getBlockHeight`, `getAccountInfo`, `sendTransaction`, `getSignatureStatuses`, `getTransaction`) with preflight and on-chain `Custom(code)` + log extraction.
   - `src/main.rs`: `verify` (with `--dry-run`, `--keep`, `--force`, `--priority-micro-lamports`, `--concurrency`, `--max-steps`), keypair-free `status`, and `resume` with bounded-concurrency chunk upload (`default 8`), blockhash-expiry retries, and permissionless `VerifyStep` counter-race reconciliation.
 - `scripts/e2e-validator.sh`: clean-Linux real-validator test script covering all 6 scenarios from `BRIEF-0.5a-client.md` with `trap cleanup EXIT`.
@@ -42,10 +42,19 @@ Measured legacy transaction wire sizes (all `<= 1,232` B):
    - `wide_fib_cairo_log5.bincode` with byte `2804` (`decommitments[1].hash_witness[0]`) flipped: exits 1 at `step 2/14 (Some(MerkleTree1)): code 4 (Root mismatch)`.
 5. `bash -n scripts/e2e-validator.sh`: passed (LF line endings and mode `100755`).
 
-## 3. What waits for `t3/split-wiring` and CI
+## 3. Real-validator CI run (`47732521981`) and post-fix status
 
-- `scripts/e2e-validator.sh` is **UNVERIFIED** on a real `solana-test-validator`: WSL's 4 GB RAM limit forbids running a validator locally, and instructions 6..=8 (`BeginVerify`, `VerifyStep`, `CloseState`) live on the sub builder's `t3/split-wiring` branch.
-- How to verify: merge `t3/split-wiring` into `main`, merge `main` into this branch (or run CI after both merge), and run `bash scripts/e2e-validator.sh` on the Ubuntu CI runner.
+All 6 scenarios in `scripts/e2e-validator.sh` passed on a clean Ubuntu GitHub runner (`t3/e2e-try` merging `t3/split-wiring` + 0.5a, CI run `47732521981`; `aten.so` `563,400` B, SHA-256 `8803ddcb5c09423058aed73525cae8133457439b593d268ab9f91c99e36bc4c3`). One script fix was needed and cherry-picked from `2c2ff1e`: waiting past slot `N + 1` after `solana program deploy` so the first call does not hit `UnsupportedProgramId`.
+
+Measured real-validator results from run `47732521981` (split library before the Review I step-order fix):
+
+| Fixture | Transactions | Base fee (lamports) | Rent locked (lamports, returned on close) | Wall (s) | Largest step CU |
+|---|---:|---:|---:|---:|---:|
+| `wide_fib_cairo_log5` (`log 5`) | 43 | 225,000 | 218,042,880 | 8.33 | 1,038,168 |
+| `wide_fib_cairo_defaults` (`log 10`) | 99 | 505,000 | 555,268,800 | 14.66 | 1,035,747 |
+| `wide_fib_cairo_log14` (`log 14`) | 181 | 915,000 | 1,079,440,320 | 22.18 | 1,034,965 |
+
+Note: the Review I step-order fix (`721e98f`) grows the working payload by `+2` bytes (`OFF_NEXT_STEP` at offset 152), so post-fix state-account rent and step CU will shift slightly (transaction counts and base fees do not move). Post-fix real-validator measurements remain **UNVERIFIED** until the post-fix CI run completes after `t3/split-wiring` and Review I merge.
 
 ## 4. Wire-format observations for review before deployment
 

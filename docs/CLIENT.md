@@ -84,14 +84,14 @@ What `Accepted` does not mean:
 - **Owner check is mandatory.** Another program can write bytes starting with `ATENVST\0` into its own account. Only an account owned by the expected Aten program address carries any claim.
 - **No liveness guarantee.** Verification completes only if all steps are submitted while the proof buffer remains open. Any third party may submit steps, and only the creator may close the state account.
 
-## Expected costs
+## Measured costs
 
-Base fee figures below come from local `--dry-run` measurements (`5,000` lamports per signature, `priority=0`, `--keep` off, closing both accounts). Real-validator wall time, rent locked, and cluster-reported largest step CU are `UNVERIFIED` until `scripts/e2e-validator.sh` runs in CI after `t3/split-wiring` merges.
+Figures below were measured against a real `solana-test-validator` on a clean Ubuntu GitHub runner (CI run `47732521981`, branch `t3/e2e-try`, `aten.so` `563,400` B, SHA-256 `8803ddcb5c09423058aed73525cae8133457439b593d268ab9f91c99e36bc4c3`, `priority=0`, `--keep` off, all 6 scenarios passing). These measurements come from the split library before the Review I step-order fix (`+2` bytes for `next_step` in the state payload); post-fix validator rent and CU figures will be updated from the post-fix CI run (only rent and step CU move slightly; transaction counts and base fees stay identical).
 
-| Fixture | Proof (B) | Write txs (1,023 B) | VerifyStep txs | Total txs (incl. init/seal/begin/close) | Base fee (lamports) | Validator wall (s) | Largest step CU |
-|---|---:|---:|---:|---:|---:|---|---|
-| `wide_fib_cairo_log5` (`log 5`) | 23,788 | 24 | 14 | 43 (45 sigs) | 225,000 | UNVERIFIED (run `scripts/e2e-validator.sh`) | UNVERIFIED (LiteSVM: 1,038,286) |
-| `wide_fib_cairo_defaults` (`log 10`) | 72,220 | 71 | 23 | 99 (101 sigs) | 505,000 | UNVERIFIED (run `scripts/e2e-validator.sh`) | UNVERIFIED (LiteSVM: 1,036,182) |
-| `wide_fib_cairo_log14` (`log 14`) | 147,516 | 145 | 31 | 181 (183 sigs) | 915,000 | UNVERIFIED (run `scripts/e2e-validator.sh`) | UNVERIFIED (LiteSVM: 1,035,408) |
+| Fixture | Proof (B) | Write txs (1,023 B) | VerifyStep txs | Total txs | Base fee (lamports) | Rent locked (lamports, returned on close) | Validator wall (s) | Largest step CU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `wide_fib_cairo_log5` (`log 5`) | 23,788 | 24 | 14 | 43 | 225,000 | 218,042,880 | 8.33 | 1,038,168 |
+| `wide_fib_cairo_defaults` (`log 10`) | 72,220 | 71 | 23 | 99 | 505,000 | 555,268,800 | 14.66 | 1,035,747 |
+| `wide_fib_cairo_log14` (`log 14`) | 147,516 | 145 | 31 | 181 | 915,000 | 1,079,440,320 | 22.18 | 1,034,965 |
 
 Every step transaction requests `1,400,000` CU and a `256 KiB` heap frame. Rent locked in the buffer and state accounts is returned in full when closed (default behavior without `--keep`).
