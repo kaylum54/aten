@@ -56,15 +56,18 @@ baseline() {
 
   local bin="$UPSTREAM/target/release"
   cd "$OUT_DIR"
+  # Flag spellings differ between binaries; print both usages so a mismatch shows in one run.
+  "$bin/run_and_prove" --help
+  "$bin/verify" --help
   measured prove_json "$bin/run_and_prove" --program "$PROGRAM" --program_type executable \
-    --params_json "$SPIKE/params-baseline.json" --proof_path "$OUT_DIR/baseline.json" --proof_format json
+    --params_json "$SPIKE/params-baseline.json" --proof_path "$OUT_DIR/baseline.json" --proof-format json
   figure proof_json.bytes "$(stat -c %s "$OUT_DIR/baseline.json")"
   measured verify "$bin/verify" --proof_path "$OUT_DIR/baseline.json" --channel_hash blake2s
   figure verify.accepted yes
 
   # The same proof in upstream's compressed binary format, for its size only.
   measured prove_binary "$bin/run_and_prove" --program "$PROGRAM" --program_type executable \
-    --params_json "$SPIKE/params-baseline.json" --proof_path "$OUT_DIR/baseline.bin" --proof_format binary
+    --params_json "$SPIKE/params-baseline.json" --proof_path "$OUT_DIR/baseline.bin" --proof-format binary
   figure proof_binary.bytes "$(stat -c %s "$OUT_DIR/baseline.bin")"
 }
 
