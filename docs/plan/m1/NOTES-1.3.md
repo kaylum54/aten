@@ -118,4 +118,27 @@ After (`write_chunks_and_seal` in `tools/aten-cli/src/main.rs`):
 
 Scenario 7 of `scripts/e2e-validator.sh`: 1,131,364 bytes from Python's `random.Random(20261207).randbytes`, uploaded with `aten-cli upload`. The script checks `sealed_hash` equals `client_hash`, rent locked equals rent returned, the client's fee total equals the payer's balance drop, and the buffer is gone. It prints the transaction count, fees, wall time and request counts.
 
-UNVERIFIED until the next e2e run: the request counts, wall time, fee and transaction count of that scenario, and that the windowed sender passes the six existing scenarios. Expected shape for 1,106 Writes: 1,106 `sendTransaction`, 9 `getLatestBlockhash` for the Writes, a few `getSignatureStatuses` per window, 1 `getTransaction` for the Write fee. Not tested on a validator: an interrupted upload finished by `resume` (only the unit test covers the chunk filter), and behaviour on the public devnet RPC.
+CI run 47764800813, commit `da05302`, all six jobs passed and all 7 validator scenarios passed. `e2e-validator.sh` stops on a surviving resume mutant, so its success also means that mutant was killed.
+
+| Megabyte blob, 1,131,364 bytes | Value |
+|---|---|
+| Transactions | 1,109 (create + InitBuffer, 1,106 Writes, Seal, CloseBuffer) |
+| Fees | 5,550,000 lamports (create + InitBuffer has two signatures), equal to the payer's balance drop |
+| Rent locked and returned | 7,875,727,200 lamports |
+| Wall time | 10.59 s |
+| RPC requests | 1,144 |
+
+| Method | Requests |
+|---|---|
+| `sendTransaction` | 1,109 (one per transaction: no Write was resent) |
+| `getSignatureStatuses` | 16 |
+| `getLatestBlockhash` | 12 (9 Write windows, plus InitBuffer, Seal, CloseBuffer) |
+| `getTransaction` | 4 (one Write fee, plus InitBuffer, Seal, CloseBuffer) |
+| `getAccountInfo` | 2 |
+| `getMinimumBalanceForRentExemption` | 1 |
+
+The old client did not count requests, so there is no measured before figure. From its code each Write cost at least one `getLatestBlockhash`, one `sendTransaction`, one `getSignatureStatuses` and one `getTransaction`: at least 4,424 requests for 1,106 Writes, against 1,144 for the whole run now. The status reads went from at least one per Write to 16 for the run.
+
+The three fixtures, same run, against run 47751639940 before the change: transactions and fees unchanged (43 and 225,000; 99 and 505,000; 181 and 915,000), wall time 8.32 to 7.83 s, 14.66 to 11.89 s, 22.21 to 16.21 s.
+
+Not tested on a validator: an interrupted upload finished by `resume` (the unit test and its mutant cover the chunk filter only), the expiry path that moves an unseen Write to a later window (no Write was lost in this run), and the public devnet RPC.
