@@ -5,5 +5,8 @@ This project depends on and may include portions of S-two (stwo),
 Copyright StarkWare Industries Ltd., licensed under the Apache License,
 Version 2.0. Source: https://github.com/starkware-libs/proving
 
+vendor/stwo is a modified copy of the stwo crate from that repository.
+vendor/README.md states what was changed.
+
 Aten is not affiliated with or endorsed by StarkWare Industries Ltd.,
 the Starknet Foundation or the Solana Foundation.

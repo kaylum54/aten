@@ -70,6 +70,8 @@ The order of work changes. The sound core comes before upload and split verifica
 
 Both limits belong to this path only. The split path of D6 does no full decode and sets its heap frame from its own measurement.
 
+Correction, 7 December 2026: `log_n_rows = 14` does not always fit. Decoded size depends on which positions the queries land on. One valid full-strength proof at 14 decoded to 144,024 bytes and passed; the fixture `wide_fib_cairo_log14` decodes to 147,800 bytes, 344 over the budget, and gets the budget error on this path. So the one-transaction path is reliable up to 13 as far as measured, and at 14 only for some proofs. The statement maximum stays 14 because the split path verifies those proofs.
+
 ## D8. Gate 0.2 result (6 December 2026)
 
 Gate 0.2 is met. CI run 47685630687 on a clean runner ran the rejection corpus against `aten_verifier::verify`: 12 named wrong proofs, 10,525 corpus mutants, 2,585 coverage mutants, and every single-bit flip of `wide_fib_small` (46,560) and `wide_fib_cairo_log5` (190,304). The sound core accepted none and panicked on none; 50 of them change the configuration together with the proof and have no sound-core verifier to ask, because the configuration is a constant. Two fuzz targets ran 36,518 and 125,160 inputs from the three valid proofs with no wrong acceptance. The bite check failed as required in all three broken configurations (upstream without proof of work, upstream without the Merkle check, and raw upstream standing in for the sound core).
