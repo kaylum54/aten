@@ -24,7 +24,7 @@ The maintainer (Kay) is the human and owns deployments, keys, mainnet, public po
 
 ## Building and testing
 
-- The host is Windows. Solana builds and tests run in WSL Ubuntu, which has Rust, Solana CLI 3.1.10 and `cargo-build-sbf` (platform-tools v1.52, rustc 1.89).
+- The host is Windows. Solana builds and tests run in WSL Ubuntu, which has Rust and two Solana releases. Programs are built as SBPF v3 with `cargo-build-sbf --arch v3 --tools-version v1.56`, because devnet (Agave 4.5) refuses to deploy older program versions. Solana CLI 3.1.10 is the default on the path and cannot deploy a v3 program; Agave 4.4.2 lives in `~/.cache/aten/solana-4.4.2/solana-release/bin` and is what CI installs.
 - Run WSL commands by piping a script on stdin: `cat script.sh | wsl -d Ubuntu -- bash -l -s`. Reach the checkout through `/mnt/c/...`.
 - Set `CARGO_TARGET_DIR` to a folder inside WSL's own filesystem (for example `~/.cache/aten/target-<branch>`). Builds on `/mnt/c` are slow.
 - WSL has 4 GB of memory. Build with `-j 2`. Run one heavy build at a time: wrap it in `flock -w 7200 ~/.cache/aten/build.lock`.

@@ -28,7 +28,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
-  SOLANA_VERSION: v3.1.10
+  SOLANA_VERSION: v4.4.2
 
 jobs:
   testkit:

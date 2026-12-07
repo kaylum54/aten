@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Step 0.5a real-validator end-to-end test for Aten split verification.
-# Intended for a clean Linux runner with Solana CLI 3.1.10 installed (do NOT run in 4 GB WSL).
+# Intended for a clean Linux runner with Solana CLI 4.4.2 installed (do NOT run in 4 GB WSL).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
