@@ -16,7 +16,7 @@ if [ "$(printf '%s\n' "1.97.1" "$rustc_ver" | sort -V | head -n1)" != "1.97.1" ]
 fi
 
 echo "=== 1. Build aten.so and aten-cli ==="
-cargo-build-sbf \
+cargo-build-sbf --arch v3 \
   --manifest-path programs/aten/Cargo.toml \
   --sbf-out-dir target/deploy
 sha256sum target/deploy/aten.so
