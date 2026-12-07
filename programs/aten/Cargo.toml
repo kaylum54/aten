@@ -16,6 +16,7 @@ custom-panic = []
 # Note: `test-params` is NEVER enabled by `programs/aten`.
 aten-buffer = { path = "../../crates/aten-buffer" }
 aten-verifier = { path = "../../crates/aten-verifier" }
+aten-vstate = { path = "../../crates/aten-vstate" }
 solana-account-info = "3.1.1"
 solana-msg = "3.1.0"
 solana-program-entrypoint = "3.1.1"
