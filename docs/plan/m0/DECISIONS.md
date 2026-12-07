@@ -101,3 +101,13 @@ Decisions:
 4. The rejection corpus of D8 runs through the split path with the same accept or reject outcome as `verify` on every mutant. Where the error code differs because the checks run in another order, the difference is listed.
 
 **Open.** The numbers in `NOTES-0.4a.md` (taken in WSL) differ from the CI numbers for the same commit by up to 7 percent in both directions. The cause is being found; until then only CI numbers are quoted. The out-of-domain blind spot of D8 stays open: the unmodified prover refuses a false trace (`prover/mod.rs:123-132`), so the fixture needs a prover with that self-check removed, kept in the fixture tool and never in the verifier's build.
+
+## D10. Proof upload: limits and accepted risks (7 December 2026)
+
+From the measurements of step 0.3b (CI run 47721570788) and `REVIEW-0.3b-upload.astra.md`.
+
+- **Largest upload.** `MAX_PROOF_LEN` is 196,608 bytes (192 KiB), down from 1 MiB. InitBuffer checks that the new account is all zero, at about 5 compute units per byte, so it cannot run above 279,527 bytes in one transaction; a limit nobody can reach is a false claim. The largest valid proof today is 147,516 bytes. Cairo proofs may need more. The route to a larger limit is a scan over machine words instead of bytes, to be done when those sizes are known.
+- **Chunk size.** One Write carries at most 1,023 bytes in a 1,232-byte transaction and costs 1,745 compute units.
+- **A fresh address for every upload.** A signed Write or CloseBuffer that was never sent stays valid until its blockhash expires. If its buffer is closed and a new buffer is created at the same address by the same authority, the old transaction applies to the new upload. Only someone holding the authority's own signed transaction can do this, and Seal fixes the bytes' hash before anything is verified, so it cannot cause a false acceptance. Accepted: clients create each buffer at a new address, and the client documentation will say so. A per-upload nonce in the header would close it and is not worth its cost now.
+- **Verdict logs name their instruction.** VerifyRaw and VerifySealed logged the same verdict line, so a client reading logs could take a raw verification for a sealed one. The two lines are made distinct. Logs are a convenience; the durable record of an accepted proof will be the verification state account of step 0.4.
+- **VerifySealed is not usable on a cluster yet.** It costs 4,874,699 compute units on the `log_n_rows = 5` proof against a limit of 1,400,000. It runs in the test VM only, until split verification is wired in. Whether the two one-transaction instructions stay in the deployed program is decided at that wiring.
