@@ -153,9 +153,9 @@ The reviewer found nothing against `aten-buffer` or the handlers. Three findings
 | 2 | `buffer=` is printed only after every Write and Seal succeed | `the_buffer_address_is_printed_before_the_first_write`: every Write refused with Custom(110); stdout must still name the buffer InitBuffer created, and stderr the `resume` line | `upload_and_seal_buffer` prints `buffer=` and the `resume` command as soon as InitBuffer is confirmed; the later prints in `verify` and `upload` are gone |
 | 3 | A Write that landed but whose status left the node's cache reads as null after expiry and is sent again: a second fee, counted once | `writes_whose_status_was_lost_are_not_sent_again`: Writes land but their statuses read null and the blockhash has expired; each Write must be sent once, 3 with unknown fee, fees 10,000 (InitBuffer and Seal) | after expiry, signatures still unseen are checked against the buffer: a chunk whose bytes are there counts as landed with unknown fee, only the others are requeued. If the buffer cannot be read they are all requeued, as before |
 
-Failing before the fix: CI run on `61d16b3` (to be filled in from its log).
+Failing before the fix: CI run 47770420815 on `61d16b3`, job e2e: `tests/upload_rpc.rs`, `test result: FAILED. 0 passed; 3 failed`, panics at `tests/upload_rpc.rs:199:28`, `207:5` and `227:5`.
 
-Passing after the fix: CI run on the fix commit (to be filled in).
+Passing after the fix: CI run 47768330076 on `3a3e2fc`, all six jobs green; `tests/upload_rpc.rs`: `test result: ok. 3 passed; 0 failed`.
 
 Limit of fix 3: a chunk whose bytes were already in the buffer (for example a chunk of zeros) counts as landed even if its Write never did. That can only overcount transactions by those chunks, never leave wrong bytes in the buffer.
 
