@@ -59,11 +59,11 @@ fn zero_err(len: usize) -> BufferError {
 }
 
 fn m_init(m: &mut Option<Model>, len: usize, authority: [u8; 32], total_len: u32) -> Result<(), BufferError> {
-    if m.is_some() {
-        return Err(NotZeroed);
-    }
     if total_len == 0 || total_len > 2_097_152 {
         return Err(BadTotalLen);
+    }
+    if m.is_some() {
+        return Err(NotZeroed);
     }
     if len as u64 != 78 + total_len as u64 {
         return Err(BadLength);

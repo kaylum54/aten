@@ -87,16 +87,16 @@ fn is_authority(data: &[u8], signer: &[u8; 32]) -> bool {
 }
 
 /// Writes a fresh header: state `Open`, hash zero. The account must be all zero
-/// and exactly `HEADER_LEN + total_len` bytes long.
+/// and exactly `HEADER_LEN + total_len` bytes long. `total_len` is checked before the scan.
 pub fn init(data: &mut [u8], authority: &[u8; 32], total_len: u32) -> Result<(), BufferError> {
-    if !all_zero(data) {
-        return Err(NotZeroed);
-    }
     if total_len == 0 {
         return Err(BadTotalLen);
     }
     if total_len > MAX_PROOF_LEN {
         return Err(BadTotalLen);
+    }
+    if !all_zero(data) {
+        return Err(NotZeroed);
     }
     if data.len() != HEADER_LEN + total_len as usize {
         return Err(BadLength);
@@ -166,11 +166,16 @@ pub fn can_close(data: &[u8], signer: &[u8; 32]) -> Result<(), BufferError> {
     Ok(())
 }
 
-/// Whether every byte is zero: 8-byte words, then the bytes after the last whole word.
-/// A byte loop cost 5 CU a byte on SBF.
+/// Whether every byte is zero: blocks of four 8-byte words, then the bytes after the last
+/// whole block. On SBF a byte loop cost 5 CU a byte and one word per turn 0.75.
 fn all_zero(data: &[u8]) -> bool {
-    let words = data.chunks_exact(8);
-    let rest = words.remainder();
-    words.fold(0, |acc, w| acc | u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]])) == 0
+    let blocks = data.chunks_exact(32);
+    let rest = blocks.remainder();
+    blocks.fold(0, |acc, b| acc | word(b, 0) | word(b, 8) | word(b, 16) | word(b, 24)) == 0
         && rest.iter().all(|&b| b == 0)
+}
+
+/// The 8 bytes of `b` from `at`, as a word.
+fn word(b: &[u8], at: usize) -> u64 {
+    u64::from_ne_bytes([b[at], b[at + 1], b[at + 2], b[at + 3], b[at + 4], b[at + 5], b[at + 6], b[at + 7]])
 }
