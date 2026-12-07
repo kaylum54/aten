@@ -51,4 +51,29 @@ Fix, no source patch: the program depends on `tracing` and `log` with `max_level
 
 The build also reports frames over 4,096 bytes in the new wording, for example `lambdaworks_math ... bn_254 ... pairing::final_exponentiation_naive` by 3,776 bytes; the step's stack list now parses that wording too.
 
-Figures: pending.
+### Run 47763347764 (`9fca425`): it compiles and links
+
+As printed:
+
+```
+FIGURE vm_build_opt_s.wall 2:19.59
+FIGURE vm_build_opt_s.peak_rss_kb 885400
+FIGURE vm_build.cairo_air_opt_level s
+FIGURE vm_build.failed_crates 0
+SBF rustc: rustc 1.95.0-dev (ae660768a 2026-08-17)
+FIGURE vm_program.bytes 5410160
+FIGURE vm_program.writable_data_sections 0
+FIGURE vm_program.unresolved_syscalls 0
+FIGURE vm_program.syscall_calls 7
+FIGURE vm_program.stack_over_4096 46
+FIGURE vm_program.stack_over_4096_present 0
+```
+
+Step 1 result:
+
+- Upstream's Cairo verifier (`verify_cairo_ex`) compiles and links for SBF v3 with the syscall Keccak channel, built with platform-tools v1.57 (SBF rustc 1.95.0-dev) from Agave 4.4.2.
+- What it took: one source patch to `cairo-air` (`patches/cairo-air-sbf.patch`: cfg lines keeping `clap`, `bzip2` and `sonic-rs` and the proof-file functions out of SBF; nothing the verifier calls); `cairo-air` alone at `opt-level = "s"` (at 3 its SBF code has a branch out of range); `tracing` and `log` with their levels compiled out (writable level statics); and the existing foldhash patch. No patch changes what the verifier checks.
+- Program size 5,410,160 bytes, about 10 times milestone 0's `aten.so` (527,632 bytes, D12). UNVERIFIED whether that is under the cluster's program size limit; check against Agave 4.4's loader before step 2 deploys it to a validator (LiteSVM may not enforce it).
+- No writable `.data`/`.bss` section, and zero `call -1`: every syscall resolved. `syscall_calls 7` counts call sites matched by a loose pattern, not distinct syscalls.
+- 46 functions are warned over 4,096 bytes of stack and none is in the linked program's symbol table. UNVERIFIED until checked in the run's artifact: that the step found the unstripped build (the `unstripped build:` line) and that `vm_program.nm` is not empty. An empty symbol list would also give 0. The `STACK` lines naming each function are in the full log, not in the trimmed one.
+- Compute units at `opt-level = "s"` will be higher than at 3; step 2 measures this build.
