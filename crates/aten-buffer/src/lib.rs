@@ -7,8 +7,8 @@
 /// Marks an account as a proof buffer.
 pub const TAG: [u8; 8] = *b"ATENBUF\0";
 pub const VERSION: u8 = 1;
-/// Largest proof the buffer accepts: 192 KiB, set by the measured InitBuffer zero scan (5 CU a byte, `upload_measurements` in tests/vm-tests/tests/upload_vm.rs).
-pub const MAX_PROOF_LEN: u32 = 196_608;
+/// Largest proof the buffer accepts: 2 MiB, where InitBuffer's word scan and Seal's hash each still fit one transaction (`upload_measurements` in tests/vm-tests/tests/upload_vm.rs).
+pub const MAX_PROOF_LEN: u32 = 2_097_152;
 
 // Header layout.
 pub const TAG_AT: usize = 0;
@@ -89,7 +89,7 @@ fn is_authority(data: &[u8], signer: &[u8; 32]) -> bool {
 /// Writes a fresh header: state `Open`, hash zero. The account must be all zero
 /// and exactly `HEADER_LEN + total_len` bytes long.
 pub fn init(data: &mut [u8], authority: &[u8; 32], total_len: u32) -> Result<(), BufferError> {
-    if data.iter().any(|&b| b != 0) {
+    if !all_zero(data) {
         return Err(NotZeroed);
     }
     if total_len == 0 {
@@ -164,4 +164,14 @@ pub fn can_close(data: &[u8], signer: &[u8; 32]) -> Result<(), BufferError> {
         return Err(WrongSigner);
     }
     Ok(())
+}
+
+/// Whether every byte is zero: the bytes before the first aligned machine word one by one, then
+/// the words, then the bytes after the last whole word. A byte loop cost 5 CU a byte on SBF.
+fn all_zero(data: &[u8]) -> bool {
+    // SAFETY: every bit pattern is a valid u64, and `align_to` only yields whole aligned words.
+    let (head, words, tail) = unsafe { data.align_to::<u64>() };
+    head.iter().all(|&b| b == 0)
+        && words.iter().fold(0, |acc, &w| acc | w) == 0
+        && tail.iter().all(|&b| b == 0)
 }
