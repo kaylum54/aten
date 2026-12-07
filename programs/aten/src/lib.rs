@@ -115,7 +115,7 @@ pub fn process_instruction(
         WRITE => write(program_id, accounts, data),
         SEAL => seal(program_id, accounts, data),
         CLOSE_BUFFER => close_buffer(program_id, accounts, data),
-        VERIFY_SEALED => verify_sealed(program_id, accounts, data),
+        VERIFY_SEALED => verify_sealed(program_id, accounts, data), state::BEGIN_VERIFY => state::begin_verify(program_id, accounts, data), state::VERIFY_STEP => state::verify_step(program_id, accounts, data), state::CLOSE_STATE => state::close_state(program_id, accounts, data),
         _ => Err(custom(ERR_BAD_INSTRUCTION_DATA)),
     }
 }
@@ -255,3 +255,6 @@ fn verify(proof_bytes: &[u8], log_n_rows: u8) -> Result<Verdict, ProgramError> {
         custom(err.error_code())
     })
 }
+
+// Split verification (step 0.4d). Kept in its own file so the lines above keep their numbers for scripts/bite-upload.sh.
+mod state;

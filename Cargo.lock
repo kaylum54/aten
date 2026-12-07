@@ -20,6 +20,7 @@ version = "0.1.0"
 dependencies = [
  "aten-buffer",
  "aten-verifier",
+ "aten-vstate",
  "solana-account-info",
  "solana-msg",
  "solana-program-entrypoint",
@@ -64,6 +65,10 @@ dependencies = [
  "stwo-constraint-framework",
  "thiserror",
 ]
+
+[[package]]
+name = "aten-vstate"
+version = "0.1.0"
 
 [[package]]
 name = "autocfg"

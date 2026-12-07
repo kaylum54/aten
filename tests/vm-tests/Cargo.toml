@@ -10,6 +10,7 @@ license = "Apache-2.0"
 aten-buffer = { path = "../../crates/aten-buffer" }
 aten-profile = { path = "../../programs/aten-profile", default-features = false, features = ["no-entrypoint"] }
 aten-verifier = { path = "../../crates/aten-verifier", features = ["test-params"] }
+aten-vstate = { path = "../../crates/aten-vstate" }
 bincode = "1.3"
 litesvm = "0.18.2"
 serde = { version = "1.0.219", default-features = false }

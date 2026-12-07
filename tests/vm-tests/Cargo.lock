@@ -408,12 +408,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aten-vstate"
+version = "0.1.0"
+
+[[package]]
 name = "aten-vm-tests"
 version = "0.1.0"
 dependencies = [
  "aten-buffer",
  "aten-profile",
  "aten-verifier",
+ "aten-vstate",
  "bincode",
  "litesvm",
  "serde",
