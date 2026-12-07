@@ -157,16 +157,45 @@ preprocessed() {
 }
 
 # A memory cap below the runner's 15.9 GB, so an oversized command is killed and the runner
-# survives (run 47738900488 lost the runner after 54 minutes with no log).
-set_memory_cap() {
-  if sudo -n systemd-run --scope --quiet -p MemoryMax=13G -p MemorySwapMax=0 true 2>/dev/null; then
-    CAP=(sudo -n -E systemd-run --scope --quiet -p MemoryMax=13G -p MemorySwapMax=0 --uid="$(id -u)" --gid="$(id -g)")
-    echo "memory cap: systemd-run scope, MemoryMax=13G, MemorySwapMax=0"
+# survives (run 47738900488 lost the runner after 54 minutes with no log). Run 47746747090 showed
+# `sudo systemd-run --scope` around the command ending it with SIGTERM after 10 s, so sudo is now
+# used only to set up a plain cgroup; the command runs unwrapped, in the foreground, as this user.
+CAP_CGROUP=/sys/fs/cgroup/m1cap
+
+# capped <command...>: runs the command in the foreground inside the cap.
+capped() {
+  if [ "$CAP_MODE" = cgroup ]; then
+    sh -c 'echo $$ | sudo -n tee "$0/cgroup.procs" > /dev/null && exec "$@"' "$CAP_CGROUP" "$@"
   else
     # shortcut: caps address space, not resident memory, so a large reservation can fail early.
-    CAP=(prlimit --as=13000000000 --)
-    echo "memory cap: prlimit --as=13000000000 (systemd-run scope not available)"
+    prlimit --as=13000000000 -- "$@"
   fi
+}
+
+# Stand-ins that must survive 30 s and must be stopped by the cap (15 GiB, every page touched).
+wrapper_selftest() {
+  local ok=0 status=0
+  capped sleep 30 || status=$?
+  if [ "$status" -eq 0 ]; then figure "wrapper_selftest.$CAP_MODE.sleep" ok; else figure "wrapper_selftest.$CAP_MODE.sleep" "failed_exit_$status"; ok=1; fi
+  status=0
+  capped python3 -c "x = bytearray(15 * 2**30); x[::4096] = b'\1' * len(range(0, len(x), 4096)); print('allocated')" || status=$?
+  if [ "$status" -ne 0 ]; then figure "wrapper_selftest.$CAP_MODE.cap" "killed_exit_$status"; else figure "wrapper_selftest.$CAP_MODE.cap" not_killed; ok=1; fi
+  return "$ok"
+}
+
+# Picks the cgroup cap if it can be set up and passes the self-test, else prlimit; fails if neither passes.
+set_memory_cap() {
+  # Without swap, the cap is the only limit that matters.
+  sudo -n swapoff -a || true
+  if sudo -n mkdir -p "$CAP_CGROUP" && echo 13G | sudo -n tee "$CAP_CGROUP/memory.max" > /dev/null; then
+    CAP_MODE=cgroup
+    echo "memory cap: cgroup $CAP_CGROUP, memory.max $(cat "$CAP_CGROUP/memory.max")"
+    wrapper_selftest && return 0
+    cat "$CAP_CGROUP/memory.events" || true
+  fi
+  CAP_MODE=prlimit
+  echo "memory cap: prlimit --as=13000000000"
+  wrapper_selftest
 }
 
 # heavy <name> <command...>: like measured, inside the memory cap, with a PHASE line and an outcome.
@@ -174,14 +203,15 @@ heavy() {
   local name="$1"; shift
   echo "PHASE $name start $(date -u +%FT%TZ)"
   local status=0
-  "${CAP[@]}" /usr/bin/time -v -o "$OUT_DIR/$name.time" "$@" 2>&1 | tee "$OUT_DIR/$name.log" || status=$?
+  capped /usr/bin/time -v -o "$OUT_DIR/$name.time" "$@" 2>&1 | tee "$OUT_DIR/$name.log" || status=$?
   echo "PHASE $name end $(date -u +%FT%TZ) status $status"
   grep -E "Elapsed \(wall clock\)|Maximum resident set size|Exit status|terminated by signal" "$OUT_DIR/$name.time" 2>/dev/null || true
   figure "$name.wall" "$(sed -n 's/.*Elapsed (wall clock) time (h:mm:ss or m:ss): //p' "$OUT_DIR/$name.time" 2>/dev/null)"
   figure "$name.peak_rss_kb" "$(sed -n 's/.*Maximum resident set size (kbytes): //p' "$OUT_DIR/$name.time" 2>/dev/null)"
   if [ "$status" -eq 0 ]; then
     figure "$name.outcome" ok
-  elif [ "$status" -eq 137 ] || grep -q "terminated by signal 9" "$OUT_DIR/$name.time" 2>/dev/null; then
+  elif [ "$status" -eq 137 ] || grep -q "terminated by signal 9" "$OUT_DIR/$name.time" 2>/dev/null ||
+      grep -q "memory allocation of .* failed" "$OUT_DIR/$name.log"; then
     figure "$name.outcome" killed_memory_cap
     sudo -n dmesg 2>/dev/null | grep -i -E "oom|killed process" | tail -3 || true
   else
@@ -206,7 +236,10 @@ start_sampler() {
 recursive() {
   start_sampler
   trap 'kill "$SAMPLER" 2>/dev/null || true' EXIT
-  set_memory_cap
+  if ! set_memory_cap; then
+    echo "wrapper self-test failed under both caps; stopping before the leaf, which would tell us nothing"
+    return 1
+  fi
   clone_upstream
   install_scarb
   compile_program
