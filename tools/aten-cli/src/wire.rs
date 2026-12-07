@@ -249,7 +249,7 @@ pub fn wire_len(tx: &Transaction) -> usize {
 }
 
 /// Builds and signs the `CreateAccount + InitBuffer` transaction (with 1.4M CU limit because
-/// `InitBuffer` zeroes-scans `~5 CU/byte`, exceeding the 200k default above ~40 KiB).
+/// `InitBuffer` scans the account for zero at about 0.38 CU a byte, above the 200k default past ~520 KB).
 pub fn build_create_and_init_buffer_tx(
     program_id: &Address,
     payer: &Keypair,
@@ -322,7 +322,11 @@ pub fn build_seal_tx(
     priority_micro_lamports: u64,
     recent_blockhash: Hash,
 ) -> Result<Transaction, String> {
-    let mut ixs = Vec::with_capacity(2);
+    // Seal hashes the whole proof at about 0.5 CU a byte: above the 200k default past ~390 KB.
+    let mut ixs = Vec::with_capacity(3);
+    ixs.push(ComputeBudgetInstruction::set_compute_unit_limit(
+        STEP_CU_LIMIT,
+    ));
     push_priority_ix(&mut ixs, priority_micro_lamports);
     ixs.push(ix_seal(program_id, buffer, &payer.pubkey()));
     let tx = Transaction::new(

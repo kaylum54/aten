@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Step 0.5a real-validator end-to-end test for Aten split verification.
+# Step 0.5a real-validator end-to-end test for Aten split verification, and (step 1.3) a megabyte upload.
 # Intended for a clean Linux runner with Solana CLI 4.4.2 installed (do NOT run in 4 GB WSL).
 set -euo pipefail
 
@@ -21,6 +21,17 @@ cargo-build-sbf --arch v3 --tools-version v1.56 \
   --sbf-out-dir target/deploy
 sha256sum target/deploy/aten.so
 
+(cd tools/aten-cli && cargo test --locked --release)
+# The resume test must bite: a filter that skips the chunks still to write has to fail it.
+CLI_MAIN=tools/aten-cli/src/main.rs
+cp "$CLI_MAIN" "$CLI_MAIN.orig"
+sed -i 's/ != Some(c)))/ == Some(c)))/' "$CLI_MAIN"
+if cmp -s "$CLI_MAIN" "$CLI_MAIN.orig"; then echo "ERROR: resume mutant not applied"; mv "$CLI_MAIN.orig" "$CLI_MAIN"; exit 1; fi
+if (cd tools/aten-cli && cargo test --locked --release chunks_to_write >/dev/null 2>&1); then
+  echo "ERROR: resume mutant SURVIVED"; mv "$CLI_MAIN.orig" "$CLI_MAIN"; exit 1
+fi
+mv "$CLI_MAIN.orig" "$CLI_MAIN"
+echo "resume mutant killed"
 (cd tools/aten-cli && cargo build --locked --release)
 CLI="$REPO_ROOT/tools/aten-cli/target/release/aten-cli"
 test -x "$CLI"
@@ -291,9 +302,34 @@ p3_out="$TMPDIR_E2E/multi_p3.txt"
   --log-n-rows 5 | tee "$p3_out"
 grep -q "^verdict: Accepted$" "$p3_out"
 
+echo "=== 9. Scenario 7: upload, seal and close a 1,131,364-byte blob of fixed pseudo-random bytes ==="
+BLOB="$TMPDIR_E2E/blob_1131364.bin"
+python3 -c 'import random, sys; open(sys.argv[1], "wb").write(random.Random(20261207).randbytes(1131364))' "$BLOB"
+sha256sum "$BLOB"
+balance() { solana --url "$RPC" balance --lamports --commitment confirmed "$PUB1" | awk '{print $1}'; }
+bal0="$(balance)"
+u_out="$TMPDIR_E2E/upload_blob.txt"
+"$CLI" upload \
+  --url "$RPC" \
+  --keypair "$KP1" \
+  --program "$PROG_ID" \
+  --file "$BLOB" | tee "$u_out"
+bal1="$(balance)"
+u_buf="$(extract_field "$u_out" "buffer")"
+u_sealed="$(extract_field "$u_out" "sealed_hash")"
+[ -n "$u_sealed" ] && [ "$u_sealed" = "$(extract_field "$u_out" "client_hash")" ]
+[ "$(extract_field "$u_out" "rent_locked_lamports")" = "$(extract_field "$u_out" "rent_returned_lamports")" ]
+u_fee="$(extract_field "$u_out" "total_fee_lamports")"
+# The client's fee total must be what the payer lost: the rent came back on close.
+[ "$((bal0 - bal1))" = "$u_fee" ]
+if solana --url "$RPC" account "$u_buf" >/dev/null 2>&1; then echo "ERROR: buffer $u_buf still exists"; exit 1; fi
+
 echo ""
 echo "=== Real-Validator E2E Summary ==="
 echo "| fixture | transactions | fees (lamports) | wall (s) | largest step CU |"
 echo "|---|---:|---:|---:|---:|"
 cat "$TABLE_ROWS"
-echo "ALL 6 REAL-VALIDATOR SCENARIOS PASSED."
+echo ""
+echo "Megabyte blob (1,131,364 B): sealed_hash=$u_sealed transactions=$(extract_field "$u_out" "transactions_sent") fees=$u_fee lamports wall=$(extract_field "$u_out" "wall_seconds") s"
+grep '^  rpc' "$u_out"
+echo "ALL 7 REAL-VALIDATOR SCENARIOS PASSED."

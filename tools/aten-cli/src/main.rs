@@ -17,16 +17,18 @@ use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 
-use crate::rpc::{ConfirmedTx, RpcClient, TxFailure, format_address, parse_address};
+use crate::rpc::{ConfirmedTx, RpcClient, TxFailure, extract_custom_code, format_address, parse_address};
 use crate::wire::{
     BufferStateKind, DecodedStateHeader, MAX_TX_BYTES, StateStatusKind, build_close_buffer_tx,
     build_close_state_tx, build_create_and_begin_verify_tx, build_create_and_init_buffer_tx,
-    build_seal_tx, build_verify_step_tx, build_write_chunk_tx, decode_buffer_header,
+    build_seal_tx, build_verify_step_tx, build_write_chunk_tx, custom_error_name, decode_buffer_header,
     decode_state_header, dry_run_build_all, write_chunk_size,
 };
 
 const DEFAULT_CONCURRENCY: usize = 8;
 const MAX_UPLOAD_RETRIES: usize = 5;
+/// Writes per blockhash and per status request (`getSignatureStatuses` takes at most 256).
+const WRITE_WINDOW: usize = 128;
 const MAX_STEP_DROPPED_RETRIES: usize = 8;
 const MAX_COUNTER_RACE_PROGRESS: usize = 64;
 
@@ -36,7 +38,8 @@ fn print_usage() {
          aten-cli verify --url <rpc> --keypair <path> --program <id> --proof <file> --log-n-rows <n> [--keep] [--force] [--priority-micro-lamports <u64>] [--concurrency <n>] [--max-steps <n>]\n  \
          aten-cli verify --dry-run --program <id> --proof <file> --log-n-rows <n> [--keep] [--force] [--priority-micro-lamports <u64>]\n  \
          aten-cli status --url <rpc> --program <id> --state <address>\n  \
-         aten-cli resume --url <rpc> --keypair <path> --program <id> --buffer <address> [--state <address>] --log-n-rows <n> [--proof <file>] [--keep] [--priority-micro-lamports <u64>] [--concurrency <n>] [--max-steps <n>]"
+         aten-cli resume --url <rpc> --keypair <path> --program <id> --buffer <address> [--state <address>] --log-n-rows <n> [--proof <file>] [--keep] [--priority-micro-lamports <u64>] [--concurrency <n>] [--max-steps <n>]\n  \
+         aten-cli upload --url <rpc> --keypair <path> --program <id> --file <file> [--keep] [--priority-micro-lamports <u64>] [--concurrency <n>]"
     );
 }
 
@@ -101,7 +104,7 @@ impl RunMetrics {
         }
     }
 
-    pub fn print_summary(&self, elapsed_secs: f64) {
+    pub fn print_summary(&self, rpc: &RpcClient, elapsed_secs: f64) {
         let step_cu_str = match self.max_step_index {
             Some(idx) => format!("{} (step {idx})", self.max_step_cu),
             None => "0 (none)".to_string(),
@@ -113,6 +116,11 @@ impl RunMetrics {
         println!("  rent_returned_lamports = {}", self.rent_returned_lamports);
         println!("  wall_seconds           = {:.2}", elapsed_secs);
         println!("  largest_step_cu        = {step_cu_str}");
+        let counts = rpc.request_counts();
+        println!("  rpc_requests           = {}", counts.values().sum::<u64>());
+        for (method, n) in counts {
+            println!("  rpc.{method} = {n}");
+        }
     }
 }
 
@@ -149,75 +157,127 @@ fn send_with_blockhash_retry(
     unreachable!()
 }
 
-/// Uploads all chunks of `proof_bytes` into an already-initialized `Open` buffer using bounded
-/// concurrency (default 8 in flight), retrying lost confirmations, and then seals the buffer.
+/// The `(offset, bytes)` chunks of `proof_bytes` still to write: all of them, or with the buffer's
+/// current body `on_chain` (resume), those whose bytes differ from it.
+fn chunks_to_write<'a>(
+    proof_bytes: &'a [u8],
+    chunk_size: usize,
+    on_chain: Option<&[u8]>,
+) -> Vec<(u32, &'a [u8])> {
+    proof_bytes
+        .chunks(chunk_size)
+        .enumerate()
+        .map(|(i, c)| ((i * chunk_size) as u32, c))
+        .filter(|&(off, c)| on_chain.is_none_or(|b| b.get(off as usize..off as usize + c.len()) != Some(c)))
+        .collect()
+}
+
+/// Writes `proof_bytes` into an `Open` buffer, then seals it. Writes go out in windows of
+/// `WRITE_WINDOW`: one blockhash per window, sent by `concurrency` threads, then confirmed with one
+/// `getSignatureStatuses` request a second for the whole window. A Write the cluster has not seen
+/// once its blockhash has expired goes into a later window; writing the same bytes twice is harmless.
 fn write_chunks_and_seal(
     rpc: &RpcClient,
     program_id: &Address,
     payer: &Keypair,
     buffer_addr: &Address,
     proof_bytes: &[u8],
+    on_chain: Option<&[u8]>,
     priority_micro_lamports: u64,
     concurrency: usize,
     metrics: &mut RunMetrics,
 ) -> Result<(), String> {
-    let chunk_size = write_chunk_size(priority_micro_lamports);
-    let mut chunks: Vec<(u32, &[u8])> = Vec::new();
-    let mut off = 0usize;
-    while off < proof_bytes.len() {
-        let end = (off + chunk_size).min(proof_bytes.len());
-        chunks.push((off as u32, &proof_bytes[off..end]));
-        off = end;
-    }
+    let mut pending = chunks_to_write(proof_bytes, write_chunk_size(priority_micro_lamports), on_chain);
+    let mut write_fee: Option<u64> = None;
+    let mut empty_windows = 0;
+    while !pending.is_empty() {
+        let window: Vec<(u32, &[u8])> = pending.drain(..pending.len().min(WRITE_WINDOW)).collect();
+        let (bh, last_valid) = rpc.get_latest_blockhash()?;
+        let txs = window
+            .iter()
+            .map(|&(off, c)| build_write_chunk_tx(program_id, payer, buffer_addr, off, c, priority_micro_lamports, bh))
+            .collect::<Result<Vec<_>, _>>()?;
+        let sigs: Vec<String> = txs.iter().map(|tx| tx.signatures[0].to_string()).collect();
 
-    let workers = concurrency.max(1).min(chunks.len().max(1));
-    let next_idx = AtomicUsize::new(0);
-    let first_err: Mutex<Option<String>> = Mutex::new(None);
-    let confirmed_writes: Mutex<Vec<ConfirmedTx>> = Mutex::new(Vec::with_capacity(chunks.len()));
-
-    thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| loop {
-                if first_err.lock().unwrap().is_some() {
-                    break;
-                }
-                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                if idx >= chunks.len() {
-                    break;
-                }
-                let (offset, slice) = chunks[idx];
-                let label = format!("Write(chunk {}/{}, offset={offset})", idx + 1, chunks.len());
-                match send_with_blockhash_retry(rpc, &label, |bh| {
-                    build_write_chunk_tx(
-                        program_id,
-                        payer,
-                        buffer_addr,
-                        offset,
-                        slice,
-                        priority_micro_lamports,
-                        bh,
-                    )
-                }) {
-                    Ok(tx) => {
-                        confirmed_writes.lock().unwrap().push(tx);
-                    }
-                    Err(e) => {
-                        let mut guard = first_err.lock().unwrap();
-                        if guard.is_none() {
-                            *guard = Some(format!("{label} failed: {}", e.format_human()));
-                        }
+        let next = AtomicUsize::new(0);
+        let refused: Mutex<Option<String>> = Mutex::new(None);
+        thread::scope(|scope| {
+            for _ in 0..concurrency.max(1).min(txs.len()) {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= txs.len() {
                         break;
                     }
-                }
-            });
+                    // A send lost on the way (expired_or_dropped) is settled by the status reads below.
+                    if let Err(e) = rpc.send_transaction(&txs[i], true)
+                        && !e.expired_or_dropped
+                    {
+                        for line in &e.logs {
+                            eprintln!("  log: {line}");
+                        }
+                        refused.lock().unwrap().get_or_insert(format!("Write(offset={}) refused: {}", window[i].0, e.format_human()));
+                    }
+                });
+            }
+        });
+        if let Some(e) = refused.into_inner().unwrap() {
+            return Err(e);
         }
-    });
 
-    if let Some(err) = first_err.into_inner().unwrap() {
-        return Err(err);
-    }
-    for tx in confirmed_writes.into_inner().unwrap() {
-        metrics.record_tx(&tx, None);
+        let mut open: Vec<usize> = (0..txs.len()).collect();
+        let mut confirmed = 0;
+        for poll in 1.. {
+            if open.is_empty() {
+                break;
+            }
+            if poll > 180 {
+                return Err(format!("{} Writes still unconfirmed after 180 s", open.len()));
+            }
+            thread::sleep(Duration::from_secs(1));
+            // Read the height before the statuses: once it is past `last_valid`, a Write still unseen never lands.
+            let expired = poll % 3 == 0 && rpc.get_block_height().is_ok_and(|h| h > last_valid);
+            let want: Vec<&str> = open.iter().map(|&i| sigs[i].as_str()).collect();
+            let Ok(statuses) = rpc.get_signature_statuses(&want) else { continue };
+            let mut still_open = Vec::new();
+            for (&i, st) in open.iter().zip(&statuses) {
+                if st.is_null() {
+                    if expired {
+                        pending.push(window[i]);
+                    } else {
+                        still_open.push(i);
+                    }
+                } else if let Some(err) = st.get("err").filter(|e| !e.is_null()) {
+                    let (logs, _, _) = rpc.fetch_tx_meta_with_retry(&sigs[i]).unwrap_or_default();
+                    for line in &logs {
+                        eprintln!("  log: {line}");
+                    }
+                    let code = extract_custom_code(err);
+                    return Err(format!(
+                        "Write(offset={}) failed on chain: {err}{}",
+                        window[i].0,
+                        code.map(|c| format!(" Custom({c}) ({})", custom_error_name(c))).unwrap_or_default()
+                    ));
+                } else if matches!(st.get("confirmationStatus").and_then(|v| v.as_str()), Some("confirmed" | "finalized")) {
+                    // Every Write has the same signer and instructions, so the same fee: read it once.
+                    let fee = match write_fee {
+                        Some(f) => f,
+                        None => *write_fee.insert(rpc.fetch_tx_meta_with_retry(&sigs[i])?.1),
+                    };
+                    metrics.record_tx(&ConfirmedTx { fee, ..ConfirmedTx::default() }, None);
+                    confirmed += 1;
+                } else {
+                    still_open.push(i);
+                }
+            }
+            open = still_open;
+        }
+        empty_windows = if confirmed == 0 { empty_windows + 1 } else { 0 };
+        if empty_windows >= MAX_UPLOAD_RETRIES {
+            return Err(format!("{MAX_UPLOAD_RETRIES} windows in a row confirmed no Write; {} chunks left", pending.len()));
+        }
+        if !pending.is_empty() {
+            eprintln!("info: {confirmed}/{} Writes confirmed in this window; {} chunks left", txs.len(), pending.len());
+        }
     }
 
     let seal_confirmed = send_with_blockhash_retry(rpc, "Seal", |bh| {
@@ -269,6 +329,7 @@ pub fn upload_and_seal_buffer(
         payer,
         &buffer_addr,
         proof_bytes,
+        None,
         priority_micro_lamports,
         concurrency,
         metrics,
@@ -737,7 +798,7 @@ fn cmd_verify(mut args: pico_args::Arguments) -> Result<(), String> {
                 format_address(&state_addr),
                 format_address(&buffer_addr)
             );
-            metrics.print_summary(started.elapsed().as_secs_f64());
+            metrics.print_summary(&rpc, started.elapsed().as_secs_f64());
             Ok(())
         }
         StepLoopOutcome::Accepted(st) => {
@@ -760,7 +821,7 @@ fn cmd_verify(mut args: pico_args::Arguments) -> Result<(), String> {
                     &mut metrics,
                 )?;
             }
-            metrics.print_summary(started.elapsed().as_secs_f64());
+            metrics.print_summary(&rpc, started.elapsed().as_secs_f64());
             Ok(())
         }
     }
@@ -889,7 +950,7 @@ fn cmd_resume(mut args: pico_args::Arguments) -> Result<(), String> {
                     &mut metrics,
                 )?;
             }
-            metrics.print_summary(started.elapsed().as_secs_f64());
+            metrics.print_summary(&rpc, started.elapsed().as_secs_f64());
             return Ok(());
         }
     }
@@ -928,6 +989,7 @@ fn cmd_resume(mut args: pico_args::Arguments) -> Result<(), String> {
                 &payer,
                 &buffer_addr,
                 &proof_bytes,
+                Some(&buf_acc.data[BUF_HEADER_LEN..]),
                 priority_micro_lamports,
                 concurrency,
                 &mut metrics,
@@ -988,7 +1050,7 @@ fn cmd_resume(mut args: pico_args::Arguments) -> Result<(), String> {
                 format_address(&state_addr),
                 format_address(&buffer_addr)
             );
-            metrics.print_summary(started.elapsed().as_secs_f64());
+            metrics.print_summary(&rpc, started.elapsed().as_secs_f64());
             Ok(())
         }
         StepLoopOutcome::Accepted(st) => {
@@ -1011,10 +1073,81 @@ fn cmd_resume(mut args: pico_args::Arguments) -> Result<(), String> {
                     &mut metrics,
                 )?;
             }
-            metrics.print_summary(started.elapsed().as_secs_f64());
+            metrics.print_summary(&rpc, started.elapsed().as_secs_f64());
             Ok(())
         }
     }
+}
+
+/// Uploads any file into a fresh buffer and seals it, then checks the hash the program sealed
+/// against the client's own Keccak-256 of the same bytes. Closes the buffer unless `--keep`.
+/// No proof check: the bytes need not be a proof.
+fn cmd_upload(mut args: pico_args::Arguments) -> Result<(), String> {
+    let keep = args.contains("--keep");
+    let url: String = args
+        .value_from_str("--url")
+        .map_err(|e| format!("--url required (no default cluster): {e}"))?;
+    let keypair_path: String = args
+        .value_from_str("--keypair")
+        .map_err(|e| format!("--keypair required: {e}"))?;
+    let program_str: String = args
+        .value_from_str("--program")
+        .map_err(|e| format!("--program required: {e}"))?;
+    let file: String = args
+        .value_from_str("--file")
+        .map_err(|e| format!("--file required: {e}"))?;
+    let priority_micro_lamports: u64 = args
+        .opt_value_from_str("--priority-micro-lamports")
+        .map_err(|e| format!("--priority-micro-lamports: {e}"))?
+        .unwrap_or(0);
+    let concurrency: usize = args
+        .opt_value_from_str("--concurrency")
+        .map_err(|e| format!("--concurrency: {e}"))?
+        .unwrap_or(DEFAULT_CONCURRENCY);
+    let remaining = args.finish();
+    if !remaining.is_empty() {
+        return Err(format!("unexpected arguments: {remaining:?}"));
+    }
+
+    let program_id = parse_address(&program_str)?;
+    let bytes = fs::read(&file).map_err(|e| format!("failed to read {file}: {e}"))?;
+    let payer = load_keypair(Path::new(&keypair_path))?;
+    let rpc = RpcClient::new(url);
+    let started = Instant::now();
+    let mut metrics = RunMetrics::default();
+
+    let buffer_addr = upload_and_seal_buffer(
+        &rpc,
+        &program_id,
+        &payer,
+        &bytes,
+        priority_micro_lamports,
+        concurrency,
+        &mut metrics,
+    )?;
+    println!("buffer={}", format_address(&buffer_addr));
+    let acc = rpc
+        .get_account_info(&buffer_addr)?
+        .ok_or_else(|| format!("buffer {} not found after Seal", format_address(&buffer_addr)))?;
+    let hdr = decode_buffer_header(&acc.data)?;
+    let client_hash = aten_verifier::proof_hash(&bytes);
+    println!("sealed_hash={}", hex::encode(hdr.proof_hash));
+    println!("client_hash={}", hex::encode(client_hash));
+    if hdr.state != BufferStateKind::Sealed || hdr.proof_hash != client_hash {
+        return Err(format!("buffer is {} with a hash other than the client's", hdr.state));
+    }
+    if !keep {
+        close_buffer_if_owned_authority(
+            &rpc,
+            &program_id,
+            &payer,
+            &buffer_addr,
+            priority_micro_lamports,
+            &mut metrics,
+        )?;
+    }
+    metrics.print_summary(&rpc, started.elapsed().as_secs_f64());
+    Ok(())
 }
 
 fn run() -> Result<(), String> {
@@ -1030,6 +1163,7 @@ fn run() -> Result<(), String> {
         "verify" => cmd_verify(args),
         "status" => cmd_status(args),
         "resume" => cmd_resume(args),
+        "upload" => cmd_upload(args),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -1054,6 +1188,21 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunks_to_write_covers_every_byte_and_skips_only_chunks_already_on_chain() {
+        let proof: Vec<u8> = (0..2_500u32).map(|i| (i % 251) as u8 + 1).collect();
+        let all = chunks_to_write(&proof, 1_023, None);
+        assert_eq!(all.iter().map(|&(o, c)| (o, c.len())).collect::<Vec<_>>(), [(0, 1_023), (1_023, 1_023), (2_046, 454)]);
+        assert_eq!(all.iter().flat_map(|c| c.1).copied().collect::<Vec<u8>>(), proof);
+
+        // An interrupted upload: the first chunk landed, the second has one byte missing, the last none.
+        let mut body = vec![0u8; proof.len()];
+        body[..2_045].copy_from_slice(&proof[..2_045]);
+        assert_eq!(chunks_to_write(&proof, 1_023, Some(&body)), [all[1], all[2]]);
+        body.copy_from_slice(&proof);
+        assert!(chunks_to_write(&proof, 1_023, Some(&body)).is_empty());
+    }
 
     fn sample_state(status: StateStatusKind, next_step: u16, n_steps: u16) -> DecodedStateHeader {
         DecodedStateHeader {
