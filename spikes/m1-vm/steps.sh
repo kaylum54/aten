@@ -3,6 +3,9 @@
 
 VM_DIR="$SPIKE/../m1-vm"
 AGAVE_VERSION=v4.4.2
+# Not milestone 0's v1.56 (D12): its rustc 1.89 cannot build ruint 1.19 from upstream's lockfile
+# (run 47759054520). Built for --arch v3 only.
+SBF_TOOLS=v1.57
 
 install_agave() {
   sh -c "$(curl -sSfL "https://release.anza.xyz/$AGAVE_VERSION/install")"
@@ -22,7 +25,7 @@ vm_compile() {
   # Upstream's lockfile pins the third-party crates to the versions upstream builds with.
   test -f Cargo.lock || cp "$UPSTREAM/Cargo.lock" Cargo.lock
   # --keep-going: report every crate that fails, not only the first.
-  measured vm_build cargo-build-sbf --arch v3 --tools-version v1.56 --manifest-path "$dir/Cargo.toml" \
+  measured vm_build cargo-build-sbf --arch v3 --tools-version "$SBF_TOOLS" --manifest-path "$dir/Cargo.toml" \
     --sbf-out-dir "$dir/target/deploy" -- --keep-going || status=$?
 
   echo "== crates that failed"
@@ -31,13 +34,14 @@ vm_compile() {
   grep -E "^error(\[E[0-9]+\])?:" "$OUT_DIR/vm_build.log" | sort | uniq -c | sort -rn | head -60 || true
   figure vm_build.failed_crates "$(grep -cE "could not compile" "$OUT_DIR/vm_build.log" || true)"
 
+  echo "SBF rustc: $("$HOME/.cache/solana/$SBF_TOOLS/platform-tools/rust/bin/rustc" --version 2>&1)"
   local so="$dir/target/deploy/m1_vm_program.so"
   if [ ! -f "$so" ]; then
     figure vm_build.program none
     return 1
   fi
   local tools objdump nm filt unstripped
-  tools="$(dirname "$(find "$HOME/.cache/solana" -path "*v1.56*" -name llvm-objdump -type f | head -1)")"
+  tools="$(dirname "$(find "$HOME/.cache/solana" -path "*$SBF_TOOLS*" -name llvm-objdump -type f | head -1)")"
   objdump="$tools/llvm-objdump" nm="$tools/llvm-nm" filt="$tools/llvm-cxxfilt"
   unstripped="$(find "$dir/target" -name m1_vm_program.so -not -path "*/deploy/*" | head -1)"
   echo "unstripped build: $unstripped"
