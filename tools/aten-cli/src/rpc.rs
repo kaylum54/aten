@@ -80,11 +80,18 @@ impl RpcClient {
             "method": method,
             "params": params,
         });
-        let resp = self
-            .agent
-            .post(&self.url)
-            .send_json(body)
-            .map_err(|e| format!("RPC {method} HTTP error: {e}"))?;
+        // A public RPC answers 429 when it is rate limiting. Wait and ask again: a request refused
+        // this way was not processed, and a resent transaction is deduplicated by its signature.
+        let mut waits = 0u64;
+        let resp = loop {
+            match self.agent.post(&self.url).send_json(&body) {
+                Err(ureq::Error::Status(429, _)) if waits < 20 => {
+                    waits += 1;
+                    thread::sleep(Duration::from_millis(500 * waits));
+                }
+                r => break r.map_err(|e| format!("RPC {method} HTTP error: {e}"))?,
+            }
+        };
         let val: Value = resp
             .into_json()
             .map_err(|e| format!("RPC {method} JSON decode error: {e}"))?;
@@ -408,6 +415,26 @@ pub fn format_address(addr: &Address) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_429_answer_is_retried() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for answer in [
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 38\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":7654}",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        assert_eq!(RpcClient::new(url).get_block_height(), Ok(7654));
+        server.join().unwrap();
+    }
 
     #[test]
     fn extract_custom_code_parses_solana_json_error() {
