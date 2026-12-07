@@ -2692,4 +2692,36 @@ mod tests {
         step(&p, 0, bytes, &mut clean_b).unwrap();
         assert_eq!(dirty_a, clean_b);
     }
+
+    #[test]
+    fn split_and_verify_reject_false_statement_fixture_at_oods() {
+        let bytes = include_bytes!("../../../tests/fixtures/wide_fib_cairo_log5_false.bincode");
+        let stmt = WideFibonacciStatement::new(5).unwrap();
+        assert!(matches!(
+            verify(bytes, &stmt),
+            Err(VerifierError::Verify(VerificationError::OodsNotMatching))
+        ));
+        assert!(matches!(
+            verify_syscall(bytes, &stmt),
+            Err(VerifierError::Verify(VerificationError::OodsNotMatching))
+        ));
+
+        let p = plan(&stmt).unwrap();
+        assert_eq!(p.step_kind(0), Some(StepKind::WalkAndTranscript));
+        assert_eq!(p.step_kind(1), Some(StepKind::OodsCheck));
+
+        let mut payload = vec![0u8; p.payload_len()];
+        assert_eq!(step(&p, 0, bytes, &mut payload).unwrap(), None);
+        assert!(matches!(
+            step(&p, 1, bytes, &mut payload),
+            Err(VerifierError::Verify(VerificationError::OodsNotMatching))
+        ));
+
+        let mut payload_sys = vec![0u8; p.payload_len()];
+        assert_eq!(step_syscall(&p, 0, bytes, &mut payload_sys).unwrap(), None);
+        assert!(matches!(
+            step_syscall(&p, 1, bytes, &mut payload_sys),
+            Err(VerifierError::Verify(VerificationError::OodsNotMatching))
+        ));
+    }
 }

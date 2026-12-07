@@ -46,6 +46,11 @@ pub const BASE: [&str; 3] = ["wide_fib_cairo_defaults", "wide_fib_cairo_log5", "
 /// what verifies them. Not part of the mutation corpus.
 pub const OVER_BUDGET: [&str; 1] = ["wide_fib_cairo_log14"];
 
+/// Bound proofs generated with real grinding for a trace that breaks an AIR constraint (one broken
+/// constraint in one row, produced by `tools/gen-fixture --break-constraint` without the prover's
+/// self-check). Every verifier must reject them at the out-of-domain check (`OodsNotMatching`).
+pub const FALSE_STATEMENTS: [&str; 1] = ["wide_fib_cairo_log5_false"];
+
 /// Proofs `tools/gen-fixture` made wrong on purpose (unbound transcript, wrong statement identifier,
 /// another configuration). Each must be rejected.
 pub const NAMED_REJECTS: [&str; 7] = [
@@ -309,10 +314,19 @@ pub fn load_fixtures() -> Vec<Fixture> {
         })
         .collect();
     let mut names: Vec<&str> = fixtures.iter().map(|f| f.name.as_str()).collect();
-    let mut known: Vec<&str> = BASE.iter().chain(&NAMED_REJECTS).chain(&OVER_BUDGET).copied().collect();
+    let mut known: Vec<&str> = BASE
+        .iter()
+        .chain(&NAMED_REJECTS)
+        .chain(&OVER_BUDGET)
+        .chain(&FALSE_STATEMENTS)
+        .copied()
+        .collect();
     names.sort();
     known.sort();
-    assert_eq!(names, known, "tests/fixtures/ must hold exactly BASE, NAMED_REJECTS and OVER_BUDGET");
+    assert_eq!(
+        names, known,
+        "tests/fixtures/ must hold exactly BASE, NAMED_REJECTS, OVER_BUDGET and FALSE_STATEMENTS"
+    );
     fixtures
 }
 

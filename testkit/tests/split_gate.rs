@@ -220,3 +220,56 @@ fn split_gate_flips_cairo_log5() {
         |f, visit| for_each_bit_flip(&f.statement, &f.fri_params, &f.proof, visit),
     );
 }
+
+/// Every false-statement fixture (real transcript binding, real OODS + FRI grinding, one broken
+/// AIR constraint in one row) must be rejected at `OodsNotMatching` by raw upstream, by the
+/// one-transaction sound core (`verify`), and by step 1 (`OodsCheck`) of the split verifier.
+#[test]
+fn false_statement_fixtures_are_rejected_at_oods() {
+    use aten_verifier::split::{StepKind, plan, step, step_syscall};
+    use aten_verifier::{VerifierError, WideFibonacciStatement};
+    use stwo::core::verifier::VerificationError;
+
+    for name in FALSE_STATEMENTS {
+        let f = fixture(name);
+
+        let raw_err = verify_native(&f.statement, &f.fri_params, &f.proof)
+            .expect_err("raw upstream must reject false-statement fixture");
+        assert_eq!(raw_err, "OodsNotMatching", "{name}: raw upstream");
+
+        let core_err = verify_sound_core(&f.statement, &f.fri_params, &f.proof)
+            .expect("false-statement fixture uses default config")
+            .expect_err("sound core verify must reject false-statement fixture");
+        assert_eq!(core_err, "4 Verify(OodsNotMatching)", "{name}: sound core");
+
+        let split_err = verify_split_core(&f.statement, &f.fri_params, &f.proof)
+            .expect("false-statement fixture uses default config")
+            .expect_err("split verifier must reject false-statement fixture");
+        assert_eq!(split_err, "4 Verify(OodsNotMatching)", "{name}: split core");
+
+        // Confirm exact step index and kind on both software and syscall hashers.
+        let stmt = WideFibonacciStatement::new(f.statement.log_n_rows).unwrap();
+        let p = plan(&stmt).unwrap();
+        assert_eq!(p.step_kind(0), Some(StepKind::WalkAndTranscript));
+        assert_eq!(p.step_kind(1), Some(StepKind::OodsCheck));
+
+        let mut payload_soft = vec![0u8; p.payload_len()];
+        assert_eq!(step(&p, 0, &f.proof, &mut payload_soft).unwrap(), None);
+        assert!(matches!(
+            step(&p, 1, &f.proof, &mut payload_soft),
+            Err(VerifierError::Verify(VerificationError::OodsNotMatching))
+        ));
+
+        let mut payload_sys = vec![0u8; p.payload_len()];
+        assert_eq!(step_syscall(&p, 0, &f.proof, &mut payload_sys).unwrap(), None);
+        assert!(matches!(
+            step_syscall(&p, 1, &f.proof, &mut payload_sys),
+            Err(VerifierError::Verify(VerificationError::OodsNotMatching))
+        ));
+
+        report(&format!(
+            "FALSE STATEMENT {name} ({} bytes): raw={raw_err}, verify={core_err}, split=step 1 OodsCheck ({split_err})\n",
+            f.proof.len()
+        ));
+    }
+}

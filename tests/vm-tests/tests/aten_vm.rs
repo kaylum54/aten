@@ -3071,3 +3071,87 @@ fn vm_profile_real_split_steps_0_4c() {
          4. adversarial_log14:        max_cu={max_cu_adv} ({max_step_adv}), max_peak_bump={max_heap_adv}"
     );
 }
+
+/// Step 0.4c: false-statement fixture (`wide_fib_cairo_log5_false.bincode`, one broken
+/// constraint in row 0 col 99, real transcript binding and real grinding) checked in LiteSVM
+/// through both `aten_profile.so` tag 20 (real split steps 0 and 1) and tag 3 (full-proof
+/// syscall verifier). Must pass Step 0 (`WalkAndTranscript`) and fail at Step 1 (`OodsCheck`)
+/// with `Custom(4)` (`OodsNotMatching`).
+#[test]
+fn vm_profile_false_statement_fixture_0_4c() {
+    use aten_verifier::split::{StepKind, plan, step_syscall};
+
+    let profile_bytes = load_so(profile_so_path(), "ATEN_PROFILE_SO");
+    let false_bytes = load_fixture("wide_fib_cairo_log5_false.bincode");
+    let stmt = WideFibonacciStatement::new(5).unwrap();
+    let p = plan(&stmt).unwrap();
+    assert_eq!(p.step_kind(0), Some(StepKind::WalkAndTranscript));
+    assert_eq!(p.step_kind(1), Some(StepKind::OodsCheck));
+
+    // Step 0 (`WalkAndTranscript`): succeeds (valid wire format, bindings, and PoW).
+    let mut payload = vec![0u8; p.payload_len()];
+    let r0 = run_in_litesvm_split_step(
+        &profile_bytes,
+        &false_bytes,
+        &payload,
+        &[20, 5, 0, 0],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(&r0, ERR_PROFILE_ONLY, "false_statement split step 0");
+    let (pb0, pl0, _, cnt0) =
+        parse_heap_stats(&r0.logs).expect("false_statement step 0 missing heap log");
+    assert!(pb0 > 0 && cnt0 > 0);
+    assert_eq!(step_syscall(&p, 0, &false_bytes, &mut payload).unwrap(), None);
+
+    // Step 1 (`OodsCheck`): must fail with Custom(4) (`OodsNotMatching`).
+    let r1 = run_in_litesvm_split_step(
+        &profile_bytes,
+        &false_bytes,
+        &payload,
+        &[20, 5, 1, 0],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(&r1, 4, "false_statement split step 1 OodsCheck");
+    assert!(
+        r1.logs.iter().any(|l| l.contains("OodsNotMatching")),
+        "expected OodsNotMatching in step 1 logs: {:?}",
+        r1.logs
+    );
+    let (pb1, pl1, _, cnt1) =
+        parse_heap_stats(&r1.logs).expect("false_statement step 1 missing heap log");
+    assert!(pb1 > 0 && cnt1 > 0);
+
+    // Full-proof syscall profile (tag 3): must also reject with Custom(4) (`OodsNotMatching`).
+    let r_full = run_in_litesvm(
+        &profile_bytes,
+        &false_bytes,
+        &[3, 5],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(&r_full, 4, "false_statement full-proof syscall profile");
+    assert!(
+        r_full.logs.iter().any(|l| l.contains("OodsNotMatching")),
+        "expected OodsNotMatching in full-proof logs: {:?}",
+        r_full.logs
+    );
+
+    println!(
+        "\n=== Step 0.4c False-Statement Fixture in LiteSVM (wide_fib_cairo_log5_false, {} B) ===\n  \
+         split step 0 WalkAndTranscript: cu={} peak_bump={} peak_live={} allocs={} outcome=Custom(99)\n  \
+         split step 1 OodsCheck:         cu={} peak_bump={} peak_live={} allocs={} outcome=Custom(4) (OodsNotMatching)\n  \
+         full-proof tag 3 (syscall):     cu={} outcome=Custom(4) (OodsNotMatching)",
+        false_bytes.len(),
+        r0.compute_units,
+        pb0,
+        pl0,
+        cnt0,
+        r1.compute_units,
+        pb1,
+        pl1,
+        cnt1,
+        r_full.compute_units,
+    );
+}
