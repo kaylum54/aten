@@ -2,6 +2,7 @@ extern crate alloc;
 
 mod config;
 mod decode;
+pub mod split;
 mod statement;
 #[cfg(any(test, feature = "test-params"))]
 pub mod syscall_keccak;
@@ -90,7 +91,11 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    const fn new(proof_hash: [u8; 32], statement_id: [u8; 32], config_id: [u8; 32]) -> Self {
+    pub(crate) const fn new(
+        proof_hash: [u8; 32],
+        statement_id: [u8; 32],
+        config_id: [u8; 32],
+    ) -> Self {
         Self {
             proof_hash,
             statement_id,
@@ -143,6 +148,14 @@ pub enum VerifierError {
     QueriedValuesCountMismatch { expected: usize, actual: usize },
     #[error("decoded proof allocation {alloc_bytes} exceeds budget {max} bytes")]
     AllocBudgetExceeded { alloc_bytes: usize, max: usize },
+    #[error("split step index {index} out of range for plan of {n_steps} steps")]
+    InvalidStepIndex { index: u16, n_steps: u16 },
+    #[error("split payload length {actual} does not match plan length {expected}")]
+    InvalidPayloadLength { expected: usize, actual: usize },
+    #[error("carried FRI query/evaluation length {actual} does not match expected {expected}")]
+    CarriedLengthMismatch { expected: usize, actual: usize },
+    #[error("corrupt or out-of-order split verification payload")]
+    SplitStateCorrupt,
     #[error("stwo verification failed: {0}")]
     Verify(#[from] VerificationError),
 }
@@ -167,6 +180,10 @@ impl VerifierError {
             VerifierError::NonCanonicalFieldElement => 14,
             VerifierError::QueriedValuesCountMismatch { .. } => 15,
             VerifierError::AllocBudgetExceeded { .. } => 16,
+            VerifierError::InvalidStepIndex { .. } => 17,
+            VerifierError::InvalidPayloadLength { .. } => 18,
+            VerifierError::CarriedLengthMismatch { .. } => 19,
+            VerifierError::SplitStateCorrupt => 20,
         }
     }
 }
