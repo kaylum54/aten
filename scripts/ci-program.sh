@@ -14,10 +14,10 @@ echo "=== 0. Verify vendored stwo visibility-only patch (D6) ==="
 bash scripts/check-upstream-patch.sh
 
 echo "=== 1. Build Solana SBF programs (aten and aten-profile) ==="
-cargo-build-sbf --arch v3 \
+cargo-build-sbf --arch v3 --tools-version v1.56 \
   --manifest-path programs/aten/Cargo.toml \
   --sbf-out-dir target/deploy
-cargo-build-sbf --arch v3 \
+cargo-build-sbf --arch v3 --tools-version v1.56 \
   --manifest-path programs/aten-profile/Cargo.toml \
   --sbf-out-dir target/deploy
 

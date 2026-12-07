@@ -11,7 +11,7 @@ cp "$SRC" "$SRC.orig"
 cp "$TEST" "$TEST.orig"
 trap 'mv "$SRC.orig" "$SRC"; mv "$TEST.orig" "$TEST"' EXIT
 
-build() { cargo-build-sbf --arch v3 --manifest-path programs/aten/Cargo.toml --sbf-out-dir target/deploy >/dev/null 2>&1; }
+build() { cargo-build-sbf --arch v3 --tools-version v1.56 --manifest-path programs/aten/Cargo.toml --sbf-out-dir target/deploy >/dev/null 2>&1; }
 tests() { (cd tests/vm-tests && cargo test --release --test split_vm >/dev/null 2>&1); }
 
 NORET='s/return Err(custom([A-Z_]*));//'
