@@ -33,3 +33,19 @@ Milestone 0's statement id names only the size of a test statement. A Cairo verd
 
 - Aten ships its own driver that takes a compiled Cairo program and produces a Keccak proof through upstream's library (`spikes/m1-keccak`, to become `tools/gen-cairo-fixture`). UNVERIFIED: whether `scarb prove` can select a Keccak channel. The roadmap's "from `scarb prove`" becomes "from a Scarb-built program" until that is checked.
 - Keccak proving measured 23 to 30 times slower than Blake2s on tiny programs (54.88 s against 2.40 s, 76.38 s against 2.55 s), peak memory 2.0 to 2.8 GB. The notes attribute it to a single-threaded proof-of-work grind; that is UNVERIFIED. Timing the grind separately is a follow-up, because prover cost decides who can use this.
+
+## D5. Upstream's compiled constraint code cannot run on SBPF v3 (7 December 2026)
+
+Run 47766232401 built upstream's Cairo verifier for SBPF v3 three ways: `cairo-air` at opt-level `s`, at `z`, and at `s` with inlining off. The stack-frame gate of milestone 0's D12 fails on all three. The linked programs hold 33, 30 and 31 functions that need more than a 4,096-byte frame, and 35,667, 25,506 and 26,681 stack accesses outside the function's own frame.
+
+- Two of the functions are whole-proof aggregates, about 160,000 bytes over: the spike's entry point and `CairoComponents::new`, which hold all the component slots by value. A split verifier never builds that value.
+- The rest are the generated `evaluate` functions of the components, up to 13,248 bytes over. They include `mul_opcode` and the Blake components, which the proofs of spike 1.0 use. The frame is the function's own locals: the largest moved by under 1% across the three builds.
+
+So step 1.1's measurement of the full upstream verifier in the VM is not run, and Aten does not link `CairoComponents` or upstream's generated `evaluate` functions into the program. Constraint evaluation reaches the chain by one of two routes, and spike 1.1b measures both before one is chosen:
+
+- **A, interpreted.** Each component's constraints become a straight-line program over field elements, generated off chain from the pinned upstream (its AIR data under `outputs/compiled_casm_air`, or its expression evaluator run over the same `evaluate` functions). One small interpreter runs them on chain with its values on the heap. This has no large frames, a far smaller program than the 3.9 to 5.5 MB measured here, and it can stop between any two operations, which is what the split needs.
+- **B, compiled in pieces.** The generated functions are split into pieces under the frame limit that share their values through the heap. This is a patch to generated upstream code for about thirty components.
+
+The gate is the same for both. On the host, for every component, on random inputs and on the fixtures' real out-of-domain points, the result equals upstream's own evaluation exactly. The generated data or code is rebuilt from the pinned commit by a script in the repository, and CI fails if it differs.
+
+Route A is preferred if its compute cost per constraint, measured in the VM, is within twice that of compiled code. The parts of verification that do not evaluate constraints (channel, proofs of work, FRI, Merkle decommitment) do not have this problem and are measured now, with the composition value supplied from the host.
