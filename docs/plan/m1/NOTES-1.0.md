@@ -382,4 +382,30 @@ From the source (`crates/stwo_run_and_prove_recursive_tree/src/fold.rs`), what a
 
 What a Keccak root would need, from the source, with no fork attempted: `prove_fold` is already generic over `MC: MerkleChannel` with `SimdBackend: BackendForChannel<MC>`, which Keccak satisfies. A fork would add a `ProofFormat` variant calling `prove_fold::<Keccak256MerkleChannel>`, a `HashDigest` impl for `Keccak256Hash`, a Keccak root circuit hash in the registry (computed with `compute_circuit_hash::<Keccak256MerkleHasher>`), and an output in the `circuit` byte format or bincode rather than the felt stream. UNVERIFIED: that `prove_circuit_assignment_with_channel` and `compute_circuit_hash` have no Blake2s-only bound further down.
 
-Figures: pending.
+### Runs 47738900488, 47746747090 and 47748312148: the leaf prover needs more than 13 GB
+
+- Run 47738900488 (`702a225`, no memory cap): the runner lost contact with GitHub after 54 minutes and no log survived. UNVERIFIED cause; the next run points to memory.
+- Run 47746747090 (`6d1d7a8`): `sudo systemd-run --scope` around each command ended it with SIGTERM after about 10 s. That was the wrapper, not the prover. It was replaced with a plain cgroup.
+- Run 47748312148 (`cc60054`), as printed:
+
+```
+FIGURE wrapper_selftest.cgroup.sleep ok
+FIGURE wrapper_selftest.cgroup.cap killed_exit_137
+FIGURE recursive_build.wall 7:24.19
+FIGURE recursive_build.peak_rss_kb 3047288
+FIGURE leaf_cairo1_tiny.wall 0:10.92
+FIGURE leaf_cairo1_tiny.peak_rss_kb 13634716
+FIGURE leaf_cairo1_tiny.outcome killed_memory_cap
+FIGURE leaf_simple_output.wall 0:10.94
+FIGURE leaf_simple_output.peak_rss_kb 13633988
+FIGURE leaf_simple_output.outcome killed_memory_cap
+Memory cgroup out of memory: Killed process 10456 (leaf-prover) total-vm:17292132kB, anon-rss:13602612kB, file-rss:32512kB
+Memory cgroup out of memory: Killed process 10512 (leaf-prover) total-vm:16332912kB, anon-rss:13602392kB, file-rss:31836kB
+no leaf proved; no fold to run
+```
+
+The first wall of the recursive route: upstream's `leaf_prover`, with upstream's smallest committed registry (`canonical_small_for_tests`), reaches the 13 GB cap within 11 s on both tasks, ours and upstream's own `simple_output` test task. No leaf was produced, so no fold ran and no root was measured. As the brief says, the step stops here. No larger runner and no smaller configuration were tried.
+
+Where in the leaf prover, from the source and the log (`crates/leaf_prover/src/prove_leaf.rs`): the log reaches the summary printed after `pad_to_targets` (lines 178-191), which comes after the Cairo proof (pow bits 16, trace log size 20). So the Cairo proof finished and the memory went in the steps after: `PreprocessedCircuit::preprocess_circuit` on the padded verifier circuit (line 196), then proving that circuit. The registry pads the verifier circuit's components to fixed log sizes (`default` config: `qm31_ops` 23, `blake_g_gate` 23, `eq` 20, `m31_to_u32` 20, `triple_xor` 19). So the circuit is 2^23 rows tall whatever the task. UNVERIFIED which of the two steps hit the cap; a tracing span per step would show it.
+
+What upstream documents: no README in the repository states a memory requirement for these binaries. Upstream's own CI runs the leaf prover's and the recursive tree's slow tests on `namespace-profile-starkware-libs-proving-dev-32-128-ubuntu-24-04-amd64` (`.github/workflows/proving-utils-ci.yml:49-68`). That label reads as 32 CPUs and 128 GB; this is inferred from the label name, not confirmed from Namespace's documentation.
