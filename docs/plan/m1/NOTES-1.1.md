@@ -100,3 +100,28 @@ The advisor's check of run 47763347764's disassembly (`vm_program.dis`, the `opt
 `scripts/check-stack-frames.sh` (main at `f3e3849`, merged here) is the gate; it replaces the symbol listing that came out empty. `vm_compile` now ends with it and `vm_measure` stops if it fails.
 
 `vm-frames` builds the program three times, each from a fresh target dir so every crate recompiles and prints its frame warnings: `s` (the build above), `z` (cairo-air inlines less), `s_noinline` (`-C llvm-args=-inline-threshold=0` in every crate, through `CARGO_TARGET_SBPFV3_SOLANA_SOLANA_RUSTFLAGS`; UNVERIFIED that cargo-build-sbf keeps a value already in that variable: a program size or frame count different from `s` shows it did). For each: program size, the flagged functions in the linked program as figures `vm_frames_<build>.present.<i> over_by=<bytes> <name>`, largest first, and the gate's output and exit code.
+
+### Run 47766232401 (`2357173`, step `vm-frames`): 33 functions over, at every setting
+
+| build | program bytes | symbols | flagged | flagged and linked | gate |
+|---|---|---|---|---|---|
+| `s` (cairo-air opt-level s) | 5,540,168 | 3,636 | 46 | 33 | exit 1 |
+| `z` | 3,945,944 | 4,442 | 43 | 30 | exit 1 |
+| `s_noinline` (`-inline-threshold=0`, all crates) | 3,897,096 | 5,415 | 57 | 31 | exit 1 |
+
+The `s_noinline` size and symbol count differ from `s`, so the flag reached the build. `s` here is 5,540,168 bytes against 5,410,160 in run 47763347764: this build includes `measured.rs` and the heap counter.
+
+At `s`, the linked functions over 4,096 bytes, by bytes over the limit (full names in the run log):
+
+- Two aggregates: `m1_vm_program::process_instruction` 160,704 and `cairo_air::cairo_components::CairoComponents::new` 155,328; also `memory_id_to_big::big_components_from_claim` 512.
+- 21 `FrameworkEval::evaluate` instances for `PointEvaluator` (the OODS constraint evaluation), from `partial_ec_mul_generic` 13,120, `mul_mod_builtin` 11,392 and `poseidon_aggregator` 6,656 down to `poseidon_3_partial_rounds_chain` 256. Among them are components a plain program uses: `mul_opcode` 576, `blake_compress_opcode` 704 and `blake_round` 448 (the bootloader hashes with Blake).
+- 9 `evaluate` instances for `InfoEvaluator` (run by `FrameworkComponent::new` when the components are built), from `mul_mod_builtin` 4,416 down to `add_mod_builtin` 128.
+
+Counts (computed from the list in the log): 33 = 3 aggregates + 21 `PointEvaluator` + 9 `InfoEvaluator`, over 21 distinct components or subroutines.
+
+What this shows:
+
+- Build settings do not fix it. `z` and inliner-off leave the same top functions with the same sizes to within 1% (for example `partial_ec_mul_generic` 13,120 / 13,248 / 13,248). The large frames are the functions' own locals, not inlined callees.
+- The two aggregates come from one struct. `CairoComponents` has 65 `Option<Component>` fields, and each component's `Eval` holds its own `CommonLookupElements`, a `LookupElements<128>` of 130 `SecureField`s (2,080 bytes). 65 such copies make up most of the 155,328 bytes; `process_instruction` holds the same struct, inlined from `verify_cairo_ex`. Fixes that do not touch what is checked: box each component, or never build the whole struct (Aten's split path builds and evaluates one component at a time). UNVERIFIED that boxing removes the temporary from `new`'s frame at opt-level `s`; the gate would show it.
+- The 30 `evaluate` instances are generated constraint code (`air_code_gen`). Each is one function per component, and a few are 3 to 4 times the limit. No setting shrinks them, and patching 30 generated functions by hand is not a small patch. Options, for the advisor: (a) change the code generator to split `evaluate` into calls each under 4,096 bytes and regenerate (a patch to upstream's generator, recorded in `DECISIONS.md`); (b) restrict Aten to the components a target program class uses and reject proofs that use others (a scope decision; it rejects more, never accepts more), though `mul_opcode` and the Blake components are in every bootloader proof; (c) for the split path, evaluate each component in its own transaction, which still needs each component's own `evaluate` under 4,096 bytes and so still needs (a) for the 21 listed.
+- Nothing has been measured: the gate fails at every setting tried, so `vm-measure` stops before the VM runs.
