@@ -108,6 +108,9 @@ jobs:
       - if: steps.has.outputs.yes
         name: Mutation check on the program's upload rules
         run: test ! -f scripts/bite-upload.sh || bash scripts/bite-upload.sh
+      - if: steps.has.outputs.yes && github.event.inputs.bite == 'true'
+        name: Mutation check on the program's split verification rules
+        run: test ! -f scripts/bite-split.sh || bash scripts/bite-split.sh
 
   buffer:
     runs-on: ubuntu-latest
