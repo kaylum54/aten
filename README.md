@@ -6,7 +6,7 @@ A Solana program that verifies S-two proofs.
 
 ## Status
 
-Early. A full-strength S-two proof verifies inside the Solana VM in tests (about 11.5M compute units, so it needs several transactions). The verification rules are in place and tested against a quarter of a million altered proofs. A proof can be uploaded in chunks and sealed. Splitting verification across transactions is being built, so no proof can be verified on a real cluster yet, and nothing is deployed. See [ROADMAP.md](ROADMAP.md).
+Early. The program takes a full-strength S-two proof in chunks, verifies it across many transactions and records the result in an account. This runs inside a real validator's limits: on a local `solana-test-validator` in CI the largest test proof (147,516 bytes) takes 181 transactions and 915,000 lamports in fees. The verification rules are tested against a quarter of a million altered proofs. The only statement it verifies so far is a test one (wide Fibonacci); proofs of Cairo programs are milestone 1. Nothing is deployed to a public cluster. See [ROADMAP.md](ROADMAP.md).
 
 **Unaudited. Do not use it to protect anything of value.**
 
