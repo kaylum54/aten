@@ -5,12 +5,12 @@
 # Bite check for the step 0.2 gate (tests/corpus.rs and tests/coverage.rs). Clones upstream at the
 # pinned commit, makes one copy per disabled check, and runs both test files against each copy
 # through cargo's `--config` patch override, which reaches the sound core's upstream too. Exits 0 only
-# if the tests pass on the unpatched copy and fail in each broken configuration, for the expected reason:
+# if the tests pass on the unbroken copy and fail in each broken configuration, for the expected reason:
 # - no-pow (FRI proof-of-work check off upstream): COUNT DRIFT. The sound core replays both
 #   proof-of-work checks itself before upstream runs, so its verdicts should not change; raw upstream's
 #   rejections of the changed nonces move from Fri(ProofOfWork) to later checks.
 # - no-merkle (trace-tree Merkle check off upstream): GATE FAILURE, the sound core accepts mutants.
-# - raw-as-core (feature `raw-as-core`, unpatched upstream): raw upstream stands in for the sound core,
+# - raw-as-core (feature `raw-as-core`, unbroken upstream): raw upstream stands in for the sound core,
 #   so the gate assertions must fail with GATE FAILURE.
 # Nothing in the repository is modified: the tracked files are copied into a temp folder, because the
 # patch rewrites Cargo.lock.
@@ -30,6 +30,10 @@ mkdir -p "$WORK/repo"
 
 git clone -q "$UPSTREAM" "$WORK/clean"
 git -C "$WORK/clean" -c advice.detachedHead=false checkout -q "$REV"
+# The split verifier needs the visibility-only patch (docs/UPSTREAM-PATCHES.md), so every copy takes the
+# vendored source, which scripts/check-upstream-patch.sh proves equal to this commit plus that patch.
+rm -rf "$WORK/clean/crates/stwo/src"
+cp -r "$WORK/repo/vendor/stwo/src" "$WORK/clean/crates/stwo/src"
 
 # make_copy NAME FILE OLD NEW: a copy of upstream with OLD replaced by NEW in FILE; OLD must occur exactly once.
 make_copy() {
@@ -67,7 +71,7 @@ status=0
 if run_gate clean clean; then
     echo "clean: gate tests pass (expected)"
 else
-    echo "clean: gate tests FAILED on unpatched upstream; see $WORK/clean.log"
+    echo "clean: gate tests FAILED on unbroken upstream; see $WORK/clean.log"
     grep -E "GATE FAILURE|COUNT DRIFT|panicked at|error(\[|:)" "$WORK/clean.log" | head -40 || true
     status=1
 fi
