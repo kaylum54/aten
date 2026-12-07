@@ -206,6 +206,42 @@ pub fn verify_sound_core(statement: &Statement, fri_params: &FriParams, proof_by
     }))
 }
 
+/// The split verifier's verdict: `aten_verifier::split::plan_test_small` when `fri_params` are the
+/// small test configuration's, `aten_verifier::split::plan` when they are the production
+/// configuration's, running every step `0..plan.n_steps()` with `step`. Returns `None` when
+/// `fri_params` matches neither pinned configuration.
+pub fn verify_split_core(statement: &Statement, fri_params: &FriParams, proof_bytes: &[u8]) -> Option<Result<(), String>> {
+    let (small, default) = sound_core_params();
+    let is_small = if *fri_params == small {
+        true
+    } else if *fri_params == default {
+        false
+    } else {
+        return None;
+    };
+    Some(no_panic(|| {
+        let stmt = WideFibonacciStatement::new(statement.log_n_rows).map_err(|e| error_code(&e))?;
+        let plan = if is_small {
+            aten_verifier::split::plan_test_small(&stmt).map_err(|e| error_code(&e))?
+        } else {
+            aten_verifier::split::plan(&stmt).map_err(|e| error_code(&e))?
+        };
+        let mut payload = vec![0u8; plan.payload_len()];
+        let mut verdict = None;
+        for idx in 0..plan.n_steps() {
+            let out = aten_verifier::split::step(&plan, idx, proof_bytes, &mut payload).map_err(|e| error_code(&e))?;
+            if idx + 1 < plan.n_steps() {
+                if out.is_some() {
+                    return Err("NonFinalVerdict".into());
+                }
+            } else {
+                verdict = out;
+            }
+        }
+        verdict.map(|_| ()).ok_or_else(|| "MissingFinalVerdict".into())
+    }))
+}
+
 thread_local! {
     /// Location (`file:line`) of the last panic on this thread, once [`quietly`] has run.
     pub static PANIC_AT: RefCell<String> = RefCell::default();
