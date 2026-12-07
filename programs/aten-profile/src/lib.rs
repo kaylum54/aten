@@ -47,6 +47,7 @@ fn log_phase_cu(label: &str) {
 /// - `tag 17`: single inner FRI layer alone (`[17, log_n_rows, inner_idx]`, 2 accounts: proof, ctx).
 /// - `tag 18`: last-layer check alone (`[18, log_n_rows]`, 2 accounts: proof, ctx).
 /// - `tag 19`: split-path zero-alloc walk without one-tx decode budget (`[19, log_n_rows]`, 1 account: proof).
+/// - `tag 20`: real `split::step_syscall` (`[20, log_n_rows, step_idx_lo, step_idx_hi]`, 2 accounts: proof, writable payload).
 pub fn process_instruction(
     _program_id: &Pubkey,
     accounts: &[AccountInfo],
@@ -213,6 +214,21 @@ pub fn process_instruction(
             let shape = ProofShape::for_default(&statement)
                 .map_err(|e| ProgramError::Custom(e.error_code()))?;
             split_profile::step_walk_split_no_budget(&proof_bytes, &shape, log_phase_cu)
+        }
+        20 => {
+            let payload_account = next_account_info(account_iter)?;
+            let mut payload_bytes = payload_account.try_borrow_mut_data()?;
+            let idx_lo = *instruction_data
+                .get(2)
+                .ok_or(ProgramError::InvalidInstructionData)?;
+            let idx_hi = *instruction_data
+                .get(3)
+                .ok_or(ProgramError::InvalidInstructionData)?;
+            let step_index = u16::from_le_bytes([idx_lo, idx_hi]);
+            let plan = aten_verifier::split::plan(&statement)
+                .map_err(|e| ProgramError::Custom(e.error_code()))?;
+            aten_verifier::split::step_syscall(&plan, step_index, &proof_bytes, &mut payload_bytes)
+                .map(|_| ())
         }
         _ => return Err(ProgramError::InvalidInstructionData),
     };
