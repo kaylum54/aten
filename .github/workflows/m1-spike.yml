@@ -1,0 +1,66 @@
+name: m1-spike
+
+# Milestone 1 measurement spike (docs/plan/m1/BRIEF-1.0-spike.md). Manual only.
+# The steps live in spikes/m1-keccak/ci.sh on the ref being run; this file only sets up the runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to run
+        required: false
+        default: t3/m1-spike
+      step:
+        description: Spike step to run (passed to spikes/m1-keccak/ci.sh)
+        required: false
+        default: baseline
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m1-spike-${{ github.event.inputs.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  UPSTREAM_REV: 303c0167b2cfaab57d1e4eb9e22bb76b605a6e28
+  OUT_DIR: ${{ github.workspace }}/m1-out
+
+jobs:
+  spike:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref }}
+      - name: Runner facts
+        run: |
+          git rev-parse HEAD
+          nproc
+          free -m
+          df -h / "$GITHUB_WORKSPACE"
+          # GNU time gives the peak memory figure (Maximum resident set size).
+          sudo apt-get install -y -qq time > /dev/null
+          /usr/bin/time --version
+      - name: Free disk space for the upstream build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - id: has
+        run: test -f spikes/m1-keccak/ci.sh && echo "yes=true" >> "$GITHUB_OUTPUT" || echo "no spikes/m1-keccak/ci.sh on this ref"
+      - if: steps.has.outputs.yes
+        name: Spike step ${{ github.event.inputs.step }}
+        env:
+          STEP: ${{ github.event.inputs.step }}
+        run: |
+          mkdir -p "$OUT_DIR"
+          bash spikes/m1-keccak/ci.sh "$STEP"
+      - if: always() && steps.has.outputs.yes
+        uses: actions/upload-artifact@v4
+        with:
+          name: m1-spike-${{ github.event.inputs.step }}-${{ github.run_id }}
+          path: ${{ env.OUT_DIR }}
+          if-no-files-found: ignore
+          retention-days: 30
