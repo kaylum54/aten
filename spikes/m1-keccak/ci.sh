@@ -50,25 +50,49 @@ baseline() {
   clone_upstream
   # Installs upstream's pinned nightly outside the timed build.
   cargo --version
-  measured build cargo build --release -p stwo-cairo-dev-utils --bin run_and_prove --bin verify
+  measured build cargo build --release -p stwo-cairo-dev-utils --bin run_and_prove --bin verify \
+    -p stwo-run-and-prove --bin stwo-run-and-prove
   install_scarb
   compile_program
 
-  local bin="$UPSTREAM/target/release"
+  BIN="$UPSTREAM/target/release"
+  local params="$SPIKE/params-baseline.json"
   cd "$OUT_DIR"
-  # Flag spellings differ between binaries; print both usages so a mismatch shows in one run.
-  "$bin/run_and_prove" --help
-  "$bin/verify" --help
-  measured prove_json "$bin/run_and_prove" --program "$PROGRAM" --program_type executable \
-    --params_json "$SPIKE/params-baseline.json" --proof_path "$OUT_DIR/baseline.json" --proof-format json
-  figure proof_json.bytes "$(stat -c %s "$OUT_DIR/baseline.json")"
-  measured verify "$bin/verify" --proof_path "$OUT_DIR/baseline.json" --channel_hash blake2s
-  figure verify.accepted yes
+  # Flag spellings differ between binaries; print every usage so a mismatch shows in one run.
+  "$BIN/run_and_prove" --help
+  "$BIN/stwo-run-and-prove" --help
+  "$BIN/verify" --help
 
-  # The same proof in upstream's compressed binary format, for its size only.
-  measured prove_binary "$bin/run_and_prove" --program "$PROGRAM" --program_type executable \
-    --params_json "$SPIKE/params-baseline.json" --proof_path "$OUT_DIR/baseline.bin" --proof-format binary
-  figure proof_binary.bytes "$(stat -c %s "$OUT_DIR/baseline.bin")"
+  # The adapter reads all 11 builtin pointers off the stack (bootloader_context), and the verifier
+  # needs the ECDSA and Keccak segments empty. So the program must declare all 11 builtins itself,
+  # or run under the bootloader, which does. A bare Scarb executable declares fewer (run 47730665905).
+  # A: upstream's own compiled Cairo 0 sample (sums 3 numbers, declares all 11 builtins).
+  candidate cairo0_array_sum "$BIN/run_and_prove" --program "$UPSTREAM/crates/stwo_run_and_prove/resources/array_sum.json" \
+    --program_type json --params_json "$params"
+  # B: the tiny Cairo 1 executable as the one task of upstream's simple bootloader.
+  printf '{"fact_topologies_path": null, "single_page": true, "tasks": [{"type": "Cairo1Executable", "path": "%s", "program_hash_function": "blake"}]}\n' \
+    "$PROGRAM" > "$OUT_DIR/bootloader-input.json"
+  candidate cairo1_tiny_bootloader "$BIN/stwo-run-and-prove" \
+    --program "$UPSTREAM/crates/cairo-program-runner-lib/resources/compiled_programs/bootloaders/simple_bootloader_compiled.json" \
+    --program_input "$OUT_DIR/bootloader-input.json" --prover_params_json "$params"
+
+  echo "== verdicts"; grep "\.verified " "$OUT_DIR/figures.txt"
+  grep -q "\.verified yes" "$OUT_DIR/figures.txt"
+}
+
+# candidate <name> <prover command without proof path or format>: proves to JSON and to binary,
+# then verifies the JSON proof with upstream's verify. A failure is recorded, not fatal.
+candidate() {
+  local name="$1"; shift
+  echo "== candidate $name"
+  local verified=no
+  if measured "$name.prove_json" "$@" --proof_path "$OUT_DIR/$name.json" --proof-format json; then
+    figure "$name.proof_json.bytes" "$(stat -c %s "$OUT_DIR/$name.json")"
+    measured "$name.prove_binary" "$@" --proof_path "$OUT_DIR/$name.bin" --proof-format binary &&
+      figure "$name.proof_binary.bytes" "$(stat -c %s "$OUT_DIR/$name.bin")"
+    measured "$name.verify" "$BIN/verify" --proof_path "$OUT_DIR/$name.json" --channel_hash blake2s && verified=yes
+  fi
+  figure "$name.verified" "$verified"
 }
 
 case "${1:-}" in
