@@ -50,6 +50,13 @@ use thiserror::Error;
 
 use crate::syscall_keccak::{SolanaKeccak256MerkleChannel, keccak256v};
 
+/// Keccak-256 of the proof bytes: the hash a [`Verdict`] carries, computed by the `sol_keccak256`
+/// syscall on chain. The program seals an uploaded proof with this same function, so the sealed
+/// hash and the verdict's hash cannot come from two implementations.
+pub fn proof_hash(bytes: &[u8]) -> [u8; 32] {
+    keccak256v(&[bytes]).0
+}
+
 /// Proof verification verdict bound to the exact proof bytes, statement, and configuration (D2, D5).
 ///
 /// Fields are private and there is no public constructor; the only way to obtain
@@ -314,8 +321,7 @@ where
 
     stwo_verify(&[&component], &mut channel, &mut commitment_scheme, proof)?;
 
-    let proof_hash = keccak256v(&[bytes]).0;
-    Ok(Verdict::new(proof_hash, statement_id, config_id(config)))
+    Ok(Verdict::new(proof_hash(bytes), statement_id, config_id(config)))
 }
 
 /// Verify `bytes` against `statement` using upstream software Keccak (`Keccak256MerkleChannel`)

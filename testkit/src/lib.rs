@@ -41,6 +41,11 @@ pub struct Statement {
 /// Bound proofs that the sound core accepts: the corpus's base proofs (`tests/fixtures/`, made by `tools/gen-fixture`).
 pub const BASE: [&str; 3] = ["wide_fib_cairo_defaults", "wide_fib_cairo_log5", "wide_fib_small"];
 
+/// Valid bound proofs above the one-transaction path's decode budget (DECISIONS.md D7): raw upstream
+/// accepts them, the sound core's `verify` refuses them with the budget error, and the split path is
+/// what verifies them. Not part of the mutation corpus.
+pub const OVER_BUDGET: [&str; 1] = ["wide_fib_cairo_log14"];
+
 /// Proofs `tools/gen-fixture` made wrong on purpose (unbound transcript, wrong statement identifier,
 /// another configuration). Each must be rejected.
 pub const NAMED_REJECTS: [&str; 7] = [
@@ -239,7 +244,7 @@ pub fn crashes_dir() -> PathBuf {
 }
 
 /// Every `tests/fixtures/*.json` with its proof, sorted by name. Checks the recorded size, and that the
-/// folder holds exactly [`BASE`] and [`NAMED_REJECTS`], so a new fixture cannot be skipped silently.
+/// folder holds exactly [`BASE`], [`NAMED_REJECTS`] and [`OVER_BUDGET`], so a new fixture cannot be skipped silently.
 pub fn load_fixtures() -> Vec<Fixture> {
     let mut paths: Vec<_> = std::fs::read_dir(fixtures_dir())
         .expect("tests/fixtures/ exists")
@@ -268,10 +273,10 @@ pub fn load_fixtures() -> Vec<Fixture> {
         })
         .collect();
     let mut names: Vec<&str> = fixtures.iter().map(|f| f.name.as_str()).collect();
-    let mut known: Vec<&str> = BASE.iter().chain(&NAMED_REJECTS).copied().collect();
+    let mut known: Vec<&str> = BASE.iter().chain(&NAMED_REJECTS).chain(&OVER_BUDGET).copied().collect();
     names.sort();
     known.sort();
-    assert_eq!(names, known, "tests/fixtures/ must hold exactly BASE and NAMED_REJECTS");
+    assert_eq!(names, known, "tests/fixtures/ must hold exactly BASE, NAMED_REJECTS and OVER_BUDGET");
     fixtures
 }
 

@@ -21,6 +21,21 @@ fn every_base_fixture_is_accepted() {
     }
 }
 
+/// A valid proof above the decode budget: upstream accepts it and the one-transaction path refuses it
+/// with the budget error (16), never with a verification error.
+#[test]
+fn over_budget_fixture_is_valid_upstream_and_refused_by_the_one_transaction_path() {
+    for name in OVER_BUDGET {
+        let f = fixture(name);
+        verify_native(&f.statement, &f.fri_params, &f.proof).unwrap_or_else(|e| panic!("{name}: raw upstream rejects it: {e}"));
+        let core = verify_sound_core(&f.statement, &f.fri_params, &f.proof).expect("made with the default configuration");
+        let code = core.expect_err("the one-transaction path must refuse a proof above its budget");
+        assert!(code.starts_with("16 "), "{name}: expected the budget error, got {code}");
+        report(&format!("over budget {name} ({} bytes): {code}
+", f.proof.len()));
+    }
+}
+
 /// Each wrong fixture from tools/gen-fixture, checked under the small configuration the sound core
 /// pins (`named:<fixture>`) and, where they differ, under the parameters it was made with
 /// (`named:<fixture> under its own parameters`; raw upstream only, the sound core has no such configuration).
