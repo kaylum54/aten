@@ -31,9 +31,21 @@ Heap: a 192 KiB frame is enough; 160 KiB is not. With the syscall, the cost spli
 
 ## Milestone 1: Cairo proofs
 
-Starts with a spike that picks the route: verify a Cairo proof directly, or verify the smaller proof that S-two's recursion produces. The spike also settles the hash channel, since the Cairo prover lists Blake2s and Poseidon252 and Solana has no Blake2s syscall.
+Scope: a proof of a Cairo program, made with the Keccak channel, verified on Solana. The route is decided (`docs/plan/m1/DECISIONS.md` D1): the Cairo proof is verified directly. The recursive root, which would keep on-chain cost fixed as programs grow, needs a larger machine than the spike had and is revisited after this milestone's gate.
 
-Then: the Cairo AIR verifier on chain, split across transactions, and a full path from `scarb prove` to a verdict on devnet.
+What changes against milestone 0, from the spike (`docs/plan/m1/NOTES-1.0.md`): the proof is 0.6 to 1.13 MB against 147 KB, there are 4 trees with columns of many sizes against 2 trees of one size, 2,188 sampled values against 108, and the verifier has to evaluate the Cairo AIR (42 components, 422 constraints on the larger proof).
+
+| Step | Work | Gate | Status |
+|---|---|---|---|
+| 1.0 Spike | Can a Cairo proof use the Keccak channel, how big is it, and which route. | Proofs made and verified by upstream's own verifier, shape recorded, route chosen. | Done. Keccak proofs of two programs verify with unmodified upstream. Direct route chosen. |
+| 1.1 Cairo verification in the VM, measured | Compile upstream's Cairo verifier as SBPF v3 and measure every part of it in the VM. | Compute units and heap for each part, per component for the constraint evaluation, and a list of cuts that fit one transaction each. | In progress. |
+| 1.2 Pinned verifier on the host | A verifier that returns an error for every bad input and accepts one pinned configuration and preprocessed root (D2), with a verdict that names the program and its output (D3). | Agrees with upstream on every altered proof; rejects every changed pin; a proof upstream accepts over a changed preprocessed column is rejected. | In progress. |
+| 1.3 Upload of a megabyte | Raise the upload limit to what one transaction can check, and make the client fast enough for a public RPC. | A buffer at the limit created, sealed and closed at the real limits; a 1.13 MB upload on a local validator in CI. | In progress. |
+| 1.4 Split Cairo verification | A step schedule from 1.1's measurements, then the steps, with a payload carried between transactions. | The split path gives the same verdict and error as 1.2's verifier on every altered proof. | Not started. |
+| 1.5 In the program | The Cairo statement in the program and the result account of D3. | Every interleaving of steps reaches the host verdict, at the real limits, on a local validator in CI. | Not started. |
+| 1.6 Devnet | A Cairo program's proof uploaded and verified on devnet. | The cost in transactions, compute units and fees recorded with every signature. | Not started. |
+
+Open questions this milestone has to answer, with where: whether any single component's constraint evaluation passes one transaction's compute limit (1.1); whether the program stays deployable in size (1.1); what a Cairo verification costs in total (1.4); how slow Keccak proving is on a program of real size, and why (D4, follow-up).
 
 Gate: a Cairo program's proof verified on devnet, with the cost in transactions and compute units recorded.
 
