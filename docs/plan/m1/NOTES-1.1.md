@@ -141,3 +141,7 @@ Setup, before any run. D5: the program no longer builds `CairoComponents` or cal
 At `cairo-air` opt-level `s`: program 699,672 bytes (5,540,168 with the components), 1,169 symbols, 47 functions flagged by the build, 2 of them linked, gate exit 1. Both are the spike's own code: `verify_core::verify` 4,992 bytes over and `process_instruction` 896 over. No upstream function over the limit is linked once `CairoComponents` is gone.
 
 Fix, in the spike's code only: `process_instruction` decodes `CairoProofForRustVerifier` field by field, each field boxed by a non-inlined function (bincode reads a struct as its fields in order, so the bytes read are the same); `verify` is split into `commit_traces` and `oods_and_values`, both non-inlined, and the 2,080-byte `CommonLookupElements` are drawn into a box in their own function. The order of operations does not change.
+
+### Run 47770291265 (`14b0143`): one function left over the frame
+
+Program 706,504 bytes, 1,179 symbols, 46 flagged, 1 linked: `verify_core::draw_elements`, 192 bytes over. Upstream's `CommonLookupElements::draw` was inlined into it, so its 2,048-byte powers array and the 2,080-byte result shared one frame. Fix: call `draw` through an opaque function pointer (`black_box`), so it keeps its own frame. Upstream code is not changed.

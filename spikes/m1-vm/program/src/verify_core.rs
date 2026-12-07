@@ -80,9 +80,13 @@ pub fn verify<MC: MerkleChannel>(proof: ProofParts<MC::H>, layout: &Layout) -> R
     oods_and_values::<MC>(stark_proof, layout, channel, commitment_scheme_verifier)
 }
 
+/// Upstream's `CommonLookupElements::draw`, called through an opaque function pointer so it is not
+/// inlined: inlined, its 2,048-byte powers array and the 2,080-byte result shared this frame, 192
+/// bytes over 4,096 (run 47770291265). Apart, each frame holds one of them.
 #[inline(never)]
-fn draw_elements(channel: &mut impl Channel) -> Box<CommonLookupElements> {
-    Box::new(CommonLookupElements::draw(channel))
+fn draw_elements<C: Channel>(channel: &mut C) -> Box<CommonLookupElements> {
+    let draw: fn(&mut C) -> CommonLookupElements = CommonLookupElements::draw;
+    Box::new(black_box(draw)(channel))
 }
 
 /// verify_cairo_ex from the commitments to the interaction tree's commitment.
