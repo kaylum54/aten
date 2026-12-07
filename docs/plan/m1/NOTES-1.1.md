@@ -145,3 +145,7 @@ Fix, in the spike's code only: `process_instruction` decodes `CairoProofForRustV
 ### Run 47770291265 (`14b0143`): one function left over the frame
 
 Program 706,504 bytes, 1,179 symbols, 46 flagged, 1 linked: `verify_core::draw_elements`, 192 bytes over. Upstream's `CommonLookupElements::draw` was inlined into it, so its 2,048-byte powers array and the 2,080-byte result shared one frame. Fix: call `draw` through an opaque function pointer (`black_box`), so it keeps its own frame. Upstream code is not changed.
+
+### Run 47771116882 (`03ea550`): upstream's `CommonLookupElements::draw` 128 bytes over
+
+Program 706,632 bytes, 1,180 symbols, 46 flagged, 1 linked: `cairo_air::relations::CommonLookupElements::draw` (monomorphized for the syscall channel), 128 bytes over. With `LookupElements::draw` inlined into it, the 2,048-byte powers array and the 2,080-byte result share its frame. The struct's field is private, so the spike cannot draw the elements without it. Fix: `patches/constraint-framework-draw-inline-never.patch`, `#[inline(never)]` on `LookupElements::draw` (a codegen hint; the same values in the same order). The first upstream patch for frame size.

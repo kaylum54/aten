@@ -1,0 +1,15 @@
+constraint-framework: keep LookupElements::draw out of its callers' frames (brief 1.1b step 1).
+Inlined into CommonLookupElements::draw, its 2,048-byte powers array and the 2,080-byte result
+share one frame, 128 bytes over SBPF v3's 4,096 (run 47771116882). A codegen hint only: the same
+values are drawn and computed in the same order; nothing the verifier checks changes.
+
+--- a/crates/constraint-framework/src/logup.rs	2026-12-07 07:27:32.021172511 +0000
++++ b/crates/constraint-framework/src/logup.rs	2026-12-07 07:27:32.029173192 +0000
+@@ -67,6 +67,7 @@
+     pub alpha_powers: [SecureField; N],
+ }
+ impl<const N: usize> LookupElements<N> {
++    #[inline(never)]
+     pub fn draw(channel: &mut impl Channel) -> Self {
+         let [z, alpha] = channel.draw_secure_felts(2).try_into().unwrap();
+         let mut cur = SecureField::one();
