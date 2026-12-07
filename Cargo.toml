@@ -10,6 +10,7 @@ exclude = [
     "crates/foldhash-patch",
     "tools/gen-fixture",
     "tests/vm-tests",
+    "spikes/m1-keccak",
     "vendor/stwo",
 ]
 

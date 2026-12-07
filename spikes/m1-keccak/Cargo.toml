@@ -1,0 +1,20 @@
+[package]
+name = "m1-driver"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Its own workspace, excluded from the root one: no Aten patch to `stwo` applies here.
+[workspace]
+
+[dependencies]
+bincode = "1.3"
+cairo-air = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28" }
+cairo-program-runner-lib = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28" }
+cairo-vm = "3.2.0"
+serde = "1"
+serde_json = "1"
+stwo = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28", features = ["prover"] }
+stwo-cairo-adapter = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28" }
+stwo-cairo-prover = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28" }

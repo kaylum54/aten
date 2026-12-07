@@ -95,9 +95,41 @@ candidate() {
   figure "$name.verified" "$verified"
 }
 
+# Step 2: the same two programs through our driver (src/main.rs), with Blake2s as a control and
+# Keccak. The driver verifies its own proof with upstream's verify_cairo and exits 1 if it fails.
+keccak() {
+  clone_upstream
+  install_scarb
+  compile_program
+  printf '{"fact_topologies_path": null, "single_page": true, "tasks": [{"type": "Cairo1Executable", "path": "%s", "program_hash_function": "blake"}]}\n' \
+    "$PROGRAM" > "$OUT_DIR/bootloader-input.json"
+
+  cd "$SPIKE"
+  # Upstream's lockfile pins the third-party crates to the versions upstream builds with.
+  test -f Cargo.lock || cp "$UPSTREAM/Cargo.lock" Cargo.lock
+  cargo --version
+  measured driver_build cargo build --release
+  local driver="$SPIKE/target/release/m1-driver" params="$SPIKE/params-baseline.json" failed=0
+  local array_sum="$UPSTREAM/crates/stwo_run_and_prove/resources/array_sum.json"
+  local bootloader="$UPSTREAM/crates/cairo-program-runner-lib/resources/compiled_programs/bootloaders/simple_bootloader_compiled.json"
+
+  cd "$OUT_DIR"
+  for channel in blake2s keccak; do
+    measured "cairo0_array_sum.$channel" "$driver" "$channel" "$params" "$OUT_DIR/cairo0_array_sum.$channel" \
+      "$array_sum" || failed=1
+    grep "^FIGURE" "$OUT_DIR/cairo0_array_sum.$channel.log" >> "$OUT_DIR/figures.txt" || true
+    measured "cairo1_tiny_bootloader.$channel" "$driver" "$channel" "$params" "$OUT_DIR/cairo1_tiny_bootloader.$channel" \
+      "$bootloader" "$OUT_DIR/bootloader-input.json" || failed=1
+    grep "^FIGURE" "$OUT_DIR/cairo1_tiny_bootloader.$channel.log" >> "$OUT_DIR/figures.txt" || true
+  done
+  echo "== verdicts"; grep "\.verified " "$OUT_DIR/figures.txt" || true
+  return "$failed"
+}
+
 case "${1:-}" in
   baseline) baseline ;;
-  *) echo "unknown step '${1:-}' (known: baseline)"; exit 2 ;;
+  keccak) keccak ;;
+  *) echo "unknown step '${1:-}' (known: baseline, keccak)"; exit 2 ;;
 esac
 
 echo "== figures"

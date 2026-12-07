@@ -33,3 +33,45 @@ Fix, one run trying both (no verifier change):
 - B: the tiny Cairo 1 executable as the single task of upstream's simple bootloader, proved with `stwo-run-and-prove`.
 
 Each is proved to JSON and to binary, and the JSON proof is checked by upstream's `verify`.
+
+### Run 47732317390 (`55888e7`): both candidates verify
+
+As printed by the run:
+
+```
+FIGURE build.wall 9:16.98
+FIGURE build.peak_rss_kb 2815864
+FIGURE program.bytecode_words 53
+FIGURE cairo0_array_sum.prove_json.wall 0:06.31
+FIGURE cairo0_array_sum.prove_json.peak_rss_kb 1504340
+FIGURE cairo0_array_sum.proof_json.bytes 8033672
+FIGURE cairo0_array_sum.prove_binary.wall 0:06.00
+FIGURE cairo0_array_sum.prove_binary.peak_rss_kb 1486244
+FIGURE cairo0_array_sum.proof_binary.bytes 500689
+FIGURE cairo0_array_sum.verify.wall 0:00.02
+FIGURE cairo0_array_sum.verify.peak_rss_kb 16824
+FIGURE cairo0_array_sum.verified yes
+FIGURE cairo1_tiny_bootloader.prove_json.wall 0:07.38
+FIGURE cairo1_tiny_bootloader.prove_json.peak_rss_kb 2172604
+FIGURE cairo1_tiny_bootloader.proof_json.bytes 11142934
+FIGURE cairo1_tiny_bootloader.prove_binary.wall 0:06.83
+FIGURE cairo1_tiny_bootloader.prove_binary.peak_rss_kb 2041148
+FIGURE cairo1_tiny_bootloader.proof_binary.bytes 912923
+FIGURE cairo1_tiny_bootloader.verify.wall 0:00.04
+FIGURE cairo1_tiny_bootloader.verify.peak_rss_kb 22088
+FIGURE cairo1_tiny_bootloader.verified yes
+```
+
+Upstream's `binary` format is bincode compressed with bzip2 (`cairo-air/src/utils.rs`, `binary_serialize_to_file`), so these binary sizes are compressed sizes.
+
+## Step 2: Keccak through the library
+
+Setup, from `spikes/m1-keccak/ci.sh keccak`:
+
+- Driver: `spikes/m1-keccak/src/main.rs`, its own Cargo workspace (excluded in the root `Cargo.toml`), depending on upstream crates by git at the pinned commit, with no Aten patch applied. Upstream's `Cargo.lock` is copied in on the runner so third-party crates match upstream's.
+- It runs each program with the configuration of `stwo_run_and_prove` (`cairo_run_program`, then `adapt`), calls `prove_cairo::<MC>`, converts to `CairoProofForRustVerifier`, writes plain bincode (Aten's encoding) and upstream's bzip2 binary, decodes the bincode bytes and verifies them with `verify_cairo::<MC>`. A panic in the verifier counts as a rejection. The driver exits 1 if the proof does not verify.
+- Channels: `Blake2sMerkleChannel` as a control (its figures should match step 1) and `Keccak256MerkleChannel`. Same parameters file as step 1; `prove_cairo` ignores its `channel_hash` field.
+- No patch to upstream: `prove_cairo` needs only `SimdBackend: BackendForChannel<MC>`, implemented for Keccak (`crates/stwo/src/prover/backend/simd/mod.rs:43`). The CLI's `serialize_proof_to_file` also needs `CairoSerialize` on the hash, which Keccak lacks, so the driver calls `binary_serialize_to_file` directly.
+- Shape figures for step 3 are printed in the same run.
+
+Figures: pending.
