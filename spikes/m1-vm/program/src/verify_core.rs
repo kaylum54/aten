@@ -4,12 +4,17 @@
 //! the mask offsets, the preprocessed columns read and the constraint value come from the host in a
 //! `Layout`. A measuring tool for brief 1.1b step 1: with the constraint value supplied, it proves
 //! nothing, and the program never reports a proof as accepted.
+//!
+//! Every function here fits SBPF v3's 4,096-byte frame (D12): run 47769111439 found the single
+//! `verify` 4,992 bytes over, holding the whole proof and the 2,080-byte lookup elements. So the
+//! proof's large fields are boxed (`ProofParts`), the elements are drawn into a box in their own
+//! frame, and the two halves of the verification are separate non-inlined functions.
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cairo_air::CairoProofForRustVerifier;
-use cairo_air::claims::logup_sum;
+use cairo_air::claims::{CairoClaim, CairoInteractionClaim, logup_sum};
 use cairo_air::components::memory_address_to_id::MEMORY_ADDRESS_TO_ID_SPLIT;
 use cairo_air::relations::CommonLookupElements;
 use cairo_air::verifier::{INTERACTION_POW_BITS, verify_claim};
@@ -21,18 +26,27 @@ use stwo::core::circle::CirclePoint;
 use stwo::core::fields::qm31::{SECURE_EXTENSION_DEGREE, SecureField};
 use stwo::core::pcs::{CommitmentSchemeVerifier, TreeVec};
 use stwo::core::poly::circle::CanonicCoset;
+use stwo::core::proof::StarkProof;
 use stwo::core::proof_of_work::OODS_POW_BITS;
 use stwo::core::verifier::{COMPOSITION_LOG_SPLIT, PREPROCESSED_TRACE_IDX};
 use stwo_cairo_common::memory::LOG_MEMORY_ADDRESS_BOUND;
+use stwo_cairo_common::preprocessed_columns::preprocessed_trace::PreProcessedTraceVariant;
 
 use crate::layout::Layout;
 use crate::phase;
 
-pub fn verify<MC: MerkleChannel>(
-    proof: CairoProofForRustVerifier<MC::H>,
-    layout: &Layout,
-) -> Result<(), &'static str> {
-    let CairoProofForRustVerifier {
+/// The fields of `CairoProofForRustVerifier`, in its order, the large ones on the heap.
+pub struct ProofParts<H: stwo::core::vcs_lifted::merkle_hasher::MerkleHasherLifted> {
+    pub claim: Box<CairoClaim>,
+    pub interaction_pow: u64,
+    pub interaction_claim: Box<CairoInteractionClaim>,
+    pub stark_proof: Box<StarkProof<H>>,
+    pub channel_salt: u32,
+    pub preprocessed_trace_variant: PreProcessedTraceVariant,
+}
+
+pub fn verify<MC: MerkleChannel>(proof: ProofParts<MC::H>, layout: &Layout) -> Result<(), &'static str> {
+    let ProofParts {
         claim,
         interaction_pow,
         interaction_claim,
@@ -54,6 +68,34 @@ pub fn verify<MC: MerkleChannel>(
     let pcs_config = stark_proof.config;
     pcs_config.fri_params.mix_into(channel);
     let commitment_scheme_verifier = &mut CommitmentSchemeVerifier::<MC>::new(pcs_config);
+    commit_traces::<MC>(
+        &claim,
+        interaction_pow,
+        &interaction_claim,
+        &stark_proof,
+        preprocessed_trace_variant,
+        channel,
+        commitment_scheme_verifier,
+    )?;
+    oods_and_values::<MC>(stark_proof, layout, channel, commitment_scheme_verifier)
+}
+
+#[inline(never)]
+fn draw_elements(channel: &mut impl Channel) -> Box<CommonLookupElements> {
+    Box::new(CommonLookupElements::draw(channel))
+}
+
+/// verify_cairo_ex from the commitments to the interaction tree's commitment.
+#[inline(never)]
+fn commit_traces<MC: MerkleChannel>(
+    claim: &CairoClaim,
+    interaction_pow: u64,
+    interaction_claim: &CairoInteractionClaim,
+    stark_proof: &StarkProof<MC::H>,
+    preprocessed_trace_variant: PreProcessedTraceVariant,
+    channel: &mut MC::C,
+    commitment_scheme_verifier: &mut CommitmentSchemeVerifier<MC>,
+) -> Result<(), &'static str> {
     let preprocessed_trace = preprocessed_trace_variant.to_preprocessed_trace();
     let mut log_sizes = claim.log_sizes();
     log_sizes.insert(PREPROCESSED_TRACE_IDX, preprocessed_trace.log_sizes());
@@ -68,7 +110,7 @@ pub fn verify<MC: MerkleChannel>(
         return Err("interaction proof of work");
     }
     channel.mix_u64(interaction_pow);
-    let interaction_elements = CommonLookupElements::draw(channel);
+    let interaction_elements = draw_elements(channel);
     phase("interaction_pow_and_elements");
 
     // The public data's part of the lookup sum on its own (logup_sum below computes it again).
@@ -81,15 +123,24 @@ pub fn verify<MC: MerkleChannel>(
         .count();
     msg!("public memory entries: {}", n_entries);
     phase("count_public_entries");
-    if logup_sum(&claim, &interaction_elements, &interaction_claim) != SecureField::zero() {
+    if logup_sum(claim, &interaction_elements, interaction_claim) != SecureField::zero() {
         return Err("logup sum");
     }
     phase("logup_sum");
     interaction_claim.mix_into(channel);
     commitment_scheme_verifier.commit(stark_proof.commitments[2], &log_sizes[2], channel);
     phase("commit_interaction");
+    Ok(())
+}
 
-    // verify_ex, with the components' values from the layout.
+/// verify_ex, with the components' values from the layout.
+#[inline(never)]
+fn oods_and_values<MC: MerkleChannel>(
+    stark_proof: Box<StarkProof<MC::H>>,
+    layout: &Layout,
+    channel: &mut MC::C,
+    commitment_scheme_verifier: &mut CommitmentSchemeVerifier<MC>,
+) -> Result<(), &'static str> {
     let n_preprocessed_columns =
         commitment_scheme_verifier.trees[PREPROCESSED_TRACE_IDX].column_log_sizes.len();
     let split_composition_log_degree_bound =
@@ -138,8 +189,9 @@ pub fn verify<MC: MerkleChannel>(
     if composition_oods_eval != layout.composition_eval {
         return Err("composition OODS value does not match the host's constraint value");
     }
+    let StarkProof(commitment_scheme_proof) = *stark_proof;
     commitment_scheme_verifier
-        .verify_values(sample_points, stark_proof.0, channel)
+        .verify_values(sample_points, commitment_scheme_proof, channel)
         .map_err(|_| "verify_values (Merkle and FRI)")?;
     phase("verify_values");
     Ok(())

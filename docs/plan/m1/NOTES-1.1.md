@@ -135,3 +135,9 @@ Setup, before any run. D5: the program no longer builds `CairoComponents` or cal
 - Checks before any figure: natively, upstream accepts the valid proof and rejects the tampered one (first limb of `sampled_values[1][0][0]` plus one), and the host's constraint value equals the valid proof's composition value; in the VM, the valid proof returns 99, the tampered proof with its own honestly computed layout returns 1, and the valid proof with the constraint value plus one returns 1.
 - The stack-frame gate runs on this build at the end of `vm_compile`; the step stops there if it fails.
 - Printed per proof: layout size and shape, compute units per part from `decode` to `verify_values`, the VM's heap line, and the native run's heap figures, each tagged with the `cairo-air` opt-level.
+
+### Run 47769111439 (`f6b1cae`): the core program, 699,672 bytes, two own functions over the frame
+
+At `cairo-air` opt-level `s`: program 699,672 bytes (5,540,168 with the components), 1,169 symbols, 47 functions flagged by the build, 2 of them linked, gate exit 1. Both are the spike's own code: `verify_core::verify` 4,992 bytes over and `process_instruction` 896 over. No upstream function over the limit is linked once `CairoComponents` is gone.
+
+Fix, in the spike's code only: `process_instruction` decodes `CairoProofForRustVerifier` field by field, each field boxed by a non-inlined function (bincode reads a struct as its fields in order, so the bytes read are the same); `verify` is split into `commit_traces` and `oods_and_values`, both non-inlined, and the 2,080-byte `CommonLookupElements` are drawn into a box in their own function. The order of operations does not change.
