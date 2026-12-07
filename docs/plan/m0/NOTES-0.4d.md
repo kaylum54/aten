@@ -204,7 +204,7 @@ Rejection: 227 inputs (the 226 differential mutants and the false-statement fixt
 | step log | 110 renamed | whole path |
 | index runs its own operation | 115 always step 0 | whole path |
 | verdict equals binding | 122 hash comparison removed | `the_last_step_requires_the_verdict_to_equal_the_binding` |
-| accepted is logged | 128 stores no verdict (`Some(v).filter(|_| false)`; deleting the line does not build, the type of `verdict` is then unknown), 157 renamed | whole path |
+| accepted is logged | 128 stores no verdict (`Some(v).filter(\|_\| false)`; deleting the line does not build, the type of `verdict` is then unknown), 157 renamed | whole path |
 | CloseState data length | 171 NORET | `wrong_data_length_is_refused_for_every_tag` |
 | state owned, creator signs (Close) | 173, 174 deleted | `accounts_not_owned_by_the_program_are_refused`, `close_state_by_a_non_creator_is_refused` |
 | recipient is not the state | 176 NORET | `close_state_to_itself_is_refused` |
