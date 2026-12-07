@@ -32,7 +32,7 @@ Options:
 - `--keep`: keep the sealed buffer and Accepted state accounts open instead of closing them and reclaiming rent.
 - `--force`: skip native host split verification before sending transactions. By default `aten-cli` runs every step of `aten_verifier::split` locally and refuses to spend fees on an invalid proof.
 - `--priority-micro-lamports <u64>`: attach a `SetComputeUnitPrice` instruction to each transaction (default `0`, no priority fee). When non-zero, `Write` chunks shrink automatically from `1,023` bytes to `979` bytes so every transaction stays at or below Solana's `1,232`-byte packet limit.
-- `--concurrency <n>`: maximum concurrent in-flight `Write` chunk transactions (default `8`). Lost or expired chunk confirmations are retried automatically.
+- `--concurrency <n>`: maximum concurrent in-flight `Write` chunk transactions (default `8`). Lost or expired chunk confirmations are retried automatically. When the RPC answers 429 (rate limit) the client waits and asks again; on the public devnet RPC use `--concurrency 2` and expect the largest proof to take about a quarter of an hour.
 - `--max-steps <n>`: stop after submitting `<n>` `VerifyStep` transactions without closing accounts (useful for testing interruption and resume).
 - `--dry-run`: run native preflight, build every transaction using throwaway in-memory keypairs, verify every wire size against `1,232` bytes, and print sizes and base fee totals without touching the network or any keypair file.
 
@@ -86,12 +86,12 @@ What `Accepted` does not mean:
 
 ## Measured costs
 
-Figures below were measured against a real `solana-test-validator` on a clean Ubuntu GitHub runner (CI run `47732521981`, branch `t3/e2e-try`, `aten.so` `563,400` B, SHA-256 `8803ddcb5c09423058aed73525cae8133457439b593d268ab9f91c99e36bc4c3`, `priority=0`, `--keep` off, all 6 scenarios passing). These measurements come from the split library before the Review I step-order fix (`+2` bytes for `next_step` in the state payload); post-fix validator rent and CU figures will be updated from the post-fix CI run (only rent and step CU move slightly; transaction counts and base fees stay identical).
+Figures below were measured against a real `solana-test-validator` (Agave 4.4.2) on a clean Ubuntu GitHub runner: CI run `47751639940`, branch `t3/sbpf-v3`, the SBPF v3 build of `aten.so` (`527,632` B, SHA-256 `ef85b353fd4c33af06c6f9b4c049b72cb49093737566e7a2a78281a3399957f5`), `priority=0`, all 6 scenarios passing. Totals include closing both accounts.
 
 | Fixture | Proof (B) | Write txs (1,023 B) | VerifyStep txs | Total txs | Base fee (lamports) | Rent locked (lamports, returned on close) | Validator wall (s) | Largest step CU |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `wide_fib_cairo_log5` (`log 5`) | 23,788 | 24 | 14 | 43 | 225,000 | 218,042,880 | 8.33 | 1,038,168 |
-| `wide_fib_cairo_defaults` (`log 10`) | 72,220 | 71 | 23 | 99 | 505,000 | 555,268,800 | 14.66 | 1,035,747 |
-| `wide_fib_cairo_log14` (`log 14`) | 147,516 | 145 | 31 | 181 | 915,000 | 1,079,440,320 | 22.18 | 1,034,965 |
+| `wide_fib_cairo_log5` (`log 5`) | 23,788 | 24 | 14 | 43 | 225,000 | 218,056,800 | 8.32 | 1,008,235 |
+| `wide_fib_cairo_defaults` (`log 10`) | 72,220 | 71 | 23 | 99 | 505,000 | 555,282,720 | 14.66 | 1,006,081 |
+| `wide_fib_cairo_log14` (`log 14`) | 147,516 | 145 | 31 | 181 | 915,000 | 1,079,454,240 | 22.21 | 1,005,117 |
 
 Every step transaction requests `1,400,000` CU and a `256 KiB` heap frame. Rent locked in the buffer and state accounts is returned in full when closed (default behavior without `--keep`).

@@ -6,7 +6,7 @@ A Solana program that verifies S-two proofs.
 
 ## Status
 
-Early. The program takes a full-strength S-two proof in chunks, verifies it across many transactions and records the result in an account. This runs inside a real validator's limits: on a local `solana-test-validator` in CI the largest test proof (147,516 bytes) takes 181 transactions and 915,000 lamports in fees. The verification rules are tested against a quarter of a million altered proofs. The only statement it verifies so far is a test one (wide Fibonacci); proofs of Cairo programs are milestone 1. Nothing is deployed to a public cluster. See [ROADMAP.md](ROADMAP.md).
+Early. The program takes a full-strength S-two proof in chunks, verifies it across many transactions and records the result in an account. It is deployed on devnet, where the largest test proof (147,516 bytes) was verified in 185 transactions for 935,000 lamports in fees; the program id, the result account and every signature are in [docs/devnet](docs/devnet/README.md). The same path runs on a local `solana-test-validator` in CI. The verification rules are tested against a quarter of a million altered proofs. The only statement it verifies so far is a test one (wide Fibonacci); proofs of Cairo programs are milestone 1. Nothing is deployed to mainnet, and nothing is audited. See [ROADMAP.md](ROADMAP.md).
 
 **Unaudited. Do not use it to protect anything of value.**
 
