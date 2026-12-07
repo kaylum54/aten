@@ -5,9 +5,16 @@
 //! no account code, reads no clock and no remaining-compute counter, and compiles
 //! identically for host and Solana SBF (`no_std` + `alloc`).
 //!
-//! # Determinism and error handling
+//! # Determinism, step order, and error handling
 //!
 //! Every step is a pure deterministic function of `(plan, index, proof_bytes, payload)`.
+//! `payload` carries its own `next_step: u16` counter at [`OFF_NEXT_STEP`] (`152`):
+//! - Step `0` requires the entire `payload` slice to be zero (`SplitStateCorrupt` otherwise).
+//! - Every step requires `index == next_step` before dispatch (`StepOutOfOrder { expected, got }`
+//!   otherwise) and writes `next_step = index + 1` only on `Ok`, as its last write.
+//!
+//! Starting from an all-zero `payload`, any sequence of `step` calls that returns
+//! `Ok(Some(Verdict))` ran every step `0..plan.n_steps()` exactly once in order.
 //! A step may write intermediate bytes into `payload` before returning `Err`; **on any
 //! error, the caller must discard the payload** (on Solana, returning the error from the
 //! transaction reverts all account writes atomically).
@@ -34,15 +41,20 @@
 //! | `72` | `32` | `oods_point: CirclePoint<QM31>` | Out-of-domain sample point `(x, y)` |
 //! | `104` | `16` | `quotient_coeff: QM31` | FRI quotient combination coefficient |
 //! | `120` | `32` | `fri_commit_digest: [u8; 32]` | Channel digest immediately before `FriVerifier::commit` |
-//! | `152` | `4 * n_inner` | `off_fri_inner_layers: [u32; n_inner]` | Proof byte offset of each inner FRI layer |
+//! | `152` | `2` | `next_step: u16` | Next permitted step index (`0..=n_steps`); advanced on `Ok` |
+//! | `154` | `4 * n_inner` | `off_fri_inner_layers: [u32; n_inner]` | Proof byte offset of each inner FRI layer |
 //! | `off_trace_positions` | `4 * q_max` | `trace_query_positions: [u32; q_max]` | First `q` entries: sorted distinct trace queries |
 //! | `off_layer_positions` | `4 * q_max` | `cur_layer_positions: [u32; q_max]` | First `cur_layer_len` entries: active FRI queries |
 //! | `off_layer_evals` | `16 * q_max` | `cur_layer_evals: [QM31; q_max]` | First `cur_layer_len` entries: answers / folded evals |
 //! | `off_line_coeffs` | `48 * n_lc` | `line_coeffs: [(QM31, QM31, QM31); n_lc]` | Precomputed complex-conjugate line coefficients |
 //!
-//! Every read from `payload` checks `payload.len() == plan.payload_len()` and bounds-checks
-//! all offsets and indices; a wrong-sized payload returns [`VerifierError::InvalidPayloadLength`]
-//! and never panics.
+//! Every read from `payload` checks `payload.len() == plan.payload_len()`
+//! ([`VerifierError::InvalidPayloadLength`]), bounds-checks offsets and indices, requires
+//! carried query positions to be strictly increasing and inside their domain
+//! ([`VerifierError::SplitStateCorrupt`]), and requires `oods_point` to lie on the unit
+//! circle outside the `CM31` subfield ([`VerifierError::SplitStateCorrupt`]). Any other
+//! inconsistency in a payload that the ordered steps did not write may panic; on Solana a
+//! panic aborts the transaction and reverts all writes, which is a rejection.
 
 use alloc::string::ToString;
 use alloc::vec;
@@ -91,8 +103,11 @@ use crate::statement::{ProofShape, Statement, StatementInternal};
 use crate::syscall_keccak::{SolanaKeccak256Channel, SolanaKeccak256MerkleChannel};
 use crate::{Verdict, VerifierError, bind_transcript, proof_hash};
 
-/// Fixed byte length of the scalar prefix in every split verification payload (`0..152`).
-pub const PAYLOAD_FIXED_HEADER_LEN: usize = 152;
+/// Fixed byte length of the scalar prefix in every split verification payload (`0..154`).
+pub const PAYLOAD_FIXED_HEADER_LEN: usize = 154;
+
+/// Byte offset of the `next_step: u16` counter inside the split verification payload.
+pub const OFF_NEXT_STEP: usize = 152;
 
 /// Maximum query rows evaluated per [`StepKind::AnswersBatch`] step (D9: split from 18 to 12
 /// after VM measurement showed 18 rows took 1,275,824 CU > 1,200,000 CU limit).
@@ -522,11 +537,22 @@ fn write_qm31(buf: &mut [u8], off: usize, v: SecureField) -> Result<(), Verifier
     Ok(())
 }
 
+fn is_all_zero(buf: &[u8]) -> bool {
+    let chunks = buf.chunks_exact(8);
+    let rem = chunks.remainder();
+    chunks
+        .into_iter()
+        .all(|c| u64::from_le_bytes(c.try_into().unwrap()) == 0)
+        && rem.iter().all(|&b| b == 0)
+}
+
 fn read_oods_point(buf: &[u8]) -> Result<CirclePoint<SecureField>, VerifierError> {
-    Ok(CirclePoint {
-        x: read_qm31(buf, OFF_OODS_POINT)?,
-        y: read_qm31(buf, OFF_OODS_POINT + 16)?,
-    })
+    let x = read_qm31(buf, OFF_OODS_POINT)?;
+    let y = read_qm31(buf, OFF_OODS_POINT + 16)?;
+    if x * x + y * y != SecureField::one() || (x.1.is_zero() && y.1.is_zero()) {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    Ok(CirclePoint { x, y })
 }
 
 fn write_oods_point(buf: &mut [u8], pt: CirclePoint<SecureField>) -> Result<(), VerifierError> {
@@ -537,14 +563,24 @@ fn write_oods_point(buf: &mut [u8], pt: CirclePoint<SecureField>) -> Result<(), 
 fn read_trace_positions(
     payload: &[u8],
     layout: &PayloadLayout,
+    trace_lifting_log_size: u32,
 ) -> Result<Vec<usize>, VerifierError> {
     let q = usize::from(read_u16(payload, OFF_Q)?);
     if q == 0 || q > layout.max_queries {
         return Err(VerifierError::SplitStateCorrupt);
     }
+    let domain_size = 1usize
+        .checked_shl(trace_lifting_log_size)
+        .ok_or(VerifierError::SplitStateCorrupt)?;
     let mut positions = Vec::with_capacity(q);
+    let mut prev = 0usize;
     for i in 0..q {
-        positions.push(read_u32(payload, layout.off_trace_positions + i * 4)? as usize);
+        let pos = read_u32(payload, layout.off_trace_positions + i * 4)? as usize;
+        if pos >= domain_size || (i > 0 && pos <= prev) {
+            return Err(VerifierError::SplitStateCorrupt);
+        }
+        prev = pos;
+        positions.push(pos);
     }
     Ok(positions)
 }
@@ -552,6 +588,7 @@ fn read_trace_positions(
 fn read_cur_layer_state(
     payload: &[u8],
     layout: &PayloadLayout,
+    max_log_domain_size: u32,
 ) -> Result<(Queries, Vec<SecureField>), VerifierError> {
     let len = usize::from(read_u16(payload, OFF_CUR_LAYER_LEN)?);
     let log_domain_size = u32::from(read_u8(payload, OFF_CUR_LAYER_LOG_SIZE)?);
@@ -561,10 +598,22 @@ fn read_cur_layer_state(
             actual: len,
         });
     }
+    if log_domain_size == 0 || log_domain_size > max_log_domain_size {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let domain_size = 1usize
+        .checked_shl(log_domain_size)
+        .ok_or(VerifierError::SplitStateCorrupt)?;
     let mut positions = Vec::with_capacity(len);
     let mut evals = Vec::with_capacity(len);
+    let mut prev = 0usize;
     for i in 0..len {
-        positions.push(read_u32(payload, layout.off_layer_positions + i * 4)? as usize);
+        let pos = read_u32(payload, layout.off_layer_positions + i * 4)? as usize;
+        if pos >= domain_size || (i > 0 && pos <= prev) {
+            return Err(VerifierError::SplitStateCorrupt);
+        }
+        prev = pos;
+        positions.push(pos);
         evals.push(read_qm31(payload, layout.off_layer_evals + i * 16)?);
     }
     Ok((
@@ -1137,58 +1186,65 @@ where
             n_steps: plan.n_steps(),
         });
     };
+    let expected_step = read_u16(payload, OFF_NEXT_STEP)?;
+    if index != expected_step {
+        return Err(VerifierError::StepOutOfOrder {
+            expected: expected_step,
+            got: index,
+        });
+    }
 
     let layout = &plan.layout;
     let shape = &plan.shape;
 
-    match kind {
+    let verdict = match kind {
         StepKind::WalkAndTranscript => {
             exec_walk_and_transcript::<MC, S>(plan, proof_bytes, payload)?;
-            Ok(None)
+            None
         }
         StepKind::OodsCheck => {
             exec_oods_check::<MC, S>(plan, proof_bytes, payload)?;
-            Ok(None)
+            None
         }
         StepKind::MerkleTree1 => {
             exec_merkle_tree::<MC, S>(plan, proof_bytes, payload, 1)?;
-            Ok(None)
+            None
         }
         StepKind::MerkleTrees0And2 => {
             exec_merkle_tree::<MC, S>(plan, proof_bytes, payload, 0)?;
             exec_merkle_tree::<MC, S>(plan, proof_bytes, payload, 2)?;
-            Ok(None)
+            None
         }
         StepKind::AnswersSetup => {
             exec_answers_setup(plan, proof_bytes, payload)?;
-            Ok(None)
+            None
         }
         StepKind::AnswersBatch {
             start_row,
             max_rows,
         } => {
             exec_answers_batch(plan, proof_bytes, payload, start_row, max_rows)?;
-            Ok(None)
+            None
         }
         StepKind::FriFirstVerify => {
             exec_fri_first_verify::<MC>(shape, layout, proof_bytes, payload)?;
-            Ok(None)
+            None
         }
         StepKind::FriFirstFold => {
             exec_fri_first_fold::<MC>(shape, layout, proof_bytes, payload)?;
-            Ok(None)
+            None
         }
         StepKind::FriFirstVerifyAndFold => {
             exec_fri_first_verify_and_fold::<MC>(shape, layout, proof_bytes, payload)?;
-            Ok(None)
+            None
         }
         StepKind::FriInnerVerify { layer_idx } => {
             exec_fri_inner_verify::<MC>(shape, layout, proof_bytes, payload, usize::from(layer_idx))?;
-            Ok(None)
+            None
         }
         StepKind::FriInnerFold { layer_idx } => {
             exec_fri_inner_fold::<MC>(shape, layout, proof_bytes, payload, usize::from(layer_idx))?;
-            Ok(None)
+            None
         }
         StepKind::FriInnerCombined {
             start_layer,
@@ -1202,7 +1258,7 @@ where
                 usize::from(start_layer),
                 usize::from(end_layer),
             )?;
-            Ok(None)
+            None
         }
         StepKind::FriTailAndLast {
             start_layer,
@@ -1219,13 +1275,18 @@ where
                 usize::from(start_layer),
                 usize::from(end_layer),
             )?;
-            Ok(Some(Verdict::new(
+            Some(Verdict::new(
                 proof_hash(proof_bytes),
                 plan.statement_id(),
                 plan.config_id(),
-            )))
+            ))
         }
-    }
+    };
+
+    // Advance `next_step` only on `Ok`, as the final write to `payload`.
+    let next_index = index.checked_add(1).ok_or(VerifierError::SplitStateCorrupt)?;
+    write_u16(payload, OFF_NEXT_STEP, next_index)?;
+    Ok(verdict)
 }
 
 fn exec_walk_and_transcript<MC, S>(
@@ -1242,8 +1303,10 @@ where
     let shape = &plan.shape;
     let layout = &plan.layout;
 
-    // Zero payload so Step 0 is a pure function of `proof_bytes`.
-    payload.fill(0);
+    // Step 0 requires an all-zero payload so no prior state can be smuggled in.
+    if !is_all_zero(payload) {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
 
     // 1. Run the single shared zero-allocation structural + canonical-M31 walk
     //    (without the one-tx full-decode allocation budget, per D7).
@@ -1480,8 +1543,8 @@ where
 
     let off_comm = read_u32(payload, OFF_PROOF_COMMITMENTS)? as usize;
     let commitments = read_commitments(proof_bytes, off_comm, shape.n_trees)?;
-    let trace_positions = read_trace_positions(payload, layout)?;
     let lifting_log_size = cfg.trace_lifting_log_size;
+    let trace_positions = read_trace_positions(payload, layout, lifting_log_size)?;
     let col_sizes_all = lifted_column_log_sizes(&plan.statement, shape);
 
     let (col_log_sizes, tree_height, positions, max_hashes) = if tree_idx == 0 {
@@ -1579,7 +1642,7 @@ fn exec_answers_batch<S: Statement>(
     let cfg = shape.pcs_config;
     let lifting_log_size = cfg.trace_lifting_log_size;
 
-    let trace_positions = read_trace_positions(payload, layout)?;
+    let trace_positions = read_trace_positions(payload, layout, lifting_log_size)?;
     let q = trace_positions.len();
     let cursor = usize::from(read_u16(payload, OFF_ANSWERS_CURSOR)?);
     let start = usize::from(start_row);
@@ -1688,7 +1751,8 @@ where
     }
     let fri_verifier =
         replay_fri_commit::<MC>(proof_bytes, payload, shape, layout, FriPopulate::FirstLayer)?;
-    let (queries, evals) = read_cur_layer_state(payload, layout)?;
+    let (queries, evals) =
+        read_cur_layer_state(payload, layout, shape.pcs_config.trace_lifting_log_size)?;
     if queries.log_domain_size != fri_verifier.first_layer.column_commitment_domain.log_size() {
         return Err(VerifierError::SplitStateCorrupt);
     }
@@ -1717,7 +1781,8 @@ where
     }
     let fri_verifier =
         replay_fri_commit::<MC>(proof_bytes, payload, shape, layout, FriPopulate::None)?;
-    let (queries, evals) = read_cur_layer_state(payload, layout)?;
+    let (queries, evals) =
+        read_cur_layer_state(payload, layout, shape.pcs_config.trace_lifting_log_size)?;
     if queries.log_domain_size != fri_verifier.first_layer.column_commitment_domain.log_size() {
         return Err(VerifierError::SplitStateCorrupt);
     }
@@ -1776,7 +1841,8 @@ where
     }
     let fri_verifier =
         replay_fri_commit::<MC>(proof_bytes, payload, shape, layout, FriPopulate::FirstLayer)?;
-    let (queries, evals) = read_cur_layer_state(payload, layout)?;
+    let (queries, evals) =
+        read_cur_layer_state(payload, layout, shape.pcs_config.trace_lifting_log_size)?;
     if queries.log_domain_size != fri_verifier.first_layer.column_commitment_domain.log_size() {
         return Err(VerifierError::SplitStateCorrupt);
     }
@@ -1821,7 +1887,8 @@ where
         return Err(VerifierError::InvalidStatement);
     }
     let layer = fri_verifier.inner_layers.swap_remove(layer_idx);
-    let (queries, evals) = read_cur_layer_state(payload, layout)?;
+    let (queries, evals) =
+        read_cur_layer_state(payload, layout, shape.pcs_config.trace_lifting_log_size)?;
     if queries.log_domain_size != layer.domain.log_size() {
         return Err(VerifierError::SplitStateCorrupt);
     }
@@ -1906,7 +1973,8 @@ where
         .inner_layers
         .get(layer_idx)
         .ok_or(VerifierError::InvalidStatement)?;
-    let (queries, evals) = read_cur_layer_state(payload, layout)?;
+    let (queries, evals) =
+        read_cur_layer_state(payload, layout, shape.pcs_config.trace_lifting_log_size)?;
     if queries.log_domain_size != layer.domain.log_size() {
         return Err(VerifierError::SplitStateCorrupt);
     }
@@ -1974,7 +2042,8 @@ where
     if end_layer > fri_verifier.inner_layers.len() || start_layer > end_layer {
         return Err(VerifierError::InvalidStatement);
     }
-    let (mut cur_queries, mut cur_evals) = read_cur_layer_state(payload, layout)?;
+    let (mut cur_queries, mut cur_evals) =
+        read_cur_layer_state(payload, layout, shape.pcs_config.trace_lifting_log_size)?;
     for layer in &fri_verifier.inner_layers[start_layer..end_layer] {
         if cur_queries.log_domain_size != layer.domain.log_size() {
             return Err(VerifierError::SplitStateCorrupt);
@@ -2015,9 +2084,8 @@ where
         return Err(VerifierError::InvalidStatement);
     }
 
-    let trace_positions = read_trace_positions(payload, layout)?;
     let trace_lifting_log_size = shape.pcs_config.trace_lifting_log_size;
-    let (mut cur_queries, mut cur_evals) = read_cur_layer_state(payload, layout)?;
+    let trace_positions = read_trace_positions(payload, layout, trace_lifting_log_size)?;
 
     // Check carried query/eval lengths on entry against folded trace queries.
     let expected_entry = expected_queries_after_layers(
@@ -2026,6 +2094,15 @@ where
         &fri_verifier,
         start_layer,
     );
+    let carried_len = usize::from(read_u16(payload, OFF_CUR_LAYER_LEN)?);
+    if carried_len != expected_entry.positions.len() {
+        return Err(VerifierError::CarriedLengthMismatch {
+            expected: expected_entry.positions.len(),
+            actual: carried_len,
+        });
+    }
+    let (mut cur_queries, mut cur_evals) =
+        read_cur_layer_state(payload, layout, trace_lifting_log_size)?;
     if cur_queries.positions.len() != expected_entry.positions.len() {
         return Err(VerifierError::CarriedLengthMismatch {
             expected: expected_entry.positions.len(),
@@ -2167,7 +2244,7 @@ mod tests {
         let s10 = WideFibonacciStatement::new(10).unwrap();
         let p10 = plan(&s10).unwrap();
         assert_eq!(p10.n_steps(), 23);
-        assert_eq!(p10.payload_len(), 7_052);
+        assert_eq!(p10.payload_len(), 7_054);
         let v10_soft = run_all_steps(&p10, cairo_defaults_bytes(), false).unwrap();
         let v10_sys = run_all_steps(&p10, cairo_defaults_bytes(), true).unwrap();
         assert_eq!(v10_soft, verify(cairo_defaults_bytes(), &s10).unwrap());
@@ -2177,7 +2254,7 @@ mod tests {
         let s14 = WideFibonacciStatement::new(14).unwrap();
         let p14 = plan(&s14).unwrap();
         assert_eq!(p14.n_steps(), 31);
-        assert_eq!(p14.payload_len(), 7_068);
+        assert_eq!(p14.payload_len(), 7_070);
         assert!(matches!(
             verify(cairo_log14_bytes(), &s14),
             Err(VerifierError::AllocBudgetExceeded { .. })
@@ -2273,13 +2350,16 @@ mod tests {
             };
 
             let mut base_payload = vec![0u8; p.payload_len()];
-            step(&p, 0, bytes, &mut base_payload).unwrap(); // WalkAndTranscript
-            step(&p, 4, bytes, &mut base_payload).unwrap(); // AnswersSetup
+            for idx in 0..=4 {
+                step(&p, idx, bytes, &mut base_payload).unwrap();
+            }
 
+            let cfg = p.shape.pcs_config;
+            let lifting_log_size = cfg.trace_lifting_log_size;
             let q = usize::from(read_u16(&base_payload, OFF_Q).unwrap());
             let oods_point = read_oods_point(&base_payload).unwrap();
             let quotient_coeff = read_qm31(&base_payload, OFF_QUOTIENT_COEFF).unwrap();
-            let trace_pos = read_trace_positions(&base_payload, &p.layout).unwrap();
+            let trace_pos = read_trace_positions(&base_payload, &p.layout, lifting_log_size).unwrap();
 
             // Upstream reference `fri_answers`.
             let proof: StarkProof<Keccak256MerkleHasher> = bincode::DefaultOptions::new()
@@ -2287,8 +2367,6 @@ mod tests {
                 .reject_trailing_bytes()
                 .deserialize(bytes)
                 .unwrap();
-            let cfg = p.shape.pcs_config;
-            let lifting_log_size = cfg.trace_lifting_log_size;
             let max_log_deg = lifting_log_size - cfg.fri_params.log_blowup_factor;
             let sample_pts = <WideFibonacciStatement as StatementInternal>::sample_points(
                 &stmt,
@@ -2321,7 +2399,8 @@ mod tests {
                     start += len;
                 }
                 assert_eq!(usize::from(read_u16(&payload, OFF_ANSWERS_CURSOR).unwrap()), q);
-                let (_queries, got) = read_cur_layer_state(&payload, &p.layout).unwrap();
+                let (_queries, got) =
+                    read_cur_layer_state(&payload, &p.layout, lifting_log_size).unwrap();
                 assert_eq!(got, expected, "{name} batch_size={batch_size} mismatch");
             }
 
@@ -2339,8 +2418,9 @@ mod tests {
         let p10 = plan(&stmt10).unwrap();
         let bytes10 = cairo_defaults_bytes();
         let mut setup_payload = vec![0u8; p10.payload_len()];
-        step(&p10, 0, bytes10, &mut setup_payload).unwrap();
-        step(&p10, 4, bytes10, &mut setup_payload).unwrap();
+        for idx in 0..=4 {
+            step(&p10, idx, bytes10, &mut setup_payload).unwrap();
+        }
 
         let q = usize::from(read_u16(&setup_payload, OFF_Q).unwrap());
         let oods_point = read_oods_point(&setup_payload).unwrap();
@@ -2376,8 +2456,11 @@ mod tests {
 
         for iter in 0..1_000usize {
             let mut positions = Vec::with_capacity(q);
-            for _ in 0..q {
-                positions.push((next_u64() as usize) & domain_mask);
+            while positions.len() < q {
+                let candidate = (next_u64() as usize) & domain_mask;
+                if !positions.contains(&candidate) {
+                    positions.push(candidate);
+                }
             }
             positions.sort_unstable();
 
@@ -2406,7 +2489,8 @@ mod tests {
                 exec_answers_batch(&p10, bytes10, &mut payload, start as u16, len as u16).unwrap();
                 start += len;
             }
-            let (_q_out, got) = read_cur_layer_state(&payload, &p10.layout).unwrap();
+            let (_q_out, got) =
+                read_cur_layer_state(&payload, &p10.layout, lifting_log_size).unwrap();
             assert_eq!(got, expected, "random iter={iter} batch_size={batch_size} mismatch");
         }
     }
@@ -2481,13 +2565,22 @@ mod tests {
                 .unwrap()
             };
 
-            let (mut up_queries, mut up_evals) = read_cur_layer_state(&payload, &p.layout).unwrap();
+            let max_log_dom = p.shape.pcs_config.trace_lifting_log_size;
+            let (mut up_queries, mut up_evals) =
+                read_cur_layer_state(&payload, &p.layout, max_log_dom).unwrap();
 
             // Check first layer (whether split or combined).
             match p.step_kind(idx).unwrap() {
                 StepKind::FriFirstVerify => {
-                    // Attempting FriFirstFold directly before FriFirstVerify must fail.
+                    // Attempting FriFirstFold directly before FriFirstVerify must fail with StepOutOfOrder,
+                    // and even with a forged `next_step` counter, `OFF_FRI_VERIFIED_LAYER` still blocks it.
                     let mut skipped = payload.clone();
+                    assert!(matches!(
+                        step(&p, idx + 1, bytes, &mut skipped),
+                        Err(VerifierError::StepOutOfOrder { expected, got })
+                            if expected == idx && got == idx + 1
+                    ));
+                    write_u16(&mut skipped, OFF_NEXT_STEP, idx + 1).unwrap();
                     assert!(matches!(
                         step(&p, idx + 1, bytes, &mut skipped),
                         Err(VerifierError::SplitStateCorrupt)
@@ -2505,7 +2598,13 @@ mod tests {
                         step(&p, idx, &bad_bytes, &mut bad_payload),
                         Err(VerifierError::Verify(_))
                     ));
-                    // Even after failed verify, fold still cannot proceed.
+                    // Even after failed verify, fold still cannot proceed (both counter and flag block it).
+                    assert!(matches!(
+                        step(&p, idx + 1, &bad_bytes, &mut bad_payload),
+                        Err(VerifierError::StepOutOfOrder { expected, got })
+                            if expected == idx && got == idx + 1
+                    ));
+                    write_u16(&mut bad_payload, OFF_NEXT_STEP, idx + 1).unwrap();
                     assert!(matches!(
                         step(&p, idx + 1, &bad_bytes, &mut bad_payload),
                         Err(VerifierError::SplitStateCorrupt)
@@ -2530,7 +2629,7 @@ mod tests {
                 fri_up.first_layer.column_commitment_domain,
                 fri_up.params.fold_step,
             );
-            let (got_q, got_e) = read_cur_layer_state(&payload, &p.layout).unwrap();
+            let (got_q, got_e) = read_cur_layer_state(&payload, &p.layout, max_log_dom).unwrap();
             assert_eq!(got_q.log_domain_size, up_queries.log_domain_size, "{name} first layer log_size");
             assert_eq!(got_q.positions, up_queries.positions, "{name} first layer positions");
             assert_eq!(got_e, up_evals, "{name} first layer evals");
@@ -2542,8 +2641,14 @@ mod tests {
                     StepKind::FriInnerVerify { layer_idx } => {
                         let k = usize::from(layer_idx);
                         assert_eq!(k, up_layer);
-                        // Unverified fold must fail.
+                        // Unverified fold must fail (both counter and verified-layer flag).
                         let mut skipped = payload.clone();
+                        assert!(matches!(
+                            step(&p, idx + 1, bytes, &mut skipped),
+                            Err(VerifierError::StepOutOfOrder { expected, got })
+                                if expected == idx && got == idx + 1
+                        ));
+                        write_u16(&mut skipped, OFF_NEXT_STEP, idx + 1).unwrap();
                         assert!(matches!(
                             step(&p, idx + 1, bytes, &mut skipped),
                             Err(VerifierError::SplitStateCorrupt)
@@ -2571,6 +2676,12 @@ mod tests {
                             ));
                             assert!(matches!(
                                 step(&p, idx + 1, &bad_bytes, &mut bad_payload),
+                                Err(VerifierError::StepOutOfOrder { expected, got })
+                                    if expected == idx && got == idx + 1
+                            ));
+                            write_u16(&mut bad_payload, OFF_NEXT_STEP, idx + 1).unwrap();
+                            assert!(matches!(
+                                step(&p, idx + 1, &bad_bytes, &mut bad_payload),
                                 Err(VerifierError::SplitStateCorrupt)
                             ));
                         }
@@ -2584,7 +2695,8 @@ mod tests {
                             .unwrap();
                         up_layer += 1;
 
-                        let (got_q, got_e) = read_cur_layer_state(&payload, &p.layout).unwrap();
+                        let (got_q, got_e) =
+                            read_cur_layer_state(&payload, &p.layout, max_log_dom).unwrap();
                         assert_eq!(got_q.log_domain_size, up_queries.log_domain_size, "{name} inner {k}");
                         assert_eq!(got_q.positions, up_queries.positions, "{name} inner {k}");
                         assert_eq!(got_e, up_evals, "{name} inner {k}");
@@ -2602,7 +2714,8 @@ mod tests {
                                 .unwrap();
                             up_layer += 1;
                         }
-                        let (got_q, got_e) = read_cur_layer_state(&payload, &p.layout).unwrap();
+                        let (got_q, got_e) =
+                            read_cur_layer_state(&payload, &p.layout, max_log_dom).unwrap();
                         assert_eq!(got_q.positions, up_queries.positions);
                         assert_eq!(got_e, up_evals);
                     }
@@ -2685,12 +2798,490 @@ mod tests {
             assert_eq!(payload_a, payload_b, "payload bytes differed at step {idx}");
         }
 
-        // Also confirm Step 0 produces identical output starting from dirty non-zero bytes.
-        let mut dirty_a = vec![0xaa; p.payload_len()];
-        let mut clean_b = vec![0u8; p.payload_len()];
-        step(&p, 0, bytes, &mut dirty_a).unwrap();
-        step(&p, 0, bytes, &mut clean_b).unwrap();
-        assert_eq!(dirty_a, clean_b);
+        // Step 0 requires an all-zero payload: non-zero `next_step` returns StepOutOfOrder,
+        // and any other non-zero byte with `next_step == 0` returns SplitStateCorrupt.
+        let mut dirty_counter = vec![0xaa; p.payload_len()];
+        assert!(matches!(
+            step(&p, 0, bytes, &mut dirty_counter),
+            Err(VerifierError::StepOutOfOrder {
+                expected: 0xaaaa,
+                got: 0
+            })
+        ));
+        let mut dirty_body = vec![0u8; p.payload_len()];
+        dirty_body[p.payload_len() - 1] = 1;
+        assert!(matches!(
+            step(&p, 0, bytes, &mut dirty_body),
+            Err(VerifierError::SplitStateCorrupt)
+        ));
+        let mut dirty_head = vec![0u8; p.payload_len()];
+        dirty_head[0] = 1;
+        assert!(matches!(
+            step(&p, 0, bytes, &mut dirty_head),
+            Err(VerifierError::SplitStateCorrupt)
+        ));
+
+        // After the final step succeeds, replaying any valid step index returns StepOutOfOrder.
+        for idx in 0..p.n_steps() {
+            assert!(matches!(
+                step(&p, idx, bytes, &mut payload_a),
+                Err(VerifierError::StepOutOfOrder { expected, got })
+                    if expected == p.n_steps() && got == idx
+            ));
+        }
+    }
+
+    /// Review I finding 1 (Astra reproduction 1): XOR byte 2792 of `wide_fib_cairo_log5.bincode`
+    /// with 1 (first trace-tree witness byte), start from an all-zero payload, and call indices
+    /// `0, 1, 3, 4, ..., 13` (skipping step 2 `MerkleTree1`). Step 3 and every later call must
+    /// fail with `StepOutOfOrder` and `Some(Verdict)` must never be returned.
+    #[test]
+    fn review_i_astra_repro_1_skip_merkle_tree1_rejected() {
+        let mut proof = cairo_log5_bytes().to_vec();
+        proof[2792] ^= 1;
+        let stmt = WideFibonacciStatement::new(5).unwrap();
+        assert!(verify(&proof, &stmt).is_err());
+
+        let p = plan(&stmt).unwrap();
+        assert_eq!(p.n_steps(), 14);
+        assert_eq!(p.step_kind(2), Some(StepKind::MerkleTree1));
+
+        let mut payload = vec![0u8; p.payload_len()];
+        assert_eq!(step(&p, 0, &proof, &mut payload).unwrap(), None);
+        assert_eq!(step(&p, 1, &proof, &mut payload).unwrap(), None);
+
+        for idx in 3..p.n_steps() {
+            let res = step(&p, idx, &proof, &mut payload);
+            assert!(
+                matches!(
+                    res,
+                    Err(VerifierError::StepOutOfOrder { expected: 2, got }) if got == idx
+                ),
+                "step {idx} after skipping step 2 returned {res:?}"
+            );
+        }
+    }
+
+    /// Review I finding 1 (Astra reproduction 2): on `wide_fib_cairo_defaults.bincode` (`log 10`),
+    /// run through index 13 (`FriInnerVerify(0)`), then call indices `4, 5, 14` (trying to rewind
+    /// `AnswersSetup` + `AnswersBatch(0)` to overwrite carried evaluations while keeping
+    /// `fri_verified_layer = 2`). Steps 4 and 5 must return `StepOutOfOrder` without modifying
+    /// the payload.
+    #[test]
+    fn review_i_astra_repro_2_rewind_answers_before_inner_fold_rejected() {
+        let bytes = cairo_defaults_bytes();
+        let stmt = WideFibonacciStatement::new(10).unwrap();
+        let p = plan(&stmt).unwrap();
+        assert_eq!(p.step_kind(4), Some(StepKind::AnswersSetup));
+        assert_eq!(
+            p.step_kind(5),
+            Some(StepKind::AnswersBatch {
+                start_row: 0,
+                max_rows: ANSWERS_BATCH_ROWS
+            })
+        );
+        assert_eq!(p.step_kind(13), Some(StepKind::FriInnerVerify { layer_idx: 0 }));
+        assert_eq!(p.step_kind(14), Some(StepKind::FriInnerFold { layer_idx: 0 }));
+
+        let mut payload = vec![0u8; p.payload_len()];
+        for idx in 0..=13 {
+            assert_eq!(step(&p, idx, bytes, &mut payload).unwrap(), None);
+        }
+        let snapshot_after_13 = payload.clone();
+        assert_eq!(read_u8(&payload, OFF_FRI_VERIFIED_LAYER).unwrap(), 2);
+        assert_eq!(read_u16(&payload, OFF_NEXT_STEP).unwrap(), 14);
+
+        // Rewinding to 4 or 5 is refused before any payload write.
+        assert!(matches!(
+            step(&p, 4, bytes, &mut payload),
+            Err(VerifierError::StepOutOfOrder {
+                expected: 14,
+                got: 4
+            })
+        ));
+        assert_eq!(payload, snapshot_after_13);
+
+        assert!(matches!(
+            step(&p, 5, bytes, &mut payload),
+            Err(VerifierError::StepOutOfOrder {
+                expected: 14,
+                got: 5
+            })
+        ));
+        assert_eq!(payload, snapshot_after_13);
+
+        // Even with tampered queried values in proof_bytes, rewinding 4 and 5 fails and cannot
+        // poison step 14's carried evaluations.
+        let mut tampered_proof: StarkProof<Keccak256MerkleHasher> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize(bytes)
+            .unwrap();
+        tampered_proof.0.queried_values.0[1][0][0] += M31(1);
+        let tampered_bytes = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(&tampered_proof)
+            .unwrap();
+        assert!(matches!(
+            step(&p, 4, &tampered_bytes, &mut payload),
+            Err(VerifierError::StepOutOfOrder {
+                expected: 14,
+                got: 4
+            })
+        ));
+        assert!(matches!(
+            step(&p, 5, &tampered_bytes, &mut payload),
+            Err(VerifierError::StepOutOfOrder {
+                expected: 14,
+                got: 5
+            })
+        ));
+        assert_eq!(payload, snapshot_after_13);
+
+        // Step 14 still sees the exact authentic evaluations from step 13 and advances cleanly.
+        assert_eq!(step(&p, 14, bytes, &mut payload).unwrap(), None);
+    }
+
+    /// Review I finding 1 model test: 20,000 random and adversarial index sequences over
+    /// `wide_fib_cairo_log5` (valid), `wide_fib_cairo_log5_false` (fails step 1), and six
+    /// mutants failing at steps 0, 2, 3, 11, 12, and 13. Asserts `Some(Verdict)` appears ONLY
+    /// at the end of a complete in-order run `0..n_steps` of a proof upstream accepts, and
+    /// never otherwise.
+    #[test]
+    fn review_i_model_test_20000_random_step_sequences() {
+        let stmt = WideFibonacciStatement::new(5).unwrap();
+        let p = plan(&stmt).unwrap();
+        let n_steps = p.n_steps();
+        let valid_bytes = cairo_log5_bytes();
+        let expected_verdict = verify(valid_bytes, &stmt).unwrap();
+
+        let base_proof: StarkProof<Keccak256MerkleHasher> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize(valid_bytes)
+            .unwrap();
+        let encode = |pr: &StarkProof<Keccak256MerkleHasher>| {
+            bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .serialize(pr)
+                .unwrap()
+        };
+
+        // Build six mutants failing at steps 0, 2, 3, 11, 12, 13.
+        let mut p_s0 = base_proof.clone();
+        p_s0.0.fri_proof.proof_of_work ^= 1;
+        let m_step0 = encode(&p_s0);
+
+        let mut m_step2 = valid_bytes.to_vec();
+        m_step2[2792] ^= 1;
+
+        let mut p_s3 = base_proof.clone();
+        p_s3.0.decommitments.0[2].hash_witness[0].0[0] ^= 1;
+        let m_step3 = encode(&p_s3);
+
+        let mut p_s11 = base_proof.clone();
+        p_s11.0.fri_proof.first_layer.decommitment.hash_witness[0].0[0] ^= 1;
+        let m_step11 = encode(&p_s11);
+
+        let mut p_s12 = base_proof.clone();
+        p_s12.0.fri_proof.inner_layers[0]
+            .decommitment
+            .hash_witness
+            .push(Keccak256Hash([1u8; 32]));
+        let m_step12 = encode(&p_s12);
+
+        let mut p_s13 = base_proof;
+        p_s13.0.fri_proof.inner_layers[2]
+            .decommitment
+            .hash_witness
+            .push(Keccak256Hash([1u8; 32]));
+        let m_step13 = encode(&p_s13);
+
+        let false_bytes =
+            include_bytes!("../../../tests/fixtures/wide_fib_cairo_log5_false.bincode");
+        let bad_last_bytes =
+            include_bytes!("../../../tests/fixtures/wide_fib_cairo_log5_bad_last_layer.bincode");
+
+        let cases: [(&str, &[u8], bool, Option<u16>); 9] = [
+            ("valid_log5", valid_bytes, true, None),
+            ("false_stmt_step1", false_bytes, false, Some(1)),
+            ("bad_last_layer_step13", bad_last_bytes, false, Some(13)),
+            ("mut_step0_pow", &m_step0, false, Some(0)),
+            ("mut_step2_tree1", &m_step2, false, Some(2)),
+            ("mut_step3_tree2", &m_step3, false, Some(3)),
+            ("mut_step11_fri_first", &m_step11, false, Some(11)),
+            ("mut_step12_fri_inner0", &m_step12, false, Some(12)),
+            ("mut_step13_fri_tail", &m_step13, false, Some(13)),
+        ];
+
+        // Confirm upstream verdict and exact in-order failing step for every case.
+        for &(name, bytes, upstream_ok, expected_fail_step) in &cases {
+            assert_eq!(verify(bytes, &stmt).is_ok(), upstream_ok, "{name} upstream");
+            let mut pl = vec![0u8; p.payload_len()];
+            let mut failed_at = None;
+            for idx in 0..n_steps {
+                if step(&p, idx, bytes, &mut pl).is_err() {
+                    failed_at = Some(idx);
+                    break;
+                }
+            }
+            assert_eq!(failed_at, expected_fail_step, "{name} in-order fail step");
+        }
+
+        let mut rng: u64 = 0xA7E4_04C1_2000_0001;
+        let mut next_u64 = || -> u64 {
+            let mut x = rng;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            rng = x;
+            x
+        };
+
+        const N_SEQUENCES: usize = 20_000;
+        let mut valid_accepts = 0usize;
+        let mut payload = vec![0u8; p.payload_len()];
+        let mut seq = Vec::with_capacity(usize::from(n_steps) * 2);
+        let mut ok_steps = Vec::with_capacity(usize::from(n_steps));
+
+        for trial in 0..N_SEQUENCES {
+            let (name, bytes, upstream_ok, _) = cases[trial % cases.len()];
+            payload.fill(0);
+            seq.clear();
+            ok_steps.clear();
+
+            // Mix five adversarial sequence generators so every step position and bypass pattern
+            // is heavily exercised while still running 20,000 sequences quickly.
+            match trial % 25 {
+                // Exact complete in-order run (plus optional trailing replay attempt).
+                0 => {
+                    for idx in 0..n_steps {
+                        seq.push(idx);
+                    }
+                    if (next_u64() & 1) == 1 {
+                        seq.push(n_steps - 1);
+                        seq.push(0);
+                    }
+                }
+                // Prefix-in-order, skip one step `skip_at`, continue to the end (Astra repro 1 family).
+                1 | 2 => {
+                    let skip_at = (next_u64() as u16) % n_steps;
+                    for idx in 0..n_steps {
+                        if idx != skip_at {
+                            seq.push(idx);
+                        }
+                    }
+                }
+                // Prefix-in-order up to `k`, rewind to an earlier step, then jump forward (Astra repro 2 family).
+                3 | 4 => {
+                    let k = 1 + ((next_u64() as u16) % (n_steps - 1));
+                    for idx in 0..=k {
+                        seq.push(idx);
+                    }
+                    let back = (next_u64() as u16) % k;
+                    seq.push(back);
+                    if back + 1 < n_steps {
+                        seq.push(back + 1);
+                    }
+                    for idx in (k + 1)..n_steps {
+                        seq.push(idx);
+                    }
+                }
+                // Prefix-in-order of random length, then jump straight to the final step or duplicate a step.
+                5 => {
+                    let k = (next_u64() as u16) % (n_steps - 1);
+                    for idx in 0..k {
+                        seq.push(idx);
+                    }
+                    seq.push(n_steps - 1);
+                }
+                // Purely uniform random sequence of 1..=20 indices in `0..=n_steps`.
+                _ => {
+                    let len = 1 + ((next_u64() as usize) % 20);
+                    for _ in 0..len {
+                        seq.push((next_u64() as u16) % (n_steps + 1));
+                    }
+                }
+            }
+
+            let mut verdicts_seen = 0usize;
+            for &idx in &seq {
+                match step(&p, idx, bytes, &mut payload) {
+                    Ok(None) => {
+                        ok_steps.push(idx);
+                    }
+                    Ok(Some(v)) => {
+                        ok_steps.push(idx);
+                        verdicts_seen += 1;
+                        assert!(
+                            upstream_ok,
+                            "trial {trial} ({name}): invalid proof returned Some(Verdict) on seq={seq:?}"
+                        );
+                        assert_eq!(
+                            v, expected_verdict,
+                            "trial {trial}: verdict mismatch"
+                        );
+                        let expected_order: Vec<u16> = (0..n_steps).collect();
+                        assert_eq!(
+                            ok_steps, expected_order,
+                            "trial {trial} ({name}): Some(Verdict) without exact in-order 0..n_steps (seq={seq:?})"
+                        );
+                        valid_accepts += 1;
+                    }
+                    Err(_) => {
+                        // Adversarially keep going with the same payload buffer even after an error.
+                    }
+                }
+            }
+            assert!(
+                verdicts_seen <= 1,
+                "trial {trial} ({name}): multiple verdicts returned"
+            );
+            if upstream_ok && seq.len() >= usize::from(n_steps) && seq[..usize::from(n_steps)].iter().copied().eq(0..n_steps) {
+                assert_eq!(verdicts_seen, 1, "trial {trial}: complete in-order valid run must accept");
+            }
+        }
+        assert!(valid_accepts >= 100, "model test must exercise complete valid runs too");
+    }
+
+    /// Review I finding 2: Astra's two corrupt-payload panic reproducers now return
+    /// `VerifierError::SplitStateCorrupt` instead of panicking.
+    #[test]
+    fn review_i_corrupt_payload_duplicate_positions_and_zero_oods_point() {
+        let bytes = cairo_log5_bytes();
+        let stmt = WideFibonacciStatement::new(5).unwrap();
+        let p = plan(&stmt).unwrap();
+        let layout = p.layout();
+        let domain_size = 1u32 << p.shape.pcs_config.trace_lifting_log_size;
+
+        // Case 1a: run step 0 on valid log5, replace trace_query_positions[1] with [0],
+        // call step 2 (`MerkleTree1`). Previously panicked inside upstream MerkleVerifierLifted.
+        let mut pl1 = vec![0u8; p.payload_len()];
+        step(&p, 0, bytes, &mut pl1).unwrap();
+        step(&p, 1, bytes, &mut pl1).unwrap();
+        let first_pos = read_u32(&pl1, layout.off_trace_positions).unwrap();
+        write_u32(&mut pl1, layout.off_trace_positions + 4, first_pos).unwrap();
+        assert!(matches!(
+            step(&p, 2, bytes, &mut pl1),
+            Err(VerifierError::SplitStateCorrupt)
+        ));
+
+        // Case 1b: out-of-domain trace position (>= 2^trace_lifting_log_size) returns SplitStateCorrupt.
+        let mut pl1b = vec![0u8; p.payload_len()];
+        step(&p, 0, bytes, &mut pl1b).unwrap();
+        step(&p, 1, bytes, &mut pl1b).unwrap();
+        let q = usize::from(read_u16(&pl1b, OFF_Q).unwrap());
+        write_u32(&mut pl1b, layout.off_trace_positions + (q - 1) * 4, domain_size).unwrap();
+        assert!(matches!(
+            step(&p, 2, bytes, &mut pl1b),
+            Err(VerifierError::SplitStateCorrupt)
+        ));
+
+        // Case 1c: duplicate position in `cur_layer_positions` before FRI first layer returns SplitStateCorrupt.
+        let mut pl1c = vec![0u8; p.payload_len()];
+        for idx in 0..11 {
+            step(&p, idx, bytes, &mut pl1c).unwrap();
+        }
+        let layer_first = read_u32(&pl1c, layout.off_layer_positions).unwrap();
+        write_u32(&mut pl1c, layout.off_layer_positions + 4, layer_first).unwrap();
+        assert!(matches!(
+            step(&p, 11, bytes, &mut pl1c),
+            Err(VerifierError::SplitStateCorrupt)
+        ));
+
+        // Case 2: run through `AnswersSetup` (step 4), zero bytes 72..104 (`oods_point`),
+        // call step 5 (`AnswersBatch`). Previously panicked in `CM31::batch_inverse`.
+        let mut pl2 = vec![0u8; p.payload_len()];
+        for idx in 0..=4 {
+            step(&p, idx, bytes, &mut pl2).unwrap();
+        }
+        pl2[OFF_OODS_POINT..OFF_OODS_POINT + 32].fill(0);
+        assert!(matches!(
+            step(&p, 5, bytes, &mut pl2),
+            Err(VerifierError::SplitStateCorrupt)
+        ));
+    }
+
+    /// Review I finding 3(a): directly exercises upstream `decommit_last_layer` through both
+    /// a tampered carried evaluation in `payload` at the last layer and an altered `last_layer_poly`
+    /// through the public `step()` API. Both must return `FriVerificationError::LastLayerEvaluationsInvalid`.
+    #[test]
+    fn review_i_final_fri_comparison_rejects_tampered_eval_and_last_poly() {
+        let bytes = cairo_log5_bytes();
+        let stmt = WideFibonacciStatement::new(5).unwrap();
+        let p = plan(&stmt).unwrap();
+        let last_idx = p.n_steps() - 1;
+        let (start_layer, end_layer) = match p.step_kind(last_idx).unwrap() {
+            StepKind::FriTailAndLast {
+                start_layer,
+                end_layer,
+            } => (usize::from(start_layer), usize::from(end_layer)),
+            other => panic!("unexpected final step {other:?}"),
+        };
+
+        // Run valid proof up to the last step.
+        let mut payload_before_last = vec![0u8; p.payload_len()];
+        for idx in 0..last_idx {
+            step(&p, idx, bytes, &mut payload_before_last).unwrap();
+        }
+
+        // Route A: advance remaining tail inner layers so `payload` holds the exact last-layer
+        // evaluations, tamper one carried evaluation in `payload`, and call `exec_fri_tail_and_last`
+        // with `start_layer == end_layer` (directly entering `decommit_last_layer`).
+        let mut pl_eval = payload_before_last.clone();
+        exec_fri_inner_combined::<Keccak256MerkleChannel>(
+            &p.shape,
+            &p.layout,
+            bytes,
+            &mut pl_eval,
+            start_layer,
+            end_layer,
+        )
+        .unwrap();
+        let ev0 = read_qm31(&pl_eval, p.layout.off_layer_evals).unwrap();
+        write_qm31(&mut pl_eval, p.layout.off_layer_evals, ev0 + SecureField::one()).unwrap();
+        let err_eval = exec_fri_tail_and_last::<Keccak256MerkleChannel>(
+            &p.shape,
+            &p.layout,
+            bytes,
+            &mut pl_eval,
+            end_layer,
+            end_layer,
+        );
+        assert!(
+            matches!(
+                err_eval,
+                Err(VerifierError::Verify(VerificationError::Fri(
+                    FriVerificationError::LastLayerEvaluationsInvalid
+                )))
+            ),
+            "tampered carried eval must trigger LastLayerEvaluationsInvalid, got {err_eval:?}"
+        );
+
+        // Route B: via public `step(&p, last_idx, ...)`, alter `last_layer_poly` coeff 0 in proof
+        // bytes (mixed AFTER all inner-layer alphas, so trailing inner layers still pass Merkle + fold)
+        // and require `LastLayerEvaluationsInvalid`.
+        let mut proof: StarkProof<Keccak256MerkleHasher> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize(bytes)
+            .unwrap();
+        proof.0.fri_proof.last_layer_poly[0] += SecureField::one();
+        let mutated_bytes = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(&proof)
+            .unwrap();
+        let mut pl_poly = payload_before_last;
+        let err_poly = step(&p, last_idx, &mutated_bytes, &mut pl_poly);
+        assert!(
+            matches!(
+                err_poly,
+                Err(VerifierError::Verify(VerificationError::Fri(
+                    FriVerificationError::LastLayerEvaluationsInvalid
+                )))
+            ),
+            "tampered last_layer_poly on final step must trigger LastLayerEvaluationsInvalid, got {err_poly:?}"
+        );
     }
 
     #[test]
@@ -2722,6 +3313,46 @@ mod tests {
         assert!(matches!(
             step_syscall(&p, 1, bytes, &mut payload_sys),
             Err(VerifierError::Verify(VerificationError::OodsNotMatching))
+        ));
+    }
+
+    #[test]
+    fn split_and_verify_reject_bad_last_layer_fixture_at_final_step() {
+        let bytes =
+            include_bytes!("../../../tests/fixtures/wide_fib_cairo_log5_bad_last_layer.bincode");
+        let stmt = WideFibonacciStatement::new(5).unwrap();
+        assert!(matches!(
+            verify(bytes, &stmt),
+            Err(VerifierError::Verify(VerificationError::Fri(
+                FriVerificationError::LastLayerEvaluationsInvalid
+            )))
+        ));
+        assert!(matches!(
+            verify_syscall(bytes, &stmt),
+            Err(VerifierError::Verify(VerificationError::Fri(
+                FriVerificationError::LastLayerEvaluationsInvalid
+            )))
+        ));
+
+        let p = plan(&stmt).unwrap();
+        let last_idx = p.n_steps() - 1;
+        let mut pl_soft = vec![0u8; p.payload_len()];
+        let mut pl_sys = vec![0u8; p.payload_len()];
+        for idx in 0..last_idx {
+            assert_eq!(step(&p, idx, bytes, &mut pl_soft).unwrap(), None);
+            assert_eq!(step_syscall(&p, idx, bytes, &mut pl_sys).unwrap(), None);
+        }
+        assert!(matches!(
+            step(&p, last_idx, bytes, &mut pl_soft),
+            Err(VerifierError::Verify(VerificationError::Fri(
+                FriVerificationError::LastLayerEvaluationsInvalid
+            )))
+        ));
+        assert!(matches!(
+            step_syscall(&p, last_idx, bytes, &mut pl_sys),
+            Err(VerifierError::Verify(VerificationError::Fri(
+                FriVerificationError::LastLayerEvaluationsInvalid
+            )))
         ));
     }
 }

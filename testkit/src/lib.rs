@@ -51,6 +51,12 @@ pub const OVER_BUDGET: [&str; 1] = ["wide_fib_cairo_log14"];
 /// self-check). Every verifier must reject them at the out-of-domain check (`OodsNotMatching`).
 pub const FALSE_STATEMENTS: [&str; 1] = ["wide_fib_cairo_log5_false"];
 
+/// Bound proofs generated with real grinding whose transcript, OODS, PoW, and every trace/FRI
+/// Merkle decommitment and fold are consistent, except `last_layer_poly` is wrong (`+1` on coeff 0).
+/// Every verifier must pass all Merkle and fold checks and reject only at `decommit_last_layer`
+/// (`Fri(LastLayerEvaluationsInvalid)`).
+pub const BAD_LAST_LAYER: [&str; 1] = ["wide_fib_cairo_log5_bad_last_layer"];
+
 /// Proofs `tools/gen-fixture` made wrong on purpose (unbound transcript, wrong statement identifier,
 /// another configuration). Each must be rejected.
 pub const NAMED_REJECTS: [&str; 7] = [
@@ -319,13 +325,14 @@ pub fn load_fixtures() -> Vec<Fixture> {
         .chain(&NAMED_REJECTS)
         .chain(&OVER_BUDGET)
         .chain(&FALSE_STATEMENTS)
+        .chain(&BAD_LAST_LAYER)
         .copied()
         .collect();
     names.sort();
     known.sort();
     assert_eq!(
         names, known,
-        "tests/fixtures/ must hold exactly BASE, NAMED_REJECTS, OVER_BUDGET and FALSE_STATEMENTS"
+        "tests/fixtures/ must hold exactly BASE, NAMED_REJECTS, OVER_BUDGET, FALSE_STATEMENTS and BAD_LAST_LAYER"
     );
     fixtures
 }

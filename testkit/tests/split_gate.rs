@@ -273,3 +273,74 @@ fn false_statement_fixtures_are_rejected_at_oods() {
         ));
     }
 }
+
+/// Every bad-last-layer fixture (real transcript binding, real OODS + FRI grinding, all Merkle
+/// and fold checks valid, only `last_layer_poly` altered) must pass every step before the final
+/// step and be rejected at `Fri(LastLayerEvaluationsInvalid)` by raw upstream, `verify`, and
+/// the final `FriTailAndLast` step of `split`.
+#[test]
+fn bad_last_layer_fixtures_are_rejected_at_final_comparison() {
+    use aten_verifier::split::{StepKind, plan, step, step_syscall};
+    use aten_verifier::{VerifierError, WideFibonacciStatement};
+    use stwo::core::fri::FriVerificationError;
+    use stwo::core::verifier::VerificationError;
+
+    for name in BAD_LAST_LAYER {
+        let f = fixture(name);
+
+        let raw_err = verify_native(&f.statement, &f.fri_params, &f.proof)
+            .expect_err("raw upstream must reject bad-last-layer fixture");
+        assert_eq!(
+            raw_err, "Fri(LastLayerEvaluationsInvalid)",
+            "{name}: raw upstream"
+        );
+
+        let core_err = verify_sound_core(&f.statement, &f.fri_params, &f.proof)
+            .expect("bad-last-layer fixture uses default config")
+            .expect_err("sound core verify must reject bad-last-layer fixture");
+        assert_eq!(
+            core_err, "4 Verify(Fri(LastLayerEvaluationsInvalid))",
+            "{name}: sound core"
+        );
+
+        let split_err = verify_split_core(&f.statement, &f.fri_params, &f.proof)
+            .expect("bad-last-layer fixture uses default config")
+            .expect_err("split verifier must reject bad-last-layer fixture");
+        assert_eq!(
+            split_err, "4 Verify(Fri(LastLayerEvaluationsInvalid))",
+            "{name}: split core"
+        );
+
+        let stmt = WideFibonacciStatement::new(f.statement.log_n_rows).unwrap();
+        let p = plan(&stmt).unwrap();
+        let last_idx = p.n_steps() - 1;
+        assert!(matches!(
+            p.step_kind(last_idx),
+            Some(StepKind::FriTailAndLast { .. })
+        ));
+
+        let mut payload_soft = vec![0u8; p.payload_len()];
+        let mut payload_sys = vec![0u8; p.payload_len()];
+        for idx in 0..last_idx {
+            assert_eq!(step(&p, idx, &f.proof, &mut payload_soft).unwrap(), None);
+            assert_eq!(step_syscall(&p, idx, &f.proof, &mut payload_sys).unwrap(), None);
+        }
+        assert!(matches!(
+            step(&p, last_idx, &f.proof, &mut payload_soft),
+            Err(VerifierError::Verify(VerificationError::Fri(
+                FriVerificationError::LastLayerEvaluationsInvalid
+            )))
+        ));
+        assert!(matches!(
+            step_syscall(&p, last_idx, &f.proof, &mut payload_sys),
+            Err(VerifierError::Verify(VerificationError::Fri(
+                FriVerificationError::LastLayerEvaluationsInvalid
+            )))
+        ));
+
+        report(&format!(
+            "BAD LAST LAYER {name} ({} bytes): raw={raw_err}, verify={core_err}, split=step {last_idx} FriTailAndLast ({split_err})\n",
+            f.proof.len()
+        ));
+    }
+}

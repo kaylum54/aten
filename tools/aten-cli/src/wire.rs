@@ -630,6 +630,7 @@ pub fn custom_error_name(code: u32) -> &'static str {
         18 => "VerifierError::InvalidPayloadLength",
         19 => "VerifierError::CarriedLengthMismatch",
         20 => "VerifierError::SplitStateCorrupt",
+        21 => "VerifierError::StepOutOfOrder",
         // BufferError (programs/aten/src/lib.rs)
         100 => "BufferError::NotZeroed",
         101 => "BufferError::BadTotalLen",

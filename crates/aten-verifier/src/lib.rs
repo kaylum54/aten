@@ -156,6 +156,8 @@ pub enum VerifierError {
     CarriedLengthMismatch { expected: usize, actual: usize },
     #[error("corrupt or out-of-order split verification payload")]
     SplitStateCorrupt,
+    #[error("split step {got} called out of order; expected step {expected}")]
+    StepOutOfOrder { expected: u16, got: u16 },
     #[error("stwo verification failed: {0}")]
     Verify(#[from] VerificationError),
 }
@@ -184,6 +186,7 @@ impl VerifierError {
             VerifierError::InvalidPayloadLength { .. } => 18,
             VerifierError::CarriedLengthMismatch { .. } => 19,
             VerifierError::SplitStateCorrupt => 20,
+            VerifierError::StepOutOfOrder { .. } => 21,
         }
     }
 }

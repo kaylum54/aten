@@ -3187,7 +3187,7 @@ fn fri_full_layer_merkle_root(leaves: &[SecureField]) -> Keccak256Hash {
 /// 6. Full-coset `FriTailAndLast(11..13)` at `layer_log_size = 3, 2` (`log_n_rows = 14`, 4 cosets = 8 -> 4 -> 2 leaves).
 #[test]
 fn vm_profile_fri_threshold_boundaries_0_4c() {
-    use aten_verifier::split::{StepKind, plan, step_syscall};
+    use aten_verifier::split::{OFF_NEXT_STEP, StepKind, plan, step_syscall};
     use stwo::core::channel::Keccak256Channel;
     use stwo::core::fri::{CirclePolyDegreeBound, FriVerifier};
     use stwo::core::poly::line::LinePoly;
@@ -3296,6 +3296,7 @@ fn vm_profile_fri_threshold_boundaries_0_4c() {
         payload6[4..6].copy_from_slice(&64u16.to_le_bytes()); // cur_layer_len
         payload6[6] = 7u8; // cur_layer_log_size
         payload6[7] = 0u8; // fri_verified_layer
+        payload6[OFF_NEXT_STEP..OFF_NEXT_STEP + 2].copy_from_slice(&first_idx.to_le_bytes());
         write_offsets_into(&mut payload6, layout6, &bytes6);
         for i in 0..64usize {
             let po = layout6.off_layer_positions + i * 4;
@@ -3361,6 +3362,7 @@ fn vm_profile_fri_threshold_boundaries_0_4c() {
         payload[4..6].copy_from_slice(&(n_cosets as u16).to_le_bytes());
         payload[6] = log_size as u8;
         payload[7] = 0u8;
+        payload[OFF_NEXT_STEP..OFF_NEXT_STEP + 2].copy_from_slice(&step_idx.to_le_bytes());
         write_offsets_into(&mut payload, layout14, &proof_bytes);
         for i in 0..n_cosets {
             let po = layout14.off_layer_positions + i * 4;
@@ -3471,6 +3473,7 @@ fn vm_profile_fri_threshold_boundaries_0_4c() {
         payload[4..6].copy_from_slice(&16u16.to_le_bytes());
         payload[6] = 5u8;
         payload[7] = 0u8;
+        payload[OFF_NEXT_STEP..OFF_NEXT_STEP + 2].copy_from_slice(&(idx as u16).to_le_bytes());
         write_offsets_into(&mut payload, layout14, &proof_bytes);
         for i in 0..16usize {
             let po = layout14.off_layer_positions + i * 4;
@@ -3588,6 +3591,7 @@ fn vm_profile_fri_threshold_boundaries_0_4c() {
         payload[4..6].copy_from_slice(&8u16.to_le_bytes());
         payload[6] = 3u8;
         payload[7] = 0u8;
+        payload[OFF_NEXT_STEP..OFF_NEXT_STEP + 2].copy_from_slice(&(idx as u16).to_le_bytes());
         write_offsets_into(&mut payload, layout14, &proof_bytes);
         for (i, &pos) in spread70.iter().enumerate() {
             let o = layout14.off_trace_positions + i * 4;
@@ -3635,4 +3639,104 @@ fn vm_profile_fri_threshold_boundaries_0_4c() {
             cnt
         );
     }
+}
+
+/// Review I item 3(b): bad-last-layer fixture (`wide_fib_cairo_log5_bad_last_layer.bincode`,
+/// consistent transcript/PoW/Merkle/folds with only `last_layer_poly` altered) checked in LiteSVM
+/// through `aten_profile.so` tag 20 (all steps 0..13 pass, step 13 `FriTailAndLast` rejects at
+/// `decommit_last_layer`), `aten_profile.so` tag 3, and `aten.so` tag 0.
+#[test]
+fn vm_profile_bad_last_layer_fixture_0_4c() {
+    use aten_verifier::split::{StepKind, plan, step_syscall};
+
+    let profile_bytes = load_so(profile_so_path(), "ATEN_PROFILE_SO");
+    let aten_bytes = load_so(aten_so_path(), "ATEN_SO");
+    let bad_bytes = load_fixture("wide_fib_cairo_log5_bad_last_layer.bincode");
+    let stmt = WideFibonacciStatement::new(5).unwrap();
+    let p = plan(&stmt).unwrap();
+    let last_idx = p.n_steps() - 1;
+    assert!(matches!(
+        p.step_kind(last_idx),
+        Some(StepKind::FriTailAndLast { .. })
+    ));
+
+    let mut payload = vec![0u8; p.payload_len()];
+    for idx in 0..last_idx {
+        let [lo, hi] = idx.to_le_bytes();
+        let r = run_in_litesvm_split_step(
+            &profile_bytes,
+            &bad_bytes,
+            &payload,
+            &[20, 5, lo, hi],
+            SUFFICIENT_CU_BUDGET,
+            MAX_SOLANA_HEAP,
+        );
+        assert_custom_error(
+            &r,
+            ERR_PROFILE_ONLY,
+            &format!("bad_last_layer split step {idx}"),
+        );
+        assert_eq!(step_syscall(&p, idx, &bad_bytes, &mut payload).unwrap(), None);
+    }
+
+    // Final step must fail specifically at `decommit_last_layer`.
+    let [lo, hi] = last_idx.to_le_bytes();
+    let r_last = run_in_litesvm_split_step(
+        &profile_bytes,
+        &bad_bytes,
+        &payload,
+        &[20, 5, lo, hi],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(&r_last, 4, "bad_last_layer split final step");
+    assert!(
+        r_last
+            .logs
+            .iter()
+            .any(|l| l.contains("evaluations in the last layer are invalid")),
+        "expected LastLayerEvaluationsInvalid in final step logs: {:?}",
+        r_last.logs
+    );
+    let (pb_last, pl_last, _, cnt_last) =
+        parse_heap_stats(&r_last.logs).expect("bad_last_layer final step missing heap log");
+
+    // Full-proof syscall profile (tag 3) and production `aten.so` (tag 0) must also reject.
+    let r_prof = run_in_litesvm(
+        &profile_bytes,
+        &bad_bytes,
+        &[3, 5],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(&r_prof, 4, "bad_last_layer full-proof profile");
+    assert!(
+        r_prof
+            .logs
+            .iter()
+            .any(|l| l.contains("evaluations in the last layer are invalid")),
+        "expected LastLayerEvaluationsInvalid in tag 3 logs: {:?}",
+        r_prof.logs
+    );
+
+    let r_aten = run_in_litesvm(
+        &aten_bytes,
+        &bad_bytes,
+        &[0, 5],
+        SUFFICIENT_CU_BUDGET,
+        MAX_SOLANA_HEAP,
+    );
+    assert_custom_error(&r_aten, 4, "bad_last_layer aten.so verify");
+
+    println!(
+        "\n=== Review I Bad-Last-Layer Fixture in LiteSVM (wide_fib_cairo_log5_bad_last_layer, {} B) ===\n  \
+         split steps 0..{last_idx}:      all Custom(99)\n  \
+         split step {last_idx} FriTailAndLast: cu={} peak_bump={pb_last} peak_live={pl_last} allocs={cnt_last} outcome=Custom(4) (LastLayerEvaluationsInvalid)\n  \
+         full-proof tag 3 (profile): cu={} outcome=Custom(4) (LastLayerEvaluationsInvalid)\n  \
+         full-proof tag 0 (aten.so): cu={} outcome=Custom(4)",
+        bad_bytes.len(),
+        r_last.compute_units,
+        r_prof.compute_units,
+        r_aten.compute_units,
+    );
 }
