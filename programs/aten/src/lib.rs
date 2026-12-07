@@ -1,7 +1,6 @@
 mod heap;
 
 use aten_buffer::BufferError;
-use aten_verifier::syscall_keccak::keccak256v;
 use aten_verifier::{Verdict, WideFibonacciStatement, verify_syscall};
 use solana_account_info::AccountInfo;
 use solana_msg::msg;
@@ -169,11 +168,8 @@ fn seal(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramRe
     require_owned(program_id, buffer)?;
     require_signer(authority)?;
     let mut bytes = buffer.try_borrow_mut_data()?;
-    // Keccak-256 through the `sol_keccak256` syscall, the same hash as `Verdict::proof_hash`.
-    aten_buffer::seal(&mut bytes, authority.key.as_array(), |proof| {
-        keccak256v(&[proof]).0
-    })
-    .map_err(buf_err)
+    // The same function behind `Verdict::proof_hash`: the `sol_keccak256` syscall on chain.
+    aten_buffer::seal(&mut bytes, authority.key.as_array(), aten_verifier::proof_hash).map_err(buf_err)
 }
 
 fn close_buffer(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {

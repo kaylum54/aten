@@ -6,8 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use aten_buffer::{HASH_AT, HEADER_LEN, MAX_PROOF_LEN};
-use aten_verifier::syscall_keccak::keccak256v;
-use aten_verifier::{Verdict, WideFibonacciStatement, verify, verify_syscall};
+use aten_verifier::{Verdict, WideFibonacciStatement, proof_hash, verify, verify_syscall};
 use litesvm::LiteSVM;
 use solana_account::Account;
 use solana_address::Address;
@@ -68,7 +67,7 @@ fn load_so() -> Vec<u8> {
 }
 
 fn keccak(bytes: &[u8]) -> [u8; 32] {
-    keccak256v(&[bytes]).0
+    proof_hash(bytes)
 }
 
 fn hex32(bytes: &[u8; 32]) -> String {
