@@ -62,7 +62,7 @@ fn m_init(m: &mut Option<Model>, len: usize, authority: [u8; 32], total_len: u32
     if m.is_some() {
         return Err(NotZeroed);
     }
-    if total_len == 0 || total_len > 1 << 20 {
+    if total_len == 0 || total_len > 196_608 {
         return Err(BadTotalLen);
     }
     if len as u64 != 78 + total_len as u64 {
@@ -123,7 +123,7 @@ fn m_can_close(m: &Option<Model>, len: usize, signer: [u8; 32]) -> Result<(), Bu
 #[test]
 fn library_matches_model() {
     assert_eq!(HEADER_LEN, 78);
-    assert_eq!(MAX_PROOF_LEN, 1 << 20);
+    assert_eq!(MAX_PROOF_LEN, 196_608);
     let names = ["init", "write", "seal", "read", "can_close", "reset", "corrupt"];
     let mut ok = [0u64; 7];
     let mut err = [0u64; 7];

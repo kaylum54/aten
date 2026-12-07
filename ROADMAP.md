@@ -2,7 +2,7 @@
 
 Aten is a Solana program that verifies S-two proofs (Circle STARKs over M31) with hashes alone, so a Solana program can trust work that was proved off chain. Cairo proofs are the main target.
 
-Status on 6 December 2026: steps 0.1 and 0.2 of milestone 0 are done. The pure libraries for 0.3 and 0.4 are merged, the measurement step 0.4 depended on is done (decision D9), and the upload instructions and the step library are being built. Nothing here is audited. Do not put value behind it.
+Status on 7 December 2026: steps 0.1, 0.2 and 0.3 of milestone 0 are done. The pure libraries for 0.3 and 0.4 are merged, the measurement step 0.4 depended on is done (decision D9), and the step library is being built. Nothing here is audited. Do not put value behind it.
 
 Each milestone ends at a gate. A gate is a measurement or a test result, written down in `docs/plan/<milestone>/`. The next milestone starts only when the gate is met.
 
@@ -14,7 +14,7 @@ Scope: the generic S-two verifier. No Cairo yet.
 |---|---|---|---|
 | 0.1 Spike | Build the upstream `stwo` verifier for SBF and verify a proof inside the Solana VM. | A written result: use upstream as is, with patches, or port. | Done. Upstream builds unpatched. See the measurements below. |
 | 0.2 Sound core | One implementation of the verification rules: the proof is bound to its statement and configuration, every malformed input is rejected with an ordinary error, and a verdict exists only after the full verification. | Every class in the rejection corpus's gap list is rejected, and no upstream panic is reachable. | Done. CI run 47685630687: 249,986 mutants of three valid proofs, including every single-bit flip of two of them, and the sound core accepted none and panicked on none. Raw upstream alone accepts or panics on some of them; the bite check shows the gate fails when it should. Limits of this path are in `docs/plan/m0/DECISIONS.md` D7. |
-| 0.3 Proof upload | Chunked upload of a proof into a buffer account, bound to its uploader and to a hash of the full proof. | Upload tests pass, including out-of-order, repeated and truncated chunks. | The buffer rules are merged as a pure library (`crates/aten-buffer`) with a model test and a mutation check. Wiring into the program comes after 0.2. |
+| 0.3 Proof upload | Chunked upload of a proof into a buffer account, bound to its uploader and to a hash of the full proof. | Upload tests pass, including out-of-order, repeated and truncated chunks. | Done. The buffer rules are a pure library (`crates/aten-buffer`) with a model test and a mutation check. The program has init, write, seal, verify-sealed and close instructions, with 31 tests in the VM and a mutation check of its rules in CI. Largest upload 192 KiB (decision D10). Verifying a sealed proof on a cluster waits for 0.4. |
 | 0.4 Split verification | A resumable state machine that verifies one proof across several transactions, and a proof format that needs no full decode. | Any interleaving of steps reaches the same verdict as the native verifier. | Design accepted (`DESIGN-0.4-split.md`, decision D6). The state account's rules are merged as a pure library (`crates/aten-vstate`). The profiling run is done: the designed schedule did not fit, and decision D9 records the new one (about 28 steps at the largest statement). The step library is being built. |
 | 0.5 Devnet | Deploy to devnet and verify a proof end to end. | Transaction signatures and compute units recorded in the repo. | |
 
