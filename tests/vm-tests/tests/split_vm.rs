@@ -931,7 +931,9 @@ fn differential_mutants(valid_log5: &[u8]) -> Vec<(String, Vec<u8>)> {
 fn split_path_never_accepts_a_differential_mutant() {
     let f = fx(LOG5, 5);
     let s5 = WideFibonacciStatement::new(5).unwrap();
-    let mutants = differential_mutants(&f.proof);
+    let mut mutants = differential_mutants(&f.proof);
+    // The 0.4c false-statement proof: a trace that breaks the constraints, proven anyway.
+    mutants.push(("false_statement_fixture".to_string(), load_fixture("wide_fib_cairo_log5_false.bincode")));
     let mut env = Env::new();
     let creator = env.payer.insecure_clone();
     let mut by_step: BTreeMap<u16, usize> = BTreeMap::new();
@@ -1044,6 +1046,28 @@ fn a_step_on_a_buffer_recreated_with_other_bytes_is_refused() {
     env.upload(&buffer, &other);
     let before = env.data(&s);
     expect(&env.step(&s, &b, 5, 1), ST_WRONG_BINDING, "step 1 on the re-created buffer");
+    assert_eq!(env.data(&s), before);
+}
+
+#[test]
+fn a_step_on_a_buffer_recreated_but_not_sealed_is_refused() {
+    // The same bytes and even the same stored hash, but Open: a step must not read them.
+    let f = fx(LOG5, 5);
+    let mut env = Env::new();
+    let buffer = env.plant_sealed(&f.proof);
+    let creator = Keypair::new();
+    let state = Keypair::new();
+    let s = state.pubkey();
+    expect_ok(&env.begin(&state, &buffer, &creator, &f), "begin");
+    expect_ok(&env.step(&s, &buffer, 5, 0), "step 0");
+    let a = env.payer.pubkey();
+    let close = env.close_buffer_ix(&buffer, &a, &a);
+    expect_ok(&env.send(&[close], &[]), "close buffer");
+    let mut open = sealed_bytes(&a, &f.proof);
+    open[aten_buffer::STATE_AT] = 1;
+    env.put(buffer, env.program, open);
+    let before = env.data(&s);
+    expect(&env.step(&s, &buffer, 5, 1), NOT_SEALED, "step 1 on an Open buffer");
     assert_eq!(env.data(&s), before);
 }
 
