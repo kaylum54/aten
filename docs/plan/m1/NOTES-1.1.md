@@ -43,4 +43,12 @@ The failure line is `rustc-LLVM ERROR: Branch target out of insn range`, rustc e
 
 Next run: no source patch. `cairo-air` alone is built at a lower opt-level through `--config profile.release.package.cairo-air.opt-level=...`, trying `s`, then `z`, then `1`, keeping the first that builds. That changes inlining and therefore function length and compute units, not what any function computes. If none builds, the long function itself has to be found and split, which would be a source patch.
 
+### Run 47762332551 (`9e4d384`): `cairo-air` compiles at opt-level `s`; the link fails on a tracing static
+
+At `opt-level = "s"` for `cairo-air`, every crate compiled (`2:50.99`, peak 893,828 KB); `z` and `1` got as far. The SBF branch-range error is gone, so the program keeps `cairo-air` at `s` (first in the order tried). All three then failed at the link: `rust-lld: error: relocation refers to a symbol in a discarded section: tracing_core::metadata::MAX_LEVEL`, referenced from `stwo::core::verifier::verify_ex`. That static is writable, and the SBF linker script discards writable sections.
+
+Fix, no source patch: the program depends on `tracing` and `log` with `max_level_off` and `release_max_level_off`, as `programs/aten` and `programs/aten-profile` already do for `tracing`. With logging compiled out, the level checks are constant and the statics are not referenced. This removes log lines only (`cairo-air` logs relation uses with `log::info!`), not any check.
+
+The build also reports frames over 4,096 bytes in the new wording, for example `lambdaworks_math ... bn_254 ... pairing::final_exponentiation_naive` by 3,776 bytes; the step's stack list now parses that wording too.
+
 Figures: pending.

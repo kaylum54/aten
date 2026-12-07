@@ -90,7 +90,9 @@ vm_compile() {
     over=$((over + 1))
     if grep -qF "$sym" "$OUT_DIR/vm_program.nm"; then where=present; present=$((present + 1)); else where=absent; fi
     echo "STACK $where $bytes $("$filt" "$sym" 2>/dev/null || echo "$sym")"
-  done < <(grep -oE "Function [^ ]+ Stack offset of [0-9]+" "$OUT_DIR/vm_build.log" | awk '{print $2, $6}' | sort -u)
+  # v1.57 words it "Function <sym> overflows the maximum allowed frame space by accessing an offset
+  # <N> bytes greater than the maximum of 4096"; older tools "Function <sym> Stack offset of <N>".
+  done < <(grep -oE "Function [^ ]+ (Stack offset of|overflows the maximum allowed frame space by accessing an offset) [0-9]+"     "$OUT_DIR/vm_build.log" | awk '{print $2, $NF}' | sort -u)
   grep -iE "stack offset|exceeded max offset" "$OUT_DIR/vm_build.log" | head -5 || true
   figure vm_program.stack_over_4096 "$over"
   figure vm_program.stack_over_4096_present "$present"

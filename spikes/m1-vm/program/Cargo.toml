@@ -23,6 +23,10 @@ solana-account-info = "3.1.1"
 solana-program-entrypoint = "3.1.1"
 solana-program-error = "3.0.1"
 solana-pubkey = "3.0.0"
+# As programs/aten: with logging compiled out, tracing's and log's level statics (writable, which
+# the SBF linker discards; run 47762332551 failed on tracing_core's MAX_LEVEL) are never referenced.
+tracing = { version = "0.1", default-features = false, features = ["max_level_off", "release_max_level_off"] }
+log = { version = "0.4", features = ["max_level_off", "release_max_level_off"] }
 
 # Same reason as the root workspace: foldhash's writable statics are refused by the SBF loader
 # (docs/UPSTREAM-PATCHES.md).
