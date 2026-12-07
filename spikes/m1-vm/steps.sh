@@ -1,11 +1,13 @@
 # Brief 1.1 steps, sourced by spikes/m1-keccak/ci.sh for `step=vm-*` (it defines figure, measured,
-# clone_upstream, keccak, UPSTREAM and OUT_DIR). Run with: m1-spike workflow, step=vm-compile or vm-measure.
+# clone_upstream, keccak, UPSTREAM and OUT_DIR). Run with: m1-spike workflow, step=vm-compile,
+# vm-frames or vm-measure.
 
 VM_DIR="$SPIKE/../m1-vm"
 AGAVE_VERSION=v4.4.2
 # Not milestone 0's v1.56 (D12): its rustc 1.89 cannot build ruint 1.19 from upstream's lockfile
 # (run 47759054520). Built for --arch v3 only.
 SBF_TOOLS=v1.57
+TOOLS_DIR="$HOME/.cache/solana/$SBF_TOOLS/platform-tools"
 
 install_agave() {
   sh -c "$(curl -sSfL "https://release.anza.xyz/$AGAVE_VERSION/install")"
@@ -14,11 +16,9 @@ install_agave() {
   cargo-build-sbf --version
 }
 
-# Step 1: does upstream's Cairo verifier compile for SBF (v3), and what does the build say.
-vm_compile() {
-  install_agave
-  # A fresh clone inside the spike, where program/Cargo.toml's [patch] points (local, so a later
-  # step's clone_upstream still gets its own).
+# A fresh clone inside the spike, where program/Cargo.toml's [patch] points, with the spike's
+# patches. Local UPSTREAM, so keccak's clone_upstream still gets its own.
+vm_upstream() {
   local UPSTREAM="$VM_DIR/upstream"
   clone_upstream
   # Each patch says why in its first lines; none changes what the verifier checks.
@@ -28,110 +28,128 @@ vm_compile() {
   # StarkProof::extract_composition_oods_eval. Its Cargo.toml part is for crates/stwo standing alone.
   git -C "$UPSTREAM" apply --verbose --directory=crates/stwo --exclude=crates/stwo/Cargo.toml \
     "$VM_DIR/../../patches/stwo-visibility.patch"
-  local dir="$VM_DIR/program" status=0
-  cd "$dir"
   # Upstream's lockfile pins the third-party crates to the versions upstream builds with.
-  test -f Cargo.lock || cp "$UPSTREAM/Cargo.lock" Cargo.lock
+  test -f "$VM_DIR/program/Cargo.lock" || cp "$UPSTREAM/Cargo.lock" "$VM_DIR/program/Cargo.lock"
+}
+
+# vm_build <name> <cairo-air opt-level> [extra SBF rustflags]: a fresh build in program/target-<name>,
+# log in $OUT_DIR/vm_build_<name>.log. --keep-going reports every crate that fails.
+vm_build() {
+  local name="$1" opt="$2" flags="${3:-}" dir="$VM_DIR/program" value status=0
+  case "$opt" in [0-9]) value="$opt" ;; *) value="'$opt'" ;; esac
+  # The spike's host RUSTFLAGS (target-cpu=native) must not reach the SBF build. cargo-build-sbf
+  # adds its own flags to CARGO_TARGET_<triple>_RUSTFLAGS.
+  measured "vm_build_$name" env -u RUSTFLAGS CARGO_TARGET_DIR="$dir/target-$name" \
+    CARGO_TARGET_SBPFV3_SOLANA_SOLANA_RUSTFLAGS="$flags" \
+    cargo-build-sbf --arch v3 --tools-version "$SBF_TOOLS" --manifest-path "$dir/Cargo.toml" \
+    --sbf-out-dir "$dir/target-$name/deploy" -- --keep-going \
+    --config "profile.release.package.cairo-air.opt-level=$value" || status=$?
+  grep -m3 "LLVM ERROR" "$OUT_DIR/vm_build_$name.log" || true
+  grep -E "could not compile" "$OUT_DIR/vm_build_$name.log" | sort -u || true
+  if [ "$status" -ne 0 ]; then figure "vm_build_$name.outcome" "failed_exit_$status"; return "$status"; fi
+  figure "vm_build_$name.program_bytes" "$(stat -c %s "$dir/target-$name/deploy/m1_vm_program.so")"
+}
+
+# vm_frames_report <name>: every function the build flagged over the 4,096-byte frame that is in the
+# linked program, largest overflow first, then scripts/check-stack-frames.sh (D12) on the build.
+# Returns the gate's status (2 = the gate could not read the program).
+vm_frames_report() {
+  local name="$1" dir="$VM_DIR/program/target-$1" log="$OUT_DIR/vm_build_$1.log" status=0
+  local so="$dir/deploy/m1_vm_program.so" unstripped="$dir/sbpfv3-solana-solana/release/m1_vm_program.so"
+  local nm filt
+  nm="$(find "$TOOLS_DIR" -name llvm-nm -type f | head -1)"
+  filt="$(find "$TOOLS_DIR" -name llvm-cxxfilt -type f | head -1)"
+  ls -l "$so" "$unstripped"
+  # v1.57's wording: "Function <sym> overflows the maximum allowed frame space by accessing an
+  # offset <N> bytes greater than the maximum of 4096"; one line per access, so keep each max.
+  grep -oE "Function [^ ]+ overflows the maximum allowed frame space by accessing an offset [0-9]+" "$log" \
+    | awk '{ if ($NF > m[$2]) m[$2] = $NF } END { for (s in m) print s, m[s] }' | LC_ALL=C sort > "$OUT_DIR/vm_frames_$name.flagged" || true
+  [ -x "$nm" ] || { echo "ERROR: no llvm-nm under $TOOLS_DIR"; return 2; }
+  "$nm" "$unstripped" | awk '{print $NF}' | LC_ALL=C sort -u > "$OUT_DIR/vm_frames_$name.syms"
+  figure "vm_frames_$name.symbols" "$(wc -l < "$OUT_DIR/vm_frames_$name.syms")"
+  # Run 47763347764's listing was empty and read as "none present"; no listing without the table.
+  grep -qx entrypoint "$OUT_DIR/vm_frames_$name.syms" || { echo "ERROR: no entrypoint in $unstripped's symbols"; return 2; }
+  figure "vm_frames_$name.flagged" "$(wc -l < "$OUT_DIR/vm_frames_$name.flagged")"
+  echo "== $name: flagged functions in the linked program (bytes over 4096, name)"
+  local sym bytes i=0
+  while read -r sym bytes; do
+    i=$((i + 1))
+    figure "vm_frames_$name.present.$i" "over_by=$bytes $("$filt" "$sym" 2>/dev/null || echo "$sym")"
+  done < <(LC_ALL=C join "$OUT_DIR/vm_frames_$name.flagged" "$OUT_DIR/vm_frames_$name.syms" | sort -k2,2nr)
+  figure "vm_frames_$name.present" "$i"
+  echo "== $name: check-stack-frames.sh"
+  SBF_TOOLS="$TOOLS_DIR" bash "$VM_DIR/../../scripts/check-stack-frames.sh" "$so" "$log" "$unstripped" \
+    > "$OUT_DIR/vm_frames_$name.gate" 2>&1 || status=$?
+  cat "$OUT_DIR/vm_frames_$name.gate"
+  figure "vm_frames_$name.gate" "exit_$status"
+  return "$status"
+}
+
+# Step 1: does upstream's Cairo verifier compile for SBF (v3), what does the build say, and does it
+# pass the stack-frame gate. Sets VM_BUILD and VM_CONFIG for vm_measure.
+vm_compile() {
+  install_agave
+  vm_upstream
   # At the default opt-level 3, LLVM's SBF backend stops on cairo-air with "Branch target out of insn
   # range" (run 47761359386): a function's jump is longer than an SBF branch reaches. Less inlining
   # in cairo-air alone makes functions shorter without changing what they compute. Try opt-levels
-  # in order and keep the first that builds; --keep-going reports every crate that fails.
-  local opt value
+  # in order and keep the first that builds.
+  local opt status=0 log
   for opt in s z 1; do
-    case "$opt" in [0-9]) value="$opt" ;; *) value="'$opt'" ;; esac
     status=0
-    # The spike's host RUSTFLAGS (target-cpu=native) must not reach the SBF build.
-    measured "vm_build_opt_$opt" env -u RUSTFLAGS cargo-build-sbf --arch v3 --tools-version "$SBF_TOOLS" --manifest-path "$dir/Cargo.toml" \
-      --sbf-out-dir "$dir/target/deploy" -- --keep-going --config "profile.release.package.cairo-air.opt-level=$value" || status=$?
-    cp "$OUT_DIR/vm_build_opt_$opt.log" "$OUT_DIR/vm_build.log"
-    grep -m3 "LLVM ERROR" "$OUT_DIR/vm_build.log" || true
-    if [ "$status" -eq 0 ]; then
-      figure vm_build.cairo_air_opt_level "$opt"
-      figure "vm_build_opt_$opt.program_bytes" "$(stat -c %s "$dir/target/deploy/m1_vm_program.so")"
-      VM_CONFIG="cairo-air opt-level $opt"
-      break
-    fi
-    figure "vm_build_opt_$opt.outcome" "failed_exit_$status"
+    vm_build "opt_$opt" "$opt" || status=$?
+    if [ "$status" -eq 0 ]; then break; fi
   done
-
-  echo "== crates that failed"
-  grep -E "could not compile" "$OUT_DIR/vm_build.log" | sort -u || echo "none"
-  echo "== distinct error lines"
-  grep -E "^error(\[E[0-9]+\])?:" "$OUT_DIR/vm_build.log" | sort | uniq -c | sort -rn | head -60 || true
-  figure vm_build.failed_crates "$(grep -cE "could not compile" "$OUT_DIR/vm_build.log" || true)"
-  # Run 47760481471 failed in cairo-air with no `error:` line, so print what else can end rustc:
-  # LLVM fatal errors, panics, stack overflows, signals, and the exit reason at the end of
-  # cargo's (very long) "process didn't exit successfully" line.
-  echo "== other failure lines"
-  grep -nE "LLVM ERROR|panicked|overflowed|SIGSEGV|SIGABRT|SIGKILL|memory allocation|Caused by|^error" "$OUT_DIR/vm_build.log" | cut -c1-300 | head -40 || true
-  echo "== rustc exit reasons"
-  grep -oE "\((exit status|signal): [^)]*\)" "$OUT_DIR/vm_build.log" | sort | uniq -c || true
-  echo "== the 40 lines before the first failure"
-  grep -m1 -B40 "could not compile" "$OUT_DIR/vm_build.log" | cut -c1-300 || true
-
-  echo "SBF rustc: $("$HOME/.cache/solana/$SBF_TOOLS/platform-tools/rust/bin/rustc" --version 2>&1)"
-  local so="$dir/target/deploy/m1_vm_program.so"
-  if [ ! -f "$so" ]; then
-    figure vm_build.program none
-    return 1
+  log="$OUT_DIR/vm_build_opt_$opt.log"
+  if [ "$status" -ne 0 ]; then
+    echo "== distinct error lines"
+    grep -E "^error(\[E[0-9]+\])?:" "$log" | sort | uniq -c | sort -rn | head -60 || true
+    # Run 47760481471 failed in cairo-air with no `error:` line: print what else can end rustc.
+    grep -nE "LLVM ERROR|panicked|overflowed|SIGSEGV|SIGABRT|SIGKILL|memory allocation|Caused by|^error" "$log" | cut -c1-300 | head -40 || true
+    grep -oE "\((exit status|signal): [^)]*\)" "$log" | sort | uniq -c || true
+    grep -m1 -B40 "could not compile" "$log" | cut -c1-300 || true
+    return "$status"
   fi
-  local tools objdump nm filt unstripped
-  tools="$HOME/.cache/solana/$SBF_TOOLS/platform-tools"
-  objdump="$(find "$tools" -name llvm-objdump -type f | head -1)"
-  nm="$(find "$tools" -name llvm-nm -type f | head -1)"
-  filt="$(find "$tools" -name llvm-cxxfilt -type f | head -1)"
-  echo "llvm-objdump: $objdump; llvm-nm: $nm; llvm-cxxfilt: $filt"
-  echo "== every m1_vm_program.so under target"
-  find "$dir/target" -name m1_vm_program.so -exec ls -l {} \;
-  unstripped="$(find "$dir/target" -name m1_vm_program.so -not -path "*/deploy/*" | head -1)"
-  echo "unstripped build: $unstripped"
+  VM_BUILD="opt_$opt"
+  VM_CONFIG="cairo-air opt-level $opt"
+  figure vm_build.cairo_air_opt_level "$opt"
+  echo "SBF rustc: $("$TOOLS_DIR/rust/bin/rustc" --version 2>&1)"
+
+  local so="$VM_DIR/program/target-$VM_BUILD/deploy/m1_vm_program.so" objdump
+  objdump="$(find "$TOOLS_DIR" -name llvm-objdump -type f | head -1)"
   figure vm_program.bytes "$(stat -c %s "$so")"
   sha256sum "$so"
-  readelf -S -W "$so"
   figure vm_program.writable_data_sections "$(readelf -S -W "$so" | grep -cE '\] \.(data|bss)' || true)"
   "$objdump" -d --no-show-raw-insn "$so" > "$OUT_DIR/vm_program.dis"
   figure vm_program.unresolved_syscalls "$(grep -cE 'call (-1|-0x1)$' "$OUT_DIR/vm_program.dis" || true)"
-  figure vm_program.syscall_calls "$(grep -cE 'syscall|call 0x[0-9a-f]{8}$' "$OUT_DIR/vm_program.dis" || true)"
+  vm_frames_report "$VM_BUILD"
+}
 
-  # Every function the build warns has a frame over 4,096 bytes, and whether it is linked.
-  echo "== stack frames over 4096 bytes (present = in the unstripped program's symbol table)"
-  # Run 47763347764's listing was empty (a missing tool or file hidden by `|| true`), so an empty
-  # one now stops the step: "absent" means nothing unless the symbol table was read.
-  if [ ! -x "$nm" ] || [ ! -f "$unstripped" ]; then
-    echo "ERROR: no llvm-nm under $tools or no unstripped program; tools there:"
-    find "$tools" -name "llvm-*" -type f | sort
-    return 1
-  fi
-  "$nm" "$unstripped" > "$OUT_DIR/vm_program.nm"
-  figure vm_program.nm_symbols "$(wc -l < "$OUT_DIR/vm_program.nm")"
-  if [ ! -s "$OUT_DIR/vm_program.nm" ]; then
-    echo "ERROR: llvm-nm printed no symbols for $unstripped; its symbol sections:"
-    readelf -S -W "$unstripped" | grep -E "symtab|dynsym|strtab" || echo "none"
-    return 1
-  fi
-  local sym bytes name over=0 present=0
-  while read -r sym bytes; do
-    over=$((over + 1))
-    name="$("$filt" "$sym" 2>/dev/null || echo "$sym")"
-    if grep -qF "$sym" "$OUT_DIR/vm_program.nm"; then
-      present=$((present + 1))
-      figure "vm_program.stack_present.$present" "over_by=$bytes $name"
-    else
-      echo "STACK absent $bytes $name"
-    fi
-  # v1.57 words it "Function <sym> overflows the maximum allowed frame space by accessing an offset
-  # <N> bytes greater than the maximum of 4096"; older tools "Function <sym> Stack offset of <N>".
-  done < <(grep -oE "Function [^ ]+ (Stack offset of|overflows the maximum allowed frame space by accessing an offset) [0-9]+"     "$OUT_DIR/vm_build.log" | awk '{print $2, $NF}' | sort -u)
-  grep -iE "stack offset|exceeded max offset" "$OUT_DIR/vm_build.log" | head -5 || true
-  figure vm_program.stack_over_4096 "$over"
-  figure vm_program.stack_over_4096_present "$present"
-  return "$status"
+# Which builds pass the stack-frame gate: the same program at each cheap setting, each from a fresh
+# target dir so every crate is recompiled and its frame warnings are in that build's log. The step
+# fails only if a build fails or the gate cannot read a program; a gate failure is a result.
+vm_frames() {
+  install_agave
+  vm_upstream
+  local config name opt flags gate failed=0
+  # name|cairo-air opt-level|SBF rustflags: `s` is the measured build; `z` inlines less still;
+  # `s_noinline` turns LLVM's inliner down in every crate (shortcut: llvm-args reach all crates,
+  # not cairo-air alone; per-crate needs a source patch).
+  for config in "s|s|" "z|z|" "s_noinline|s|-C llvm-args=-inline-threshold=0"; do
+    IFS='|' read -r name opt flags <<< "$config"
+    vm_build "$name" "$opt" "$flags" || { failed=1; continue; }
+    gate=0
+    vm_frames_report "$name" || gate=$?
+    if [ "$gate" -gt 1 ]; then failed=1; fi
+  done
+  return "$failed"
 }
 
 # Step 2: the program in LiteSVM with the limits raised, on the Keccak proofs this same run writes.
 # The harness (harness/src/main.rs) first checks valid proofs pass and a tampered one is rejected,
-# natively and in the VM, and only then prints compute units per part. The SBF build runs first so a
-# build or symbol-listing failure stops the run before the proving.
+# natively and in the VM, and only then prints compute units per part. vm_compile runs first and
+# stops the run if the build fails or does not pass the stack-frame gate (D12): a build that
+# overruns its frames can give any verdict.
 vm_measure() {
   vm_compile
   keccak
@@ -142,7 +160,7 @@ vm_measure() {
   test -f Cargo.lock || cp "$VM_DIR/upstream/Cargo.lock" Cargo.lock
   cargo +stable --version
   measured vm_harness_build cargo +stable build --release
-  measured vm_measure "$harness/target/release/m1-vm-harness" "$VM_DIR/program/target/deploy/m1_vm_program.so" \
+  measured vm_measure "$harness/target/release/m1-vm-harness" "$VM_DIR/program/target-$VM_BUILD/deploy/m1_vm_program.so" \
     "$VM_CONFIG" "cairo0_array_sum=$OUT_DIR/cairo0_array_sum.keccak.bincode" \
     "cairo1_tiny_bootloader=$OUT_DIR/cairo1_tiny_bootloader.keccak.bincode" || status=$?
   grep "^FIGURE" "$OUT_DIR/vm_measure.log" >> "$OUT_DIR/figures.txt" || true
