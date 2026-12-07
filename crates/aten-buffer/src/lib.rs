@@ -7,8 +7,8 @@
 /// Marks an account as a proof buffer.
 pub const TAG: [u8; 8] = *b"ATENBUF\0";
 pub const VERSION: u8 = 1;
-/// Largest proof the buffer accepts: 192 KiB, set by the measured InitBuffer zero scan (5 CU a byte, `upload_measurements` in tests/vm-tests/tests/upload_vm.rs).
-pub const MAX_PROOF_LEN: u32 = 196_608;
+/// Largest proof the buffer accepts: 2 MiB, where InitBuffer's word scan and Seal's hash each still fit one transaction (`upload_measurements` in tests/vm-tests/tests/upload_vm.rs).
+pub const MAX_PROOF_LEN: u32 = 2_097_152;
 
 // Header layout.
 pub const TAG_AT: usize = 0;
@@ -87,16 +87,16 @@ fn is_authority(data: &[u8], signer: &[u8; 32]) -> bool {
 }
 
 /// Writes a fresh header: state `Open`, hash zero. The account must be all zero
-/// and exactly `HEADER_LEN + total_len` bytes long.
+/// and exactly `HEADER_LEN + total_len` bytes long. `total_len` is checked before the scan.
 pub fn init(data: &mut [u8], authority: &[u8; 32], total_len: u32) -> Result<(), BufferError> {
-    if data.iter().any(|&b| b != 0) {
-        return Err(NotZeroed);
-    }
     if total_len == 0 {
         return Err(BadTotalLen);
     }
     if total_len > MAX_PROOF_LEN {
         return Err(BadTotalLen);
+    }
+    if !all_zero(data) {
+        return Err(NotZeroed);
     }
     if data.len() != HEADER_LEN + total_len as usize {
         return Err(BadLength);
@@ -164,4 +164,18 @@ pub fn can_close(data: &[u8], signer: &[u8; 32]) -> Result<(), BufferError> {
         return Err(WrongSigner);
     }
     Ok(())
+}
+
+/// Whether every byte is zero: blocks of four 8-byte words, then the bytes after the last
+/// whole block. On SBF a byte loop cost 5 CU a byte and one word per turn 0.75.
+fn all_zero(data: &[u8]) -> bool {
+    let blocks = data.chunks_exact(32);
+    let rest = blocks.remainder();
+    blocks.fold(0, |acc, b| acc | word(b, 0) | word(b, 8) | word(b, 16) | word(b, 24)) == 0
+        && rest.iter().all(|&b| b == 0)
+}
+
+/// The 8 bytes of `b` from `at`, as a word.
+fn word(b: &[u8], at: usize) -> u64 {
+    u64::from_ne_bytes([b[at], b[at + 1], b[at + 2], b[at + 3], b[at + 4], b[at + 5], b[at + 6], b[at + 7]])
 }

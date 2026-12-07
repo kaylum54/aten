@@ -25,6 +25,9 @@ const PACKET: usize = 1232;
 const LOG5: &str = "wide_fib_cairo_log5.bincode";
 const LOG5_LEN: usize = 23_788;
 const LOG10_LEN: usize = 72_220;
+// wide_fib_cairo_log14, the largest proof today, and the upper size of a Cairo proof (brief 1.3).
+const LOG14_LEN: u32 = 147_516;
+const CAIRO_LEN: u32 = 1_131_364;
 // NOTES-0.2.md: VerifyRaw on cairo-log5 takes 4,821,798 transaction CU inside a 128 KiB heap frame.
 const VERIFY_CU: u64 = 5_000_000;
 const VERIFY_HEAP: u32 = 128 * 1024;
@@ -299,8 +302,13 @@ impl Env {
         }
     }
 
+    /// Seal at up to 1.4M CU: hashing a large buffer needs more than one instruction's default.
     fn seal(&mut self, buffer: &Address, authority: &Keypair) -> Out {
-        self.send(&[self.seal_ix(buffer, &authority.pubkey())], &[authority])
+        let ixs = [
+            ComputeBudgetInstruction::set_compute_unit_limit(1_400_000),
+            self.seal_ix(buffer, &authority.pubkey()),
+        ];
+        self.send(&ixs, &[authority])
     }
 }
 
@@ -956,17 +964,17 @@ fn upload_measurements() {
     let chunk = max_chunk(&mut env);
     println!("upload measure: largest Write chunk in one {PACKET}-byte transaction = {chunk} bytes (authority pays the fee)");
 
-    let mut sealed_at_log5 = None;
-    for total_len in [LOG5_LEN as u32, LOG10_LEN as u32] {
+    // InitBuffer and Seal at the fixtures' sizes, the largest proof today (log 14), a Cairo proof's
+    // upper size, and the limit. Each buffer holds zeros: Seal's cost depends only on the length.
+    for total_len in [LOG5_LEN as u32, LOG10_LEN as u32, LOG14_LEN, CAIRO_LEN, MAX_PROOF_LEN] {
         let buffer = Keypair::new();
         let b = buffer.pubkey();
-        let out = env.create_and_init(&buffer, &authority, total_len);
-        expect_ok(&out, "create and init");
+        let init = env.create_and_init(&buffer, &authority, total_len);
+        expect_ok(&init, "create and init");
+        let init_cu = program_cu(&init.logs, &env.program);
         println!(
-            "upload measure: InitBuffer at {} account bytes = {} CU (create + init tx {} CU)",
-            HEADER_LEN + total_len as usize,
-            program_cu(&out.logs, &env.program),
-            out.cu
+            "upload measure: InitBuffer at total_len {total_len} = {init_cu} CU (create + init tx {} CU)",
+            init.cu
         );
         if total_len == LOG5_LEN as u32 {
             let tx = env.tx(&[env.write_ix(&b, &a, 0, &vec![0xab; chunk])], &[]);
@@ -975,25 +983,61 @@ fn upload_measurements() {
             expect_ok(&out, "write");
             println!("upload measure: one Write of {chunk} bytes = {} CU", program_cu(&out.logs, &env.program));
         }
-        let out = env.seal(&b, &authority);
-        expect_ok(&out, "seal");
-        println!(
-            "upload measure: Seal at {} account bytes = {} CU",
-            HEADER_LEN + total_len as usize,
-            program_cu(&out.logs, &env.program)
-        );
-        sealed_at_log5.get_or_insert(b);
+        let seal = env.seal(&b, &authority);
+        expect_ok(&seal, "seal");
+        let seal_cu = program_cu(&seal.logs, &env.program);
+        println!("upload measure: Seal at total_len {total_len} = {seal_cu} CU (tx {} CU)", seal.cu);
+        if total_len == MAX_PROOF_LEN {
+            // MAX_PROOF_LEN is the size where both still fit one transaction with room to spare.
+            assert!(init.cu <= 1_200_000, "create + InitBuffer at MAX_PROOF_LEN took {} CU", init.cu);
+            assert!(seal.cu <= 1_200_000, "Seal at MAX_PROOF_LEN took {} CU", seal.cu);
+        }
+        let out = env.send(&[env.close_ix(&b, &a, &a)], &[&authority]);
+        expect_ok(&out, "close");
+        if total_len == LOG5_LEN as u32 {
+            println!("upload measure: CloseBuffer at total_len {total_len} = {} CU", program_cu(&out.logs, &env.program));
+        }
     }
+}
 
-    let b = sealed_at_log5.unwrap();
-    let out = env.send(&[env.close_ix(&b, &a, &Address::new_unique())], &[&authority]);
-    expect_ok(&out, "close");
-    println!("upload measure: CloseBuffer at {} account bytes = {} CU", HEADER_LEN + LOG5_LEN, program_cu(&out.logs, &env.program));
+/// `len` pseudo-random bytes from a fixed seed, so a skipped or misplaced chunk changes the hash.
+fn pseudo_random(len: usize) -> Vec<u8> {
+    let mut x = 0x0123_4567_89ab_cdefu64;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
 
-    // MAX_PROOF_LEN is set so InitBuffer's zero scan fits one transaction with room to spare.
-    let out = env.create_and_init(&Keypair::new(), &authority, MAX_PROOF_LEN);
-    expect_ok(&out, "create and init at MAX_PROOF_LEN");
-    let cu = program_cu(&out.logs, &env.program);
-    println!("upload measure: InitBuffer at MAX_PROOF_LEN ({MAX_PROOF_LEN}) = {cu} CU (create + init tx {} CU)", out.cu);
-    assert!(out.cu <= 1_200_000, "create + InitBuffer at MAX_PROOF_LEN took {} CU", out.cu);
+#[test]
+fn a_buffer_of_max_proof_len_fills_seals_and_closes() {
+    let mut env = Env::new();
+    let authority = env.payer.insecure_clone();
+    let a = authority.pubkey();
+    let bytes = pseudo_random(MAX_PROOF_LEN as usize);
+    let buffer = env.open_buffer(&authority, MAX_PROOF_LEN);
+    let chunk = max_chunk(&mut env);
+    let writes = in_order(&bytes, chunk);
+    env.write_all(&buffer, &authority, &writes);
+    expect_ok(&env.seal(&buffer, &authority), "seal at MAX_PROOF_LEN");
+    let data = env.data(&buffer);
+    assert_eq!(&data[HEADER_LEN..], &bytes[..], "the buffer holds every byte");
+    assert_eq!(&data[HASH_AT..HEADER_LEN], &proof_hash(&bytes)[..], "sealed hash is Keccak-256 of the bytes");
+    expect_ok(&env.send(&[env.close_ix(&buffer, &a, &a)], &[&authority]), "close");
+    assert!(env.svm.get_account(&buffer).is_none());
+    println!("upload at MAX_PROOF_LEN ({MAX_PROOF_LEN} bytes): {} writes of {chunk} bytes", writes.len());
+}
+
+#[test]
+fn a_buffer_of_max_proof_len_plus_one_is_refused() {
+    let mut env = Env::new();
+    let authority = env.payer.insecure_clone();
+    let buffer = Keypair::new();
+    let out = env.create_and_init(&buffer, &authority, MAX_PROOF_LEN + 1);
+    expect(&out, BAD_TOTAL_LEN, "InitBuffer at MAX_PROOF_LEN + 1");
+    assert!(env.svm.get_account(&buffer.pubkey()).is_none());
 }
