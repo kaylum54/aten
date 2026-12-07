@@ -38,7 +38,7 @@ MUTANTS=(
   "110|s/aten step/aten stp/"
   "115|s/step_syscall(&plan, index,/step_syscall(\&plan, 0,/"
   "122|s/v.proof_hash() != &binding.proof_hash/false/"
-  "128|d"
+  "128|s/verdict = Some(v);/verdict = Some(v).filter(|_| false);/"
   "157|s/aten accepted/aten ok/"
   # CloseState
   "171|$NORET"
