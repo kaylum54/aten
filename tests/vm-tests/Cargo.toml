@@ -7,6 +7,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
+aten-buffer = { path = "../../crates/aten-buffer" }
 aten-profile = { path = "../../programs/aten-profile", default-features = false, features = ["no-entrypoint"] }
 aten-verifier = { path = "../../crates/aten-verifier", features = ["test-params"] }
 bincode = "1.3"
