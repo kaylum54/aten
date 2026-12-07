@@ -6,8 +6,10 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 SRC=programs/aten/src/state.rs
+TEST=tests/vm-tests/tests/split_vm.rs
 cp "$SRC" "$SRC.orig"
-trap 'mv "$SRC.orig" "$SRC"' EXIT
+cp "$TEST" "$TEST.orig"
+trap 'mv "$SRC.orig" "$SRC"; mv "$TEST.orig" "$TEST"' EXIT
 
 build() { cargo-build-sbf --manifest-path programs/aten/Cargo.toml --sbf-out-dir target/deploy >/dev/null 2>&1; }
 tests() { (cd tests/vm-tests && cargo test --release --test split_vm >/dev/null 2>&1); }
@@ -62,7 +64,25 @@ for m in "${MUTANTS[@]}"; do
   if tests; then echo "line $line: SURVIVED ($cmd)"; bad=1
   else echo "line $line: killed ($((SECONDS - start)) s)"; fi
 done
-# Leave a correct aten.so behind for whatever runs next.
+# Leave a correct aten.so behind, for the test mutants and whatever runs next.
 cp "$SRC.orig" "$SRC" && build
-echo "${#MUTANTS[@]} mutants"
+
+# Mutants of the test itself: the cross-check against native `verify` in the whole-path tests (Review J).
+TEST_MUTANTS=(
+  "388|s/verify(&f.proof, &stmt)/verify(\&f.proof[1..], \&stmt)/"
+  "391|s/e.error_code() == 16/e.error_code() == 15/"
+)
+for m in "${TEST_MUTANTS[@]}"; do
+  line=${m%%|*}; cmd=${m#*|}
+  cp "$TEST.orig" "$TEST"
+  sed -i "${line}${cmd}" "$TEST"
+  if cmp -s "$TEST" "$TEST.orig"; then echo "split_vm.rs line $line: NOT APPLIED ($cmd)"; bad=1; continue; fi
+  if ! (cd tests/vm-tests && cargo test --release --test split_vm --no-run >/dev/null 2>&1); then
+    echo "split_vm.rs line $line: DOES NOT BUILD ($cmd)"; bad=1; continue
+  fi
+  if tests; then echo "split_vm.rs line $line: SURVIVED ($cmd)"; bad=1
+  else echo "split_vm.rs line $line: killed"; fi
+done
+cp "$TEST.orig" "$TEST"
+echo "$(( ${#MUTANTS[@]} + ${#TEST_MUTANTS[@]} )) mutants"
 exit $bad

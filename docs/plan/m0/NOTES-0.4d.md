@@ -8,7 +8,7 @@ Builder: Opus, branch `t3/split-wiring` (from `main` at `a158e36`, with `t3/s-tw
 - `programs/aten/src/lib.rs`: the three dispatch arms share line 118 with VerifySealed, and `mod state;` is the last line, so no line `scripts/bite-upload.sh` names moves. The doc table above `process_instruction` still lists tags 0 to 5 for the same reason.
 - `programs/aten/Cargo.toml`, root `Cargo.toml` (`crates/aten-vstate` excluded from the workspace, as `crates/aten-buffer` is), root `Cargo.lock`.
 - `tests/vm-tests/tests/split_vm.rs` (new, 32 tests), `tests/vm-tests/Cargo.toml` and lockfile (`aten-vstate`).
-- `scripts/bite-split.sh` (new, 41 mutants).
+- `scripts/bite-split.sh` (new, 43 mutants: 41 on `state.rs`, 2 on `split_vm.rs`).
 
 Two copies the ownership rules forced: CloseState repeats CloseBuffer's eight zero-and-pay lines rather than sharing a helper in `lib.rs`, whose line numbers `bite-upload.sh` pins; and `split_vm.rs` copies `build_rule_cases` and its helpers from `aten_vm.rs` unchanged, because they are private to that file and it may not be edited. Both can be folded once the bite scripts are renumbered.
 
@@ -83,7 +83,99 @@ Each `StateError` code is asserted exactly: 300 `begin_twice_is_refused`, 301 `a
 | `wide_fib_cairo_defaults` (log 10) | 23 | 15,526,391 | step 7, 1,035,391 | 97 |
 | `wide_fib_cairo_log14` | 31 | 21,705,414 | step 7, 1,034,609 | 179 |
 
-The largest step leaves about 362,000 CU of the 1,400,000 limit and sits just above D9's 1,000,000 target, under its 1,200,000 ceiling. The per-step tables (kind, CU, heap peak per step) are in the CI log and go here when copied.
+The largest step leaves about 362,000 CU of the 1,400,000 limit and sits just above D9's 1,000,000 target, under its 1,200,000 ceiling. The per-step tables and the rejection histograms, as the CI log printed them (program job, `split_vm.rs` section; `cu` is the program's own consumption, `heap_peak` the bump allocator's peak in bytes):
+
+```
+test split_path_accepts_cairo_defaults ... wide_fib_cairo_defaults.bincode: 23 steps, state account 7226 bytes
+  step  0 WalkAndTranscript                        cu=   434062 heap_peak=  17072
+  step  1 OodsCheck                                cu=   534463 heap_peak=  16464
+  step  2 MerkleTree1                              cu=   813627 heap_peak=  86400
+  step  3 MerkleTrees0And2                         cu=   654075 heap_peak=  38624
+  step  4 AnswersSetup                             cu=   797244 heap_peak=  63664
+  step  5 AnswersBatch { start_row: 0, max_rows: 12 } cu=  1034317 heap_peak=  58096
+  step  6 AnswersBatch { start_row: 12, max_rows: 12 } cu=  1034646 heap_peak=  58096
+  step  7 AnswersBatch { start_row: 24, max_rows: 12 } cu=  1035391 heap_peak=  58096
+  step  8 AnswersBatch { start_row: 36, max_rows: 12 } cu=  1033548 heap_peak=  58096
+  step  9 AnswersBatch { start_row: 48, max_rows: 12 } cu=  1034275 heap_peak=  58096
+  step 10 AnswersBatch { start_row: 60, max_rows: 10 } cu=   896796 heap_peak=  58096
+  step 11 FriFirstVerify                           cu=   461975 heap_peak=  68032
+  step 12 FriFirstFold                             cu=   827137 heap_peak=  22304
+  step 13 FriInnerVerify { layer_idx: 0 }          cu=   434280 heap_peak=  44704
+  step 14 FriInnerFold { layer_idx: 0 }            cu=   745560 heap_peak=  18032
+  step 15 FriInnerVerify { layer_idx: 1 }          cu=   392337 heap_peak=  41056
+  step 16 FriInnerFold { layer_idx: 1 }            cu=   692052 heap_peak=  17424
+  step 17 FriInnerVerify { layer_idx: 2 }          cu=   326212 heap_peak=  38656
+  step 18 FriInnerFold { layer_idx: 2 }            cu=   607441 heap_peak=  16512
+  step 19 FriInnerCombined { start_layer: 3, end_layer: 4 } cu=   654046 heap_peak=  31552
+  step 20 FriInnerCombined { start_layer: 4, end_layer: 5 } cu=   459853 heap_peak=  22080
+  step 21 FriInnerCombined { start_layer: 5, end_layer: 7 } cu=   392984 heap_peak=  13824
+  step 22 FriTailAndLast { start_layer: 7, end_layer: 9 } cu=   230070 heap_peak=   9264
+wide_fib_cairo_defaults.bincode: total 15526391 CU over 23 steps, largest step 7 at 1035391 CU, 97 transactions including upload
+ok
+test split_path_accepts_cairo_log14 ... wide_fib_cairo_log14.bincode: one-transaction verify returns code 16; compared with the native split path
+wide_fib_cairo_log14.bincode: 31 steps, state account 7242 bytes
+  step  0 WalkAndTranscript                        cu=   447193 heap_peak=  17456
+  step  1 OodsCheck                                cu=   545145 heap_peak=  16464
+  step  2 MerkleTree1                              cu=   919908 heap_peak=  96352
+  step  3 MerkleTrees0And2                         cu=   757293 heap_peak=  56384
+  step  4 AnswersSetup                             cu=   797156 heap_peak=  63664
+  step  5 AnswersBatch { start_row: 0, max_rows: 12 } cu=  1034298 heap_peak=  58096
+  step  6 AnswersBatch { start_row: 12, max_rows: 12 } cu=  1033326 heap_peak=  58096
+  step  7 AnswersBatch { start_row: 24, max_rows: 12 } cu=  1034609 heap_peak=  58096
+  step  8 AnswersBatch { start_row: 36, max_rows: 12 } cu=  1034179 heap_peak=  58096
+  step  9 AnswersBatch { start_row: 48, max_rows: 12 } cu=  1033284 heap_peak=  58096
+  step 10 AnswersBatch { start_row: 60, max_rows: 10 } cu=   944176 heap_peak=  58096
+  step 11 FriFirstVerify                           cu=   589452 heap_peak=  87840
+  step 12 FriFirstFold                             cu=   897711 heap_peak=  22416
+  step 13 FriInnerVerify { layer_idx: 0 }          cu=   568010 heap_peak=  69760
+  step 14 FriInnerFold { layer_idx: 0 }            cu=   838623 heap_peak=  22416
+  step 15 FriInnerVerify { layer_idx: 1 }          cu=   531762 heap_peak=  63072
+  step 16 FriInnerFold { layer_idx: 1 }            cu=   818962 heap_peak=  22336
+  step 17 FriInnerVerify { layer_idx: 2 }          cu=   508796 heap_peak=  60896
+  step 18 FriInnerFold { layer_idx: 2 }            cu=   815572 heap_peak=  22336
+  step 19 FriInnerVerify { layer_idx: 3 }          cu=   475480 heap_peak=  62496
+  step 20 FriInnerFold { layer_idx: 3 }            cu=   798290 heap_peak=  22336
+  step 21 FriInnerVerify { layer_idx: 4 }          cu=   458304 heap_peak=  60288
+  step 22 FriInnerFold { layer_idx: 4 }            cu=   789018 heap_peak=  22336
+  step 23 FriInnerVerify { layer_idx: 5 }          cu=   412655 heap_peak=  42368
+  step 24 FriInnerFold { layer_idx: 5 }            cu=   720113 heap_peak=  17856
+  step 25 FriInnerVerify { layer_idx: 6 }          cu=   343651 heap_peak=  39808
+  step 26 FriInnerFold { layer_idx: 6 }            cu=   652928 heap_peak=  17088
+  step 27 FriInnerCombined { start_layer: 7, end_layer: 8 } cu=   704063 heap_peak=  32352
+  step 28 FriInnerCombined { start_layer: 8, end_layer: 9 } cu=   487953 heap_peak=  21888
+  step 29 FriInnerCombined { start_layer: 9, end_layer: 11 } cu=   409386 heap_peak=  13280
+  step 30 FriTailAndLast { start_layer: 11, end_layer: 13 } cu=   304118 heap_peak=   9648
+wide_fib_cairo_log14.bincode: total 21705414 CU over 31 steps, largest step 7 at 1034609 CU, 179 transactions including upload
+ok
+test split_path_accepts_cairo_log5 ... wide_fib_cairo_log5.bincode: 14 steps, state account 7206 bytes
+  step  0 WalkAndTranscript                        cu=   402006 heap_peak=  16528
+  step  1 OodsCheck                                cu=   519766 heap_peak=  16352
+  step  2 MerkleTree1                              cu=   550790 heap_peak=  50880
+  step  3 MerkleTrees0And2                         cu=   506795 heap_peak=  14304
+  step  4 AnswersSetup                             cu=   796331 heap_peak=  63552
+  step  5 AnswersBatch { start_row: 0, max_rows: 12 } cu=  1037748 heap_peak=  57728
+  step  6 AnswersBatch { start_row: 12, max_rows: 12 } cu=  1037812 heap_peak=  57728
+  step  7 AnswersBatch { start_row: 24, max_rows: 12 } cu=  1037217 heap_peak=  57728
+  step  8 AnswersBatch { start_row: 36, max_rows: 12 } cu=   757106 heap_peak=  57728
+  step  9 AnswersBatch { start_row: 48, max_rows: 12 } cu=    12012 heap_peak=   2016
+  step 10 AnswersBatch { start_row: 60, max_rows: 10 } cu=    12017 heap_peak=   2016
+  step 11 FriFirstVerifyAndFold                    cu=   510725 heap_peak=  19808
+  step 12 FriInnerCombined { start_layer: 0, end_layer: 2 } cu=   401492 heap_peak=  11840
+  step 13 FriTailAndLast { start_layer: 2, end_layer: 4 } cu=   167122 heap_peak=   5344
+wide_fib_cairo_log5.bincode: total 7748939 CU over 14 steps, largest step 6 at 1037812 CU, 41 transactions including upload
+ok
+test split_path_never_accepts_a_differential_mutant ... rejection: 227 mutants, none Accepted
+  failed at step  0 (WalkAndTranscript): 73
+  failed at step  1 (OodsCheck): 1
+  failed at step  2 (MerkleTree1): 135
+  failed at step  3 (MerkleTrees0And2): 14
+  failed at step 11 (FriFirstVerifyAndFold): 3
+  failed at step 12 (FriInnerCombined { start_layer: 0, end_layer: 2 }): 1
+  by verifier code: {1: 14, 2: 3, 3: 1, 4: 168, 6: 1, 7: 11, 8: 1, 9: 3, 10: 2, 11: 1, 12: 2, 13: 10, 14: 9, 15: 1}
+ok
+```
+
+The log-14 line "compared with the native split path" is the old wording; since Review J the test fails on any native rejection except code 16 on that fixture.
 
 Model: 2,000 sequences, 10,419 step transactions, 7,321 accepted steps, 3,098 refused, 246 sequences reached Accepted; the counter and status matched the model after every transaction.
 
@@ -91,7 +183,7 @@ Rejection: 227 inputs (the 226 differential mutants and the false-statement fixt
 
 ## Bite record
 
-`scripts/bite-split.sh`: 41 mutants on `programs/aten/src/state.rs`, each rebuilding only `aten.so` and running only `split_vm`. The whole-path and model tests make every mutant run take about as long as `split_vm` itself; the advisor's figure of 4 seconds per mutant for `bite-upload.sh` will not hold here. Estimate UNVERIFIED until the first CI log gives `split_vm`'s run time.
+`scripts/bite-split.sh`: 41 mutants on `programs/aten/src/state.rs`, each rebuilding only `aten.so` and running only `split_vm`, then 2 mutants on `split_vm.rs` itself, each rebuilding only the test. `split_vm` ran in 12.19 s in CI run 47728859151, so a program mutant costs that plus the `aten.so` rebuild. Killed or survived is UNVERIFIED until the advisor's run of the script.
 
 | Rule | Line, mutant | Test that must fail |
 |---|---|---|
@@ -120,9 +212,18 @@ Rejection: 227 inputs (the 226 differential mutants and the false-statement fixt
 | close zeroes every byte | 180 deleted; 180 only the tag | `close_state_zeroes_every_byte_even_when_funded_again` |
 | close arithmetic checked | 184 wrapping add | `close_state_refuses_a_recipient_balance_that_would_overflow` |
 | close moves the lamports | 186, 187 deleted | the model test (the runtime rejects the unbalanced close) |
+| native `verify` agrees (Review J) | `split_vm.rs` 388: verify `&f.proof[1..]` instead of the fixture | `split_path_accepts_cairo_log5` and `_defaults` panic with "native verify rejects with code 1"; before the fix the test only printed and passed |
+| only the over-budget fixture may be rejected natively, and only with 16 | `split_vm.rs` 391: `== 16` to `== 15` | `split_path_accepts_cairo_log14` panics with "native verify rejects with code 16" |
 
 ## Not covered
 
-- Codes 305 and 309 are unreachable (above). 221 needs a verifier that returns a verdict at the wrong step.
-- The statement-id and config-id comparisons at 123 and 124 cannot differ: both sides come from the same plan. Removing them survives; the proof-hash comparison at 122 is the one that bites.
+Defence in depth that no program-level test can kill (Review J agrees they cannot be reached through the program). They stay in the code; the bite record above does not cover them:
+
+- `StateError::BadStepCount` (305): a plan always has at least one step.
+- `StateError::NotAccepted` (309): the program never calls `aten_vstate::accepted`.
+- `ERR_STEP_RESULT` (221, `state.rs` 132): only a verifier that returns a verdict before the last step, or none on the last, reaches it.
+- The statement-id and config-id comparisons at `state.rs` 123 and 124: both sides come from the same plan, so they cannot differ. The proof-hash comparison at 122 is the one with a mutant.
+
+Also:
+
 - The state's own writable flag and the buffer's read-only flag are left to the runtime, as for the buffer instructions.

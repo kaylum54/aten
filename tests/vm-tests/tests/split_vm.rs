@@ -387,7 +387,9 @@ fn whole_path(name: &str, log_n: u8) {
     let native = native_split(&f);
     match verify(&f.proof, &stmt) {
         Ok(v) => assert_eq!(v, native, "split and one-transaction verdicts differ"),
-        Err(e) => println!("{name}: one-transaction verify returns code {}; compared with the native split path", e.error_code()),
+        // The one fixture over the one-transaction decode budget (testkit::OVER_BUDGET), code 16.
+        Err(e) if name == LOG14 && e.error_code() == 16 => println!("{name}: one-transaction verify returns code 16"),
+        Err(e) => panic!("{name}: native verify rejects with code {}", e.error_code()),
     }
 
     let mut env = Env::new();
