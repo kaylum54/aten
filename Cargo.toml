@@ -13,6 +13,7 @@ exclude = [
     "tools/gen-fixture",
     "tests/vm-tests",
     "spikes/m1-keccak",
+    "spikes/m1-vm",
     "vendor/stwo",
 ]
 

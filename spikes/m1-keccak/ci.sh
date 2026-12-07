@@ -307,7 +307,9 @@ case "${1:-}" in
   keccak) keccak ;;
   preprocessed) preprocessed ;;
   recursive) recursive ;;
-  *) echo "unknown step '${1:-}' (known: baseline, keccak, preprocessed, recursive)"; exit 2 ;;
+  # Brief 1.1 (spikes/m1-vm): step=vm-compile runs vm_compile.
+  vm-*) source "$SPIKE/../m1-vm/steps.sh"; "$(echo "$1" | tr - _)" ;;
+  *) echo "unknown step '${1:-}' (known: baseline, keccak, preprocessed, recursive, vm-compile)"; exit 2 ;;
 esac
 
 echo "== figures"

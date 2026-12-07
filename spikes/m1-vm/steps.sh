@@ -1,0 +1,65 @@
+# Brief 1.1 steps, sourced by spikes/m1-keccak/ci.sh for `step=vm-*` (it defines figure, measured,
+# clone_upstream, UPSTREAM and OUT_DIR). Run with: m1-spike workflow, step=vm-compile.
+
+VM_DIR="$SPIKE/../m1-vm"
+AGAVE_VERSION=v4.4.2
+
+install_agave() {
+  sh -c "$(curl -sSfL "https://release.anza.xyz/$AGAVE_VERSION/install")"
+  export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
+  solana --version
+  cargo-build-sbf --version
+}
+
+# Step 1: does upstream's Cairo verifier compile for SBF (v3), and what does the build say.
+vm_compile() {
+  # The spike's host RUSTFLAGS (target-cpu=native) must not reach the SBF build.
+  unset RUSTFLAGS
+  install_agave
+  clone_upstream
+  local dir="$VM_DIR/program" status=0
+  cd "$dir"
+  # Upstream's lockfile pins the third-party crates to the versions upstream builds with.
+  test -f Cargo.lock || cp "$UPSTREAM/Cargo.lock" Cargo.lock
+  # --keep-going: report every crate that fails, not only the first.
+  measured vm_build cargo-build-sbf --arch v3 --tools-version v1.56 --manifest-path "$dir/Cargo.toml" \
+    --sbf-out-dir "$dir/target/deploy" -- --keep-going || status=$?
+
+  echo "== crates that failed"
+  grep -E "could not compile" "$OUT_DIR/vm_build.log" | sort -u || echo "none"
+  echo "== distinct error lines"
+  grep -E "^error(\[E[0-9]+\])?:" "$OUT_DIR/vm_build.log" | sort | uniq -c | sort -rn | head -60 || true
+  figure vm_build.failed_crates "$(grep -cE "could not compile" "$OUT_DIR/vm_build.log" || true)"
+
+  local so="$dir/target/deploy/m1_vm_program.so"
+  if [ ! -f "$so" ]; then
+    figure vm_build.program none
+    return 1
+  fi
+  local tools objdump nm filt unstripped
+  tools="$(dirname "$(find "$HOME/.cache/solana" -path "*v1.56*" -name llvm-objdump -type f | head -1)")"
+  objdump="$tools/llvm-objdump" nm="$tools/llvm-nm" filt="$tools/llvm-cxxfilt"
+  unstripped="$(find "$dir/target" -name m1_vm_program.so -not -path "*/deploy/*" | head -1)"
+  echo "unstripped build: $unstripped"
+  figure vm_program.bytes "$(stat -c %s "$so")"
+  sha256sum "$so"
+  readelf -S -W "$so"
+  figure vm_program.writable_data_sections "$(readelf -S -W "$so" | grep -cE '\] \.(data|bss)' || true)"
+  "$objdump" -d --no-show-raw-insn "$so" > "$OUT_DIR/vm_program.dis"
+  figure vm_program.unresolved_syscalls "$(grep -cE 'call (-1|-0x1)$' "$OUT_DIR/vm_program.dis" || true)"
+  figure vm_program.syscall_calls "$(grep -cE 'syscall|call 0x[0-9a-f]{8}$' "$OUT_DIR/vm_program.dis" || true)"
+
+  # Every function the build warns has a frame over 4,096 bytes, and whether it is linked.
+  echo "== stack frames over 4096 bytes (present = in the unstripped program's symbol table)"
+  "$nm" "$unstripped" > "$OUT_DIR/vm_program.nm" 2>/dev/null || true
+  local sym bytes over=0 present=0
+  while read -r sym bytes; do
+    over=$((over + 1))
+    if grep -qF "$sym" "$OUT_DIR/vm_program.nm"; then where=present; present=$((present + 1)); else where=absent; fi
+    echo "STACK $where $bytes $("$filt" "$sym" 2>/dev/null || echo "$sym")"
+  done < <(grep -oE "Function [^ ]+ Stack offset of [0-9]+" "$OUT_DIR/vm_build.log" | awk '{print $2, $6}' | sort -u)
+  grep -iE "stack offset|exceeded max offset" "$OUT_DIR/vm_build.log" | head -5 || true
+  figure vm_program.stack_over_4096 "$over"
+  figure vm_program.stack_over_4096_present "$present"
+  return "$status"
+}
