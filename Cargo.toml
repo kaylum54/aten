@@ -8,6 +8,7 @@ members = [
 exclude = [
     "crates/aten-buffer",
     "crates/foldhash-patch",
+    "tools/aten-cli",
     "tools/gen-fixture",
     "tests/vm-tests",
     "vendor/stwo",
