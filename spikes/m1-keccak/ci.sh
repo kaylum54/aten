@@ -126,26 +126,32 @@ keccak() {
   return "$failed"
 }
 
-# Step 4: the preprocessed roots computed without proving, then step 2's four proofs, and a
-# comparison of each proof's tree 0 root with the computed one.
+# Step 4: the preprocessed roots computed without proving, compared with tree 0's root in the
+# proofs of run 47736951271 (the same for both programs under each channel).
 preprocessed() {
-  local status=0
-  keccak || status=$?
-  local driver="$SPIKE/target/release/m1-driver"
-  measured preprocessed "$driver" root "$SPIKE/params-baseline.json" "$OUT_DIR/preprocessed" || status=1
+  clone_upstream
+  cd "$SPIKE"
+  test -f Cargo.lock || cp "$UPSTREAM/Cargo.lock" Cargo.lock
+  cargo --version
+  measured driver_build cargo build --release
+  cd "$OUT_DIR"
+  local status=0 channel computed expected
+  measured preprocessed "$SPIKE/target/release/m1-driver" root "$SPIKE/params-baseline.json" "$OUT_DIR/preprocessed" || status=1
   grep "^FIGURE" "$OUT_DIR/preprocessed.log" >> "$OUT_DIR/figures.txt" || true
-  local channel program computed in_proof
   for channel in blake2s keccak; do
+    case "$channel" in
+      blake2s) expected=068d1166c9f9f0ec247641ca391ee8396170e69343dfcacc632f9638670d2bec ;;
+      keccak) expected=53709e5d066246cf1364536d8d0bda0558c90c1eb6f0bf35bee013287b2362e3 ;;
+    esac
     computed="$(sed -n "s/^FIGURE preprocessed\.${channel}_root //p" "$OUT_DIR/figures.txt")"
-    for program in cairo0_array_sum cairo1_tiny_bootloader; do
-      in_proof="$(sed -n "s/^FIGURE $program\.$channel\.tree0_root //p" "$OUT_DIR/figures.txt")"
-      echo "$program.$channel: computed $computed, in proof $in_proof"
-      if [ -n "$computed" ] && [ "$computed" = "$in_proof" ]; then
-        figure "$program.$channel.root_equals_computed" yes
-      else
-        figure "$program.$channel.root_equals_computed" no; status=1
-      fi
-    done
+    echo "$channel: computed '$computed', expected $expected (tree 0 root of both proofs in run 47736951271)"
+    if [ -z "$computed" ]; then
+      figure "$channel.root_equals_proofs" error; status=1
+    elif [ "$computed" = "$expected" ]; then
+      figure "$channel.root_equals_proofs" yes
+    else
+      figure "$channel.root_equals_proofs" no; status=1
+    fi
   done
   return "$status"
 }
@@ -160,7 +166,13 @@ recursive() {
   compile_program
   cd "$UPSTREAM"
   cargo --version
-  measured recursive_build cargo build --release -p leaf-prover --bin leaf_prover \
+  # The bin target names of the packages this step invokes, so a wrong name shows in one run.
+  cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys
+for p in json.load(sys.stdin)['packages']:
+    if p['name'] in ('leaf-prover', 'stwo-run-and-prove-recursive-tree'):
+        print(p['name'], [t['name'] for t in p['targets'] if 'bin' in t['kind']])"
+  # leaf-prover has no [[bin]] table, so its binary takes the package name (crates/leaf_prover/Cargo.toml).
+  measured recursive_build cargo build --release -p leaf-prover --bin leaf-prover \
     -p stwo-run-and-prove-recursive-tree --bin stwo_run_and_prove_recursive_tree
   BIN="$UPSTREAM/target/release"
   local registry="$UPSTREAM/crates/stwo_run_and_prove_recursive_tree/test_data/canonical_small_for_tests_circuit_registry.json"
@@ -178,7 +190,7 @@ recursive() {
     fi
     printf '{"tasks": [%s], "fact_topologies_path": null, "single_page": true, "output_preimage_dump_path": "%s", "output_hash_func": "blake"}\n' \
       "$spec" "$OUT_DIR/leaf_$task.preimage.json" > "$OUT_DIR/leaf_$task.input.json"
-    if measured "leaf_$task" "$BIN/leaf_prover" --program "$UPSTREAM/compiled_cairo_programs/leaf_simple_bootloader_compiled.json" \
+    if measured "leaf_$task" "$BIN/leaf-prover" --program "$UPSTREAM/compiled_cairo_programs/leaf_simple_bootloader_compiled.json" \
         --program_input "$OUT_DIR/leaf_$task.input.json" --circuit_registry_json "$registry" --output_path "$OUT_DIR/leaf_$task.json"; then
       figure "leaf_$task.bytes" "$(stat -c %s "$OUT_DIR/leaf_$task.json")"
       leaf="$task"

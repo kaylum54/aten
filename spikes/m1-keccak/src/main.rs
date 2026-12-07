@@ -38,7 +38,7 @@ use stwo::prover::mempool::BaseColumnPool;
 use stwo::prover::poly::circle::PolyOps;
 use stwo_cairo_adapter::ProverInput;
 use stwo_cairo_adapter::adapter::adapt;
-use stwo_cairo_prover::prover::{ProverParameters, prove_cairo};
+use stwo_cairo_prover::prover::{ProverParameters, prove_cairo, warm_pedersen_pp_trace};
 use stwo_cairo_prover::witness::preprocessed_trace::gen_trace;
 
 static LABEL: OnceLock<String> = OnceLock::new();
@@ -129,6 +129,8 @@ where
     let variant = params.preprocessed_trace_variant;
     let log_blowup = params.fri_params.log_blowup_factor;
     let lifting_log_size = variant.max_log_trace_size() + log_blowup;
+    // prove_cairo forces the Pedersen table before building the trace (prover.rs:81-96, 120).
+    warm_pedersen_pp_trace(variant);
     let twiddles = SimdBackend::precompute_twiddles(CanonicCoset::new(lifting_log_size).circle_domain().half_coset);
     let polys = SimdBackend::interpolate_columns(gen_trace(Arc::new(variant.to_preprocessed_trace())), &twiddles);
     let pool = BaseColumnPool::new();

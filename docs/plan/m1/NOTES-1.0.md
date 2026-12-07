@@ -96,7 +96,7 @@ Other shape facts from the same run, both Keccak proofs:
 - Lifting log size 21 for both the trace trees and the preprocessed tree; blowup 1 (log), fold step 1, last layer bound 0, 26 proof-of-work bits.
 - Three proof-of-work nonces: interaction (24 bits, `verify_cairo_ex`), OODS, and FRI.
 - Bytes by part (`cairo1_tiny_bootloader`): queried values 608,872; FRI proof 228,060; trace decommitments 126,888; claim 114,629; sampled values 51,960; interaction claim 763; commitments 136. The claim is 10% of the proof for the bootloader run (2,485 bytes for `cairo0_array_sum`).
-- Not yet printed: distinct mask points per tree, the constraint count and the composition degree bound. Step 4's run prints them.
+- From run 47736951271 (`702a225`, same proofs, all four verified again): 171 constraints (`cairo0_array_sum`) and 422 (`cairo1_tiny_bootloader`); composition log degree bound 21 for both. Mask points: tree 0 has 41 and 62 with 1 distinct point; tree 1 has 312 and 1,114 with 1 distinct point; tree 2 has 440 and 1,004 with 2 distinct points. Across all trees there are 2 distinct points (the OODS point and one offset), the same under Blake2s and Keccak.
 
 Every line the run printed, as printed:
 
@@ -330,7 +330,20 @@ From the source at the pinned commit (`crates/prover/src/prover.rs:130-185`), th
 
 What an on-chain verifier must pin: `verify_cairo_ex` takes `stark_proof.commitments[0]` from the proof and mixes it into the channel without comparing it to anything (`crates/cairo-air/src/verifier.rs:285-292`). It also takes `preprocessed_trace_variant` and the `PcsConfig` (including `preprocessed_lifting_log_size`) from the proof. UNVERIFIED consequence, by reading only: a prover could commit to preprocessed columns of their choosing and be checked against constraints over those columns. An on-chain verifier must pin the root for the one variant, hash, blowup and lifting height it accepts, and reject a proof whose `commitments[0]`, variant or lifting sizes differ.
 
-Figures: pending.
+### Run 47736951271 (`702a225`)
+
+Tree 0 root, as printed, identical for both programs under each channel:
+
+```
+FIGURE cairo0_array_sum.blake2s.tree0_root 068d1166c9f9f0ec247641ca391ee8396170e69343dfcacc632f9638670d2bec
+FIGURE cairo1_tiny_bootloader.blake2s.tree0_root 068d1166c9f9f0ec247641ca391ee8396170e69343dfcacc632f9638670d2bec
+FIGURE cairo0_array_sum.keccak.tree0_root 53709e5d066246cf1364536d8d0bda0558c90c1eb6f0bf35bee013287b2362e3
+FIGURE cairo1_tiny_bootloader.keccak.tree0_root 53709e5d066246cf1364536d8d0bda0558c90c1eb6f0bf35bee013287b2362e3
+```
+
+This supports "the root depends on the variant and the channel, not the program" for the Auto policy. The standalone computation panicked (`PEDERSEN_TABLE_9 accessed before initialization`), because `prove_cairo` calls `warm_pedersen_pp_trace` first and the driver did not. Fixed in the next commit. `step=preprocessed` now only computes the two roots and compares them with the constants above.
+
+Figures for the computed roots: pending.
 
 ## Step 5: the recursive route
 
