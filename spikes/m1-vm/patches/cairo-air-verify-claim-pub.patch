@@ -1,0 +1,16 @@
+cairo-air: make verify_claim public so the measurement program can time it on its own (brief 1.1
+step 2). Visibility only; no change to what it checks.
+
+diff --git a/crates/cairo-air/src/verifier.rs b/crates/cairo-air/src/verifier.rs
+index fee6a3b..ac568c1 100644
+--- a/crates/cairo-air/src/verifier.rs
++++ b/crates/cairo-air/src/verifier.rs
+@@ -26,7 +26,7 @@ use crate::components::{
+ };
+ use crate::relations::CommonLookupElements;
+ 
+-fn verify_claim(claim: &CairoClaim) {
++pub fn verify_claim(claim: &CairoClaim) {
+     let PublicData {
+         public_memory:
+             PublicMemory { program, public_segments, output: _output, safe_call_ids: _safe_call_ids },

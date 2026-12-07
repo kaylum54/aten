@@ -77,3 +77,18 @@ Step 1 result:
 - No writable `.data`/`.bss` section, and zero `call -1`: every syscall resolved. `syscall_calls 7` counts call sites matched by a loose pattern, not distinct syscalls.
 - 46 functions are warned over 4,096 bytes of stack and none is in the linked program's symbol table. UNVERIFIED until checked in the run's artifact: that the step found the unstripped build (the `unstripped build:` line) and that `vm_program.nm` is not empty. An empty symbol list would also give 0. The `STACK` lines naming each function are in the full log, not in the trimmed one.
 - Compute units at `opt-level = "s"` will be higher than at 3; step 2 measures this build.
+
+### Open item from step 1: the symbol listing
+
+The artifact's `vm_program.nm` from run 47763347764 has 0 lines, so "0 of 46 present" is not established. The build log names `cairo_air::components::memory_id_to_big::big_components_from_claim` 512 bytes over, which is on the verification path. `vm_compile` now takes `llvm-nm`, `llvm-objdump` and `llvm-cxxfilt` from `~/.cache/solana/v1.57/platform-tools` by name, lists every `m1_vm_program.so` under `target`, and stops the step if `llvm-nm` or the unstripped program is missing or if the listing is empty (it then prints the program's symbol sections). Each present function is a figure `vm_program.stack_present.N over_by=<bytes> <name>`.
+
+## Step 2: measurement (step `vm-measure`)
+
+Setup, before any run:
+
+- One run does everything: `vm_compile` (SBF build and symbol check, so a failure stops before proving), then `keccak` (the Keccak driver writes `cairo0_array_sum.keccak.bincode` and `cairo1_tiny_bootloader.keccak.bincode` and verifies them), then the harness in `spikes/m1-vm/harness` on those two files.
+- The harness checks first, and prints compute units only if every check holds: natively (upstream `verify_cairo` with `Keccak256MerkleChannel`) the valid proof is accepted and the tampered one rejected; in LiteSVM, upstream's `verify_cairo_ex` returns 99 (ran to the end and passed) on the valid proof and 1 (upstream returned an error) on the tampered one. The tampered proof is the valid one with the first limb of `sampled_values[1][0][0]` plus one, re-encoded. A crash, a resource limit or a wrong verdict fails the run.
+- LiteSVM limits: 100,000,000,000 compute units and a 1 GiB heap, log truncation off. The program uses a bump allocator that never frees and logs `heap: used_bytes peak_live_bytes allocations` at the end; `used_bytes` is the heap a run needs with that allocator, `peak_live_bytes` what a freeing allocator would need. The native run's peak live bytes and allocation count are printed too, in case the VM cannot give the heap.
+- Per part: instruction `[1]` runs `measured.rs`, a statement-for-statement copy of `verify_cairo_ex` and `verify_ex` (include_all_preprocessed_columns = false) with `sol_log_compute_units` between parts, and the composition evaluation split one component at a time (`oods_component_<i>`), same accumulator and order as `Components::eval_composition_polynomial_at_point`. Each part's figure includes the cost of logging the previous phase label. `verify_values` (Merkle and FRI) is one part for now.
+- Upstream patches added: `cairo-air-verify-claim-pub.patch` (makes `verify_claim` public, to time it) and the repository's `patches/stwo-visibility.patch` as it is (for `extract_composition_oods_eval`). Both change visibility only.
+- Every figure line from the harness ends with `[cairo-air opt-level s]`, the build it measured. The transaction totals include the VM's up-front charge for the 1 GiB heap; the per-part figures do not.
