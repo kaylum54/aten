@@ -3115,8 +3115,8 @@ fn vm_profile_false_statement_fixture_0_4c() {
     );
     assert_custom_error(&r1, 4, "false_statement split step 1 OodsCheck");
     assert!(
-        r1.logs.iter().any(|l| l.contains("OodsNotMatching")),
-        "expected OodsNotMatching in step 1 logs: {:?}",
+        r1.logs.iter().any(|l| l.contains("DEEP-ALI failure")),
+        "expected DEEP-ALI failure (OodsNotMatching) in step 1 logs: {:?}",
         r1.logs
     );
     let (pb1, pl1, _, cnt1) =
@@ -3133,8 +3133,8 @@ fn vm_profile_false_statement_fixture_0_4c() {
     );
     assert_custom_error(&r_full, 4, "false_statement full-proof syscall profile");
     assert!(
-        r_full.logs.iter().any(|l| l.contains("OodsNotMatching")),
-        "expected OodsNotMatching in full-proof logs: {:?}",
+        r_full.logs.iter().any(|l| l.contains("DEEP-ALI failure")),
+        "expected DEEP-ALI failure (OodsNotMatching) in full-proof logs: {:?}",
         r_full.logs
     );
 
