@@ -195,7 +195,7 @@ fn write_chunks_and_seal(
         let (bh, last_valid) = rpc.get_latest_blockhash()?;
         let txs = window
             .iter()
-            .map(|&(off, c)| build_write_chunk_tx(program_id, payer, buffer_addr, off, c, priority_micro_lamports, bh))
+            .map(|&(off, c)| build_write_chunk_tx(program_id, payer, buffer_addr, off, c, priority_micro_lamports, bh.clone()))
             .collect::<Result<Vec<_>, _>>()?;
         let sigs: Vec<String> = txs.iter().map(|tx| tx.signatures[0].to_string()).collect();
 
