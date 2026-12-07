@@ -678,7 +678,7 @@ fn unknown_tag_is_refused() {
     let mut env = Env::new();
     let authority = Keypair::new();
     let open = env.open_buffer(&authority, 16);
-    for tag in [6u8, 7, 255] {
+    for tag in [9u8, 10, 255] {
         let ix = env.ix(vec![tag], vec![AccountMeta::new(open, false)]);
         expect(&env.send(&[ix], &[]), BAD_DATA, &format!("tag {tag}"));
     }

@@ -73,9 +73,21 @@ Each `StateError` code is asserted exactly: 300 `begin_twice_is_refused`, 301 `a
 3. Rejection: the 226 mutants of `native_and_vm_agree_on_220_mutants` plus the 0.4c false-statement fixture, each in a planted sealed buffer; native `verify` rejects; the split path stops at a step that returns a verifier code (1 to 99), never logs `aten accepted`, and the state stays InProgress at that step. Prints how many failed at each step and each code.
 4. Binding and 5. program rules: as listed above, plus account count and data length for each tag.
 
-## Measurements
+## Measurements (CI run 47728859151 on `9a5035c`)
 
-Waiting for CI.
+`split_vm` 32 passed. Every step ran as its own transaction at 1,400,000 CU and 256 KiB.
+
+| Fixture | Steps | Total program CU | Largest step | Transactions including upload |
+|---|---:|---:|---|---:|
+| `wide_fib_cairo_log5` | 14 | 7,748,939 | step 6, 1,037,812 | 41 |
+| `wide_fib_cairo_defaults` (log 10) | 23 | 15,526,391 | step 7, 1,035,391 | 97 |
+| `wide_fib_cairo_log14` | 31 | 21,705,414 | step 7, 1,034,609 | 179 |
+
+The largest step leaves about 362,000 CU of the 1,400,000 limit and sits just above D9's 1,000,000 target, under its 1,200,000 ceiling. The per-step tables (kind, CU, heap peak per step) are in the CI log and go here when copied.
+
+Model: 2,000 sequences, 10,419 step transactions, 7,321 accepted steps, 3,098 refused, 246 sequences reached Accepted; the counter and status matched the model after every transaction.
+
+Rejection: 227 inputs (the 226 differential mutants and the false-statement fixture), none Accepted, every failing step returned a verifier code. Failed at step 0 (WalkAndTranscript) 73, step 1 (OodsCheck) 1, step 2 (MerkleTree1) 135, step 3 (MerkleTrees0And2) 14, step 11 (FriFirstVerifyAndFold) 3, step 12 (FriInnerCombined 0..2) 1.
 
 ## Bite record
 
