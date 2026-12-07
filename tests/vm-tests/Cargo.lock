@@ -371,6 +371,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eab1c04a571841102f5345a8fc0f6bb3d31c315dec879b5c6e42e40ce7ffa34e"
 
 [[package]]
+name = "aten-buffer"
+version = "0.1.0"
+
+[[package]]
 name = "aten-profile"
 version = "0.1.0"
 dependencies = [
@@ -407,6 +411,7 @@ dependencies = [
 name = "aten-vm-tests"
 version = "0.1.0"
 dependencies = [
+ "aten-buffer",
  "aten-profile",
  "aten-verifier",
  "bincode",
