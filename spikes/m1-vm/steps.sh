@@ -19,7 +19,12 @@ vm_compile() {
   # The spike's host RUSTFLAGS (target-cpu=native) must not reach the SBF build.
   unset RUSTFLAGS
   install_agave
+  # A fresh clone inside the spike, where program/Cargo.toml's [patch] points.
+  UPSTREAM="$VM_DIR/upstream"
   clone_upstream
+  # Each patch says why in its first lines; none changes what the verifier checks.
+  local patch
+  for patch in "$VM_DIR"/patches/*.patch; do git -C "$UPSTREAM" apply --verbose "$patch"; done
   local dir="$VM_DIR/program" status=0
   cd "$dir"
   # Upstream's lockfile pins the third-party crates to the versions upstream builds with.

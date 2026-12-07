@@ -9,7 +9,7 @@ Setup:
 - Program: `spikes/m1-vm/program`, its own Cargo workspace (excluded in the root `Cargo.toml`). It decodes a `CairoProofForRustVerifier` from bincode and calls upstream's `verify_cairo_ex::<SolanaKeccak256MerkleChannel>(proof, false)`. Every path returns an error (`99` after verification), so it cannot report a proof as accepted.
 - Channel: `src/syscall_keccak.rs` is `crates/aten-verifier/src/syscall_keccak.rs` copied unchanged. That module is public only under `aten-verifier`'s `test-params` feature, which program crates must not enable.
 - Dependencies: `cairo-air` and `stwo` (default features off) by git at the pinned commit. The foldhash patch from `crates/foldhash-patch` is applied for the same reason as in the root workspace. Upstream's `Cargo.lock` is copied in on the runner.
-- Build: Agave 4.4.2, `cargo-build-sbf --arch v3 --tools-version v1.57 -- --keep-going` (v1.56 in the first run, see below), so every crate that fails is reported in one run. No patch to upstream yet.
+- Build: Agave 4.4.2, `cargo-build-sbf --arch v3 --tools-version v1.57 -- --keep-going` (v1.56 in the first run, see below), so every crate that fails is reported in one run. Patches: `spikes/m1-vm/patches/*.patch`, applied to a fresh clone.
 - Printed: the crates that failed and their distinct errors; the program size; writable `.data`/`.bss` sections; `call -1` count (unresolved syscalls); each function warned over 4,096 bytes of stack, marked present or absent in the unstripped program's symbol table.
 
 ### Run 47759054520 (`d5ccb81`): platform-tools v1.56 is too old for the Cairo dependency set
@@ -26,5 +26,11 @@ FIGURE vm_build.program none
 ```
 
 So the Cairo verifier's dependency set (here `ruint`, through `stwo-cairo-common`, at the version in upstream's lockfile) needs a newer SBF compiler than milestone 0's pin (D12: v1.56, rustc 1.89). The spike now builds with `--tools-version v1.57`, the default of the `cargo-build-sbf` shipped in Agave 4.4.2 (which reports itself as 4.5.0, Rust 1.95.0, per the advisor), still `--arch v3` only, and keeps upstream's lockfile unchanged. Milestone 0's program stays on v1.56.
+
+### Run 47759705019 (`241d2c0`): v1.57 builds; `clap`'s terminal crates do not
+
+SBF rustc `1.95.0-dev (ae660768a 2026-08-17)` from platform-tools v1.57. One crate failed and the crates above it were skipped: `is_terminal_polyfill` (7 errors: `std::io::StdinLock`, `StdoutLock`, `StderrLock` are configured out on SBF, and `File`, `Stdin`, `Stdout`, `Stderr` do not implement `IsTerminal`). It comes in through `clap` (via `anstream`), a direct dependency of `cairo-air` used only to derive `clap::ValueEnum` on `ProofFormat`.
+
+Patch 1, `spikes/m1-vm/patches/cairo-air-sbf.patch` (cairo-air only, cfg lines, 18 added and 6 removed): on `target_os = "solana"`, `clap`, `bzip2` and `sonic-rs` are not dependencies; the `ValueEnum` derive is skipped; the `json` helper uses `serde_json`; and the four proof-file functions (`binary_serialize_to_file`, `binary_deserialize_from_file`, `serialize_proof_to_file`, `deserialize_proof_from_file`) are not compiled. Nothing the verifier calls is touched. `verifier.rs` keeps `serde_json` (it pretty-prints relation uses for a log line and a panic message). The workflow applies it to a fresh clone in `spikes/m1-vm/upstream`, and `program/Cargo.toml` points `cairo-air` and `stwo` there with `[patch]`. `git apply --check` passes against the pinned commit (checked locally, no build).
 
 Figures: pending.

@@ -29,6 +29,11 @@ solana-pubkey = "3.0.0"
 [patch.crates-io]
 foldhash = { path = "../../../crates/foldhash-patch" }
 
+# Upstream at the pinned commit, cloned by steps.sh into ../upstream with patches/*.patch applied.
+[patch."https://github.com/starkware-libs/proving"]
+cairo-air = { path = "../upstream/crates/cairo-air" }
+stwo = { path = "../upstream/crates/stwo" }
+
 # As aten-verifier: the syscall on SBF, sha3 on the host.
 [target.'cfg(target_os = "solana")'.dependencies]
 solana-keccak-hasher = { version = "3.1.0", default-features = false }

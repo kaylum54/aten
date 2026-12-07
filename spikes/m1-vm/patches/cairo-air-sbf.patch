@@ -1,0 +1,106 @@
+cairo-air for SBF: keep clap (its terminal crates do not build for SBF, run 47759705019), bzip2
+and sonic-rs out of the SBF build. They serve only the CLI and proof-file IO in utils.rs; the
+verifier does not use them. No change to what the verifier checks.
+
+diff --git a/crates/cairo-air/Cargo.toml b/crates/cairo-air/Cargo.toml
+index 704e7ee..f42cb8f 100644
+--- a/crates/cairo-air/Cargo.toml
++++ b/crates/cairo-air/Cargo.toml
+@@ -8,9 +8,7 @@ description = "AIR (Algebraic Intermediate Representation) definitions for Cairo
+ 
+ [dependencies]
+ bincode.workspace = true
+-bzip2.workspace = true
+ itertools.workspace = true
+-clap.workspace = true
+ log.workspace = true
+ num-traits.workspace = true
+ paste.workspace = true
+@@ -25,9 +23,14 @@ thiserror.workspace = true
+ serde_json.workspace = true
+ tracing.workspace = true
+ 
+-[target.'cfg(not(any(target_arch = "wasm32", target_arch = "wasm64")))'.dependencies]
++[target.'cfg(not(any(target_arch = "wasm32", target_arch = "wasm64", target_os = "solana")))'.dependencies]
+ sonic-rs.workspace = true
+ 
++# File IO and CLI only; not built for SBF.
++[target.'cfg(not(target_os = "solana"))'.dependencies]
++bzip2.workspace = true
++clap.workspace = true
++
+ [dev-dependencies]
+ rand.workspace = true
+ stwo-constraint-framework = { workspace = true, features = ["prover"] }
+diff --git a/crates/cairo-air/src/utils.rs b/crates/cairo-air/src/utils.rs
+index 0b792e1..2086d01 100644
+--- a/crates/cairo-air/src/utils.rs
++++ b/crates/cairo-air/src/utils.rs
+@@ -3,9 +3,13 @@ use std::fs::File;
+ use std::io::{Read, Write};
+ use std::path::Path;
+ 
++#[cfg(not(target_os = "solana"))]
+ use bzip2::Compression;
++#[cfg(not(target_os = "solana"))]
+ use bzip2::read::BzDecoder;
++#[cfg(not(target_os = "solana"))]
+ use bzip2::write::BzEncoder;
++#[cfg(not(target_os = "solana"))]
+ use clap::ValueEnum;
+ use itertools::Itertools;
+ use num_traits::Zero;
+@@ -25,9 +29,9 @@ use crate::CairoProofForRustVerifier;
+ use crate::air::{CairoProof, MemorySection, PublicMemory};
+ 
+ mod json {
+-    #[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
++    #[cfg(any(target_arch = "wasm32", target_arch = "wasm64", target_os = "solana"))]
+     pub use serde_json::{from_str, to_string_pretty};
+-    #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64")))]
++    #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64", target_os = "solana")))]
+     pub use sonic_rs::{from_str, to_string_pretty};
+ }
+ 
+@@ -35,7 +39,8 @@ mod json {
+ const MSB_U32: u32 = 0x80000000;
+ 
+ /// Cairo proof format
+-#[derive(Debug, Clone, ValueEnum)]
++#[derive(Debug, Clone)]
++#[cfg_attr(not(target_os = "solana"), derive(ValueEnum))]
+ pub enum ProofFormat {
+     /// Standard JSON format.
+     Json,
+@@ -63,6 +68,7 @@ pub fn pack_into_secure_felts<T: Into<BaseField>>(
+         .collect_vec()
+ }
+ 
++#[cfg(not(target_os = "solana"))]
+ pub fn binary_serialize_to_file<T: Serialize>(
+     obj: &T,
+     proof_file: &File,
+@@ -75,6 +81,7 @@ pub fn binary_serialize_to_file<T: Serialize>(
+     Ok(())
+ }
+ 
++#[cfg(not(target_os = "solana"))]
+ pub fn binary_deserialize_from_file<T: DeserializeOwned>(
+     proof_file: &File,
+ ) -> Result<T, std::io::Error> {
+@@ -85,6 +92,7 @@ pub fn binary_deserialize_from_file<T: DeserializeOwned>(
+ }
+ 
+ /// Serializes Cairo proof given the desired format and writes it to a file.
++#[cfg(not(target_os = "solana"))]
+ pub fn serialize_proof_to_file<H: MerkleHasherLifted + Serialize>(
+     proof: &CairoProof<H>,
+     proof_path: &Path,
+@@ -125,6 +133,7 @@ where
+ }
+ 
+ /// Loads a Cairo proof for the Rust verifier from a file in the specified format.
++#[cfg(not(target_os = "solana"))]
+ pub fn deserialize_proof_from_file<H: MerkleHasherLifted + DeserializeOwned>(
+     proof_path: &Path,
+     proof_format: ProofFormat,
