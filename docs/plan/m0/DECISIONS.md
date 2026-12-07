@@ -77,3 +77,27 @@ Correction, 7 December 2026: `log_n_rows = 14` does not always fit. Decoded size
 Gate 0.2 is met. CI run 47685630687 on a clean runner ran the rejection corpus against `aten_verifier::verify`: 12 named wrong proofs, 10,525 corpus mutants, 2,585 coverage mutants, and every single-bit flip of `wide_fib_small` (46,560) and `wide_fib_cairo_log5` (190,304). The sound core accepted none and panicked on none; 50 of them change the configuration together with the proof and have no sound-core verifier to ask, because the configuration is a constant. Two fuzz targets ran 36,518 and 125,160 inputs from the three valid proofs with no wrong acceptance. The bite check failed as required in all three broken configurations (upstream without proof of work, upstream without the Merkle check, and raw upstream standing in for the sound core).
 
 Known blind spot, being closed in step 0.4a: the corpus cannot tell whether the out-of-domain check works, because a changed sampled value always fails the replayed proof of work first. A proof made by the real prover from a false trace is the test for that.
+
+## D9. The split schedule after measurement (7 December 2026)
+
+D6 allowed no step code before one profiling run. The run is `NOTES-0.4a.md`; the figures below are from CI run 47689253115 on a clean runner at `d97f366`. Solana's limit is 1,400,000 compute units per transaction.
+
+**The schedule in the design does not fit.** At `log_n_rows = 14`: the trace Merkle tree alone costs 882,451 (894,760 on a malformed proof with the largest witnesses), so the three trees cannot share a step. One call of `fri_answers` costs 1,286,989 for a single row, because every call repeats a fixed setup of about 1.2M (627,060 of it in `mask_points`). The first FRI layer costs 1,360,183 and the first inner layer 1,276,828.
+
+Decisions:
+
+- **Merkle.** The trace tree is its own step. The preprocessed and composition trees share one.
+- **Answers.** The setup runs once in its own step and stores its 108 line-coefficient triples (5,184 bytes) in the state account. Later steps compute the rows in batches by calling upstream's public `accumulate_row_quotients`. The other option, calling `fri_answers` on 8 rows at a time, was estimated at 950,000 per step over 9 steps and is rejected for its thin margin.
+- **FRI layers.** Each layer too heavy for one step becomes two: one runs upstream's Merkle check for the layer, the next folds. Both call the functions the visibility patch made public. The fold step rebuilds its inputs from the sealed bytes, so nothing extra is stored between the two.
+- **Heap.** Every step requests 256 KiB, the maximum, which is also what the one-transaction path uses. The largest peak measured is 190,272 bytes, on the malformed proof. Running out of heap fails the transaction and changes nothing.
+- **Budget rule.** The step costs in `NOTES-0.4a.md` are partly sums of measured parts, and the malformed input keeps the fixture's query positions, which are not the costliest possible (review G, finding 3). So no schedule is final until every step in it has been run as one transaction in the VM on three inputs: a valid proof at 14, the malformed proof with the largest witnesses, and query positions chosen to maximise the step's work (injected in the profiling program, which returns no verdict). The target is 1,000,000 per step. A step above 1,200,000 on any of the three is split again, or the largest statement is lowered. A step that runs out of compute changes nothing, so it cannot cause a false acceptance; it would leave an honest proof stuck, which is why the margin is required.
+- **Step count.** About 28 steps at 14 and 19 at 10. The count is a function of the statement and the configuration and is stored in the state header (`crates/aten-vstate`).
+
+**What this changes about the claim.** D6 assumed Aten's own code would only sequence upstream's per-layer calls. Three pieces of Aten code now stand where one upstream call stood: the batch loop over answer rows, the construction of the sample points without `mask_points`, and the two halves of a FRI layer. Conditions, each a test that must be shown to bite:
+
+1. The sample points come from the sealed `Statement` and equal upstream's `mask_points` for every admitted statement size and for random out-of-domain points.
+2. The batch loop returns exactly the vector `fri_answers` returns, on every fixture and on random query positions.
+3. For every layer, the two halves leave the same query positions and evaluations as upstream's single `verify_and_fold`, and the last step checks their lengths before upstream's final comparison, which zips without a length test.
+4. The rejection corpus of D8 runs through the split path with the same accept or reject outcome as `verify` on every mutant. Where the error code differs because the checks run in another order, the difference is listed.
+
+**Open.** The numbers in `NOTES-0.4a.md` (taken in WSL) differ from the CI numbers for the same commit by up to 7 percent in both directions. The cause is being found; until then only CI numbers are quoted. The out-of-domain blind spot of D8 stays open: the unmodified prover refuses a false trace (`prover/mod.rs:123-132`), so the fixture needs a prover with that self-check removed, kept in the fixture tool and never in the verifier's build.
