@@ -44,25 +44,77 @@
 //! all offsets and indices; a wrong-sized payload returns [`VerifierError::InvalidPayloadLength`]
 //! and never panics.
 
+use alloc::string::ToString;
+use alloc::vec;
 use alloc::vec::Vec;
+use core::iter::zip;
 
-use stwo::core::channel::MerkleChannel;
+use bincode::Options;
+use num_traits::{One, Zero};
+use stwo::core::air::{Component, Components};
+use stwo::core::channel::{Channel, Keccak256Channel, MerkleChannel};
+use stwo::core::circle::CirclePoint;
+use stwo::core::fields::cm31::CM31;
+use stwo::core::fields::m31::{BaseField, M31, P};
+use stwo::core::fields::qm31::{QM31, SECURE_EXTENSION_DEGREE, SecureField};
+use stwo::core::fri::{
+    CirclePolyDegreeBound, FriLayerProof, FriProof, FriVerificationError, FriVerifier,
+    InsufficientWitnessError, build_merkle_verification_inputs,
+    compute_decommitment_positions_and_rebuild_evals,
+};
+use stwo::core::pcs::CommitmentSchemeVerifier;
+use stwo::core::pcs::quotients::{
+    ColumnSampleBatch, CommitmentSchemeProof, PointSample, QuotientConstants,
+    accumulate_row_quotients, build_samples_with_randomness_and_periodicity, quotient_constants,
+};
+use stwo::core::pcs::utils::{TreeVec, prepare_preprocessed_query_positions};
+use stwo::core::poly::circle::CanonicCoset;
+use stwo::core::poly::line::LinePoly;
+use stwo::core::proof::StarkProof;
+use stwo::core::proof_of_work::OODS_POW_BITS;
+use stwo::core::queries::Queries;
+use stwo::core::utils::bit_reverse_index;
 use stwo::core::vcs::keccak256_hash::Keccak256Hash;
+use stwo::core::vcs_lifted::MerkleHasherLifted;
 use stwo::core::vcs_lifted::hasher::Hasher;
 use stwo::core::vcs_lifted::keccak256_merkle::Keccak256MerkleChannel;
+use stwo::core::vcs_lifted::verifier::{
+    LOG_PACKED_LEAF_SIZE, MerkleDecommitmentLifted, MerkleVerifierLifted,
+};
+use stwo::core::verifier::{COMPOSITION_LOG_SPLIT, PREPROCESSED_TRACE_IDX, VerificationError};
 
 use crate::config::{SECURITY_CAIRO_DEFAULT, SecurityConfig, config_id};
 #[cfg(any(test, feature = "test-params"))]
 use crate::config::SECURITY_TEST_SMALL;
-use crate::statement::{ProofShape, Statement};
-use crate::syscall_keccak::SolanaKeccak256MerkleChannel;
-use crate::{Verdict, VerifierError};
+use crate::decode::{KECCAK_HASH_BYTES, validate_proof_bytes_inner};
+use crate::statement::{ProofShape, Statement, StatementInternal};
+use crate::syscall_keccak::{SolanaKeccak256Channel, SolanaKeccak256MerkleChannel};
+use crate::{Verdict, VerifierError, bind_transcript, proof_hash};
 
 /// Fixed byte length of the scalar prefix in every split verification payload (`0..152`).
 pub const PAYLOAD_FIXED_HEADER_LEN: usize = 152;
 
 /// Maximum query rows evaluated per [`StepKind::AnswersBatch`] step (D9).
 pub const ANSWERS_BATCH_ROWS: u16 = 18;
+
+// Fixed header byte offsets inside `payload`.
+const OFF_Q: usize = 0;
+const OFF_ANSWERS_CURSOR: usize = 2;
+const OFF_CUR_LAYER_LEN: usize = 4;
+const OFF_CUR_LAYER_LOG_SIZE: usize = 6;
+const OFF_FRI_VERIFIED_LAYER: usize = 7;
+const OFF_PROOF_COMMITMENTS: usize = 8;
+const OFF_PROOF_OODS_POW: usize = 12;
+const OFF_PROOF_SAMPLED_VALUES: usize = 16;
+const OFF_PROOF_DECOMMITMENTS: usize = 20; // 3 x u32
+const OFF_PROOF_QUERIED_VALUES: usize = 32; // 3 x u32
+const OFF_PROOF_FRI_FIRST_LAYER: usize = 44;
+const OFF_PROOF_FRI_LAST_POLY: usize = 48;
+const OFF_PROOF_FRI_POW: usize = 52;
+const OFF_RANDOM_COEFF: usize = 56; // 16 B
+const OFF_OODS_POINT: usize = 72; // 32 B
+const OFF_QUOTIENT_COEFF: usize = 104; // 16 B
+const OFF_FRI_COMMIT_DIGEST: usize = 120; // 32 B
 
 /// Byte offsets of the variable-length arrays inside a [`Plan`]'s working payload.
 ///
@@ -349,15 +401,726 @@ pub fn step_syscall<S: Statement>(
     step_inner::<SolanaKeccak256MerkleChannel, S>(plan, index, proof_bytes, payload)
 }
 
+// --- Channel digest abstraction (private) ---
+
+trait DigestChannel: Channel {
+    fn get_digest(&self) -> Keccak256Hash;
+    fn set_digest(&mut self, digest: Keccak256Hash);
+}
+
+impl DigestChannel for Keccak256Channel {
+    #[inline]
+    fn get_digest(&self) -> Keccak256Hash {
+        self.digest()
+    }
+
+    #[inline]
+    fn set_digest(&mut self, digest: Keccak256Hash) {
+        self.update_digest(digest);
+    }
+}
+
+impl DigestChannel for SolanaKeccak256Channel {
+    #[inline]
+    fn get_digest(&self) -> Keccak256Hash {
+        self.digest()
+    }
+
+    #[inline]
+    fn set_digest(&mut self, digest: Keccak256Hash) {
+        self.update_digest(digest);
+    }
+}
+
+// --- Bounds-checked payload readers/writers ---
+
+#[inline]
+fn read_u8(buf: &[u8], off: usize) -> Result<u8, VerifierError> {
+    buf.get(off).copied().ok_or(VerifierError::SplitStateCorrupt)
+}
+
+#[inline]
+fn write_u8(buf: &mut [u8], off: usize, v: u8) -> Result<(), VerifierError> {
+    let slot = buf.get_mut(off).ok_or(VerifierError::SplitStateCorrupt)?;
+    *slot = v;
+    Ok(())
+}
+
+#[inline]
+fn read_u16(buf: &[u8], off: usize) -> Result<u16, VerifierError> {
+    let end = off.checked_add(2).ok_or(VerifierError::SplitStateCorrupt)?;
+    let slice = buf.get(off..end).ok_or(VerifierError::SplitStateCorrupt)?;
+    Ok(u16::from_le_bytes(slice.try_into().unwrap()))
+}
+
+#[inline]
+fn write_u16(buf: &mut [u8], off: usize, v: u16) -> Result<(), VerifierError> {
+    let end = off.checked_add(2).ok_or(VerifierError::SplitStateCorrupt)?;
+    let slice = buf.get_mut(off..end).ok_or(VerifierError::SplitStateCorrupt)?;
+    slice.copy_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+
+#[inline]
+fn read_u32(buf: &[u8], off: usize) -> Result<u32, VerifierError> {
+    let end = off.checked_add(4).ok_or(VerifierError::SplitStateCorrupt)?;
+    let slice = buf.get(off..end).ok_or(VerifierError::SplitStateCorrupt)?;
+    Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+}
+
+#[inline]
+fn write_u32(buf: &mut [u8], off: usize, v: u32) -> Result<(), VerifierError> {
+    let end = off.checked_add(4).ok_or(VerifierError::SplitStateCorrupt)?;
+    let slice = buf.get_mut(off..end).ok_or(VerifierError::SplitStateCorrupt)?;
+    slice.copy_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+
+#[inline]
+fn read_hash(buf: &[u8], off: usize) -> Result<Keccak256Hash, VerifierError> {
+    let end = off.checked_add(32).ok_or(VerifierError::SplitStateCorrupt)?;
+    let slice = buf.get(off..end).ok_or(VerifierError::SplitStateCorrupt)?;
+    let mut h = [0u8; 32];
+    h.copy_from_slice(slice);
+    Ok(Keccak256Hash(h))
+}
+
+#[inline]
+fn write_hash(buf: &mut [u8], off: usize, h: Keccak256Hash) -> Result<(), VerifierError> {
+    let end = off.checked_add(32).ok_or(VerifierError::SplitStateCorrupt)?;
+    let slice = buf.get_mut(off..end).ok_or(VerifierError::SplitStateCorrupt)?;
+    slice.copy_from_slice(&h.0);
+    Ok(())
+}
+
+#[inline]
+fn read_m31_payload(buf: &[u8], off: usize) -> Result<BaseField, VerifierError> {
+    let w = read_u32(buf, off)?;
+    if w >= P {
+        return Err(VerifierError::NonCanonicalFieldElement);
+    }
+    Ok(M31::from_u32_unchecked(w))
+}
+
+#[inline]
+fn read_qm31(buf: &[u8], off: usize) -> Result<SecureField, VerifierError> {
+    let a = read_m31_payload(buf, off)?;
+    let b = read_m31_payload(buf, off + 4)?;
+    let c = read_m31_payload(buf, off + 8)?;
+    let d = read_m31_payload(buf, off + 12)?;
+    Ok(QM31(CM31(a, b), CM31(c, d)))
+}
+
+#[inline]
+fn write_qm31(buf: &mut [u8], off: usize, v: SecureField) -> Result<(), VerifierError> {
+    let limbs = v.to_m31_array();
+    write_u32(buf, off, limbs[0].0)?;
+    write_u32(buf, off + 4, limbs[1].0)?;
+    write_u32(buf, off + 8, limbs[2].0)?;
+    write_u32(buf, off + 12, limbs[3].0)?;
+    Ok(())
+}
+
+fn read_oods_point(buf: &[u8]) -> Result<CirclePoint<SecureField>, VerifierError> {
+    Ok(CirclePoint {
+        x: read_qm31(buf, OFF_OODS_POINT)?,
+        y: read_qm31(buf, OFF_OODS_POINT + 16)?,
+    })
+}
+
+fn write_oods_point(buf: &mut [u8], pt: CirclePoint<SecureField>) -> Result<(), VerifierError> {
+    write_qm31(buf, OFF_OODS_POINT, pt.x)?;
+    write_qm31(buf, OFF_OODS_POINT + 16, pt.y)
+}
+
+fn read_trace_positions(
+    payload: &[u8],
+    layout: &PayloadLayout,
+) -> Result<Vec<usize>, VerifierError> {
+    let q = usize::from(read_u16(payload, OFF_Q)?);
+    if q == 0 || q > layout.max_queries {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let mut positions = Vec::with_capacity(q);
+    for i in 0..q {
+        positions.push(read_u32(payload, layout.off_trace_positions + i * 4)? as usize);
+    }
+    Ok(positions)
+}
+
+fn read_cur_layer_state(
+    payload: &[u8],
+    layout: &PayloadLayout,
+) -> Result<(Queries, Vec<SecureField>), VerifierError> {
+    let len = usize::from(read_u16(payload, OFF_CUR_LAYER_LEN)?);
+    let log_domain_size = u32::from(read_u8(payload, OFF_CUR_LAYER_LOG_SIZE)?);
+    if len == 0 || len > layout.max_queries {
+        return Err(VerifierError::CarriedLengthMismatch {
+            expected: layout.max_queries,
+            actual: len,
+        });
+    }
+    let mut positions = Vec::with_capacity(len);
+    let mut evals = Vec::with_capacity(len);
+    for i in 0..len {
+        positions.push(read_u32(payload, layout.off_layer_positions + i * 4)? as usize);
+        evals.push(read_qm31(payload, layout.off_layer_evals + i * 16)?);
+    }
+    Ok((
+        Queries {
+            positions,
+            log_domain_size,
+        },
+        evals,
+    ))
+}
+
+fn write_cur_layer_state(
+    payload: &mut [u8],
+    layout: &PayloadLayout,
+    queries: &Queries,
+    evals: &[SecureField],
+) -> Result<(), VerifierError> {
+    if queries.positions.len() != evals.len()
+        || queries.positions.is_empty()
+        || queries.positions.len() > layout.max_queries
+    {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let log_u8 = u8::try_from(queries.log_domain_size).map_err(|_| VerifierError::SplitStateCorrupt)?;
+    write_u16(payload, OFF_CUR_LAYER_LEN, queries.positions.len() as u16)?;
+    write_u8(payload, OFF_CUR_LAYER_LOG_SIZE, log_u8)?;
+    for (i, (&pos, &ev)) in queries.positions.iter().zip(evals.iter()).enumerate() {
+        let pos_u32 = u32::try_from(pos).map_err(|_| VerifierError::SplitStateCorrupt)?;
+        write_u32(payload, layout.off_layer_positions + i * 4, pos_u32)?;
+        write_qm31(payload, layout.off_layer_evals + i * 16, ev)?;
+    }
+    Ok(())
+}
+
+// --- Zero-copy bincode fixint slice readers over validated proof bytes ---
+
+#[inline]
+fn decode_eof() -> VerifierError {
+    VerifierError::Decode(bincode::ErrorKind::SizeLimit.into())
+}
+
+struct ProofCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ProofCursor<'a> {
+    #[inline]
+    fn at(bytes: &'a [u8], pos: usize) -> Result<Self, VerifierError> {
+        if pos > bytes.len() {
+            return Err(decode_eof());
+        }
+        Ok(Self { bytes, pos })
+    }
+
+    #[inline]
+    fn read_u32(&mut self) -> Result<u32, VerifierError> {
+        let end = self
+            .pos
+            .checked_add(4)
+            .filter(|&e| e <= self.bytes.len())
+            .ok_or_else(decode_eof)?;
+        let v = u32::from_le_bytes(self.bytes[self.pos..end].try_into().unwrap());
+        self.pos = end;
+        Ok(v)
+    }
+
+    #[inline]
+    fn read_u64(&mut self) -> Result<u64, VerifierError> {
+        let end = self
+            .pos
+            .checked_add(8)
+            .filter(|&e| e <= self.bytes.len())
+            .ok_or_else(decode_eof)?;
+        let v = u64::from_le_bytes(self.bytes[self.pos..end].try_into().unwrap());
+        self.pos = end;
+        Ok(v)
+    }
+
+    #[inline]
+    fn read_usize(&mut self) -> Result<usize, VerifierError> {
+        usize::try_from(self.read_u64()?).map_err(|_| decode_eof())
+    }
+
+    #[inline]
+    fn read_hash(&mut self) -> Result<Keccak256Hash, VerifierError> {
+        let end = self
+            .pos
+            .checked_add(KECCAK_HASH_BYTES)
+            .filter(|&e| e <= self.bytes.len())
+            .ok_or_else(decode_eof)?;
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&self.bytes[self.pos..end]);
+        self.pos = end;
+        Ok(Keccak256Hash(h))
+    }
+
+    #[inline]
+    fn read_m31(&mut self) -> Result<BaseField, VerifierError> {
+        let w = self.read_u32()?;
+        if w >= P {
+            return Err(VerifierError::NonCanonicalFieldElement);
+        }
+        Ok(M31::from_u32_unchecked(w))
+    }
+
+    #[inline]
+    fn read_qm31(&mut self) -> Result<SecureField, VerifierError> {
+        let a = self.read_m31()?;
+        let b = self.read_m31()?;
+        let c = self.read_m31()?;
+        let d = self.read_m31()?;
+        Ok(QM31(CM31(a, b), CM31(c, d)))
+    }
+
+    #[inline]
+    fn skip(&mut self, n: usize) -> Result<(), VerifierError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&e| e <= self.bytes.len())
+            .ok_or_else(decode_eof)?;
+        self.pos = end;
+        Ok(())
+    }
+}
+
+fn read_commitments(
+    proof_bytes: &[u8],
+    off: usize,
+    n_trees: usize,
+) -> Result<Vec<Keccak256Hash>, VerifierError> {
+    let mut cur = ProofCursor::at(proof_bytes, off)?;
+    let n = cur.read_usize()?;
+    if n != n_trees {
+        return Err(VerifierError::CommitmentCountMismatch {
+            expected: n_trees,
+            actual: n,
+        });
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(cur.read_hash()?);
+    }
+    Ok(out)
+}
+
+fn read_sampled_values(
+    proof_bytes: &[u8],
+    off: usize,
+    shape: &ProofShape,
+) -> Result<TreeVec<Vec<Vec<SecureField>>>, VerifierError> {
+    let mut cur = ProofCursor::at(proof_bytes, off)?;
+    let n_trees = cur.read_usize()?;
+    if n_trees != shape.n_trees {
+        return Err(VerifierError::SampledValuesShapeMismatch);
+    }
+    let mut trees = Vec::with_capacity(n_trees);
+    for expected_cols in &shape.sampled_values_lens {
+        let n_cols = cur.read_usize()?;
+        if n_cols != expected_cols.len() {
+            return Err(VerifierError::SampledValuesShapeMismatch);
+        }
+        let mut cols = Vec::with_capacity(n_cols);
+        for &expected_pts in expected_cols {
+            let n_pts = cur.read_usize()?;
+            if n_pts != expected_pts {
+                return Err(VerifierError::SampledValuesShapeMismatch);
+            }
+            let mut pts = Vec::with_capacity(n_pts);
+            for _ in 0..n_pts {
+                pts.push(cur.read_qm31()?);
+            }
+            cols.push(pts);
+        }
+        trees.push(cols);
+    }
+    Ok(TreeVec(trees))
+}
+
+fn read_single_decommitment<H: Hasher<Hash = Keccak256Hash> + MerkleHasherLifted>(
+    proof_bytes: &[u8],
+    off: usize,
+    max_hashes: usize,
+) -> Result<MerkleDecommitmentLifted<H>, VerifierError> {
+    let mut cur = ProofCursor::at(proof_bytes, off)?;
+    let n_hashes = cur.read_usize()?;
+    if n_hashes > max_hashes {
+        return Err(VerifierError::QueryDependentLengthExceeded);
+    }
+    let mut hash_witness = Vec::with_capacity(n_hashes);
+    for _ in 0..n_hashes {
+        hash_witness.push(cur.read_hash()?);
+    }
+    Ok(MerkleDecommitmentLifted { hash_witness })
+}
+
+fn read_single_tree_queried_values(
+    proof_bytes: &[u8],
+    off: usize,
+    expected_cols: usize,
+    expected_q: usize,
+) -> Result<Vec<Vec<BaseField>>, VerifierError> {
+    let mut cur = ProofCursor::at(proof_bytes, off)?;
+    let n_cols = cur.read_usize()?;
+    if n_cols != expected_cols {
+        return Err(VerifierError::QueriedValuesShapeMismatch);
+    }
+    let mut cols = Vec::with_capacity(n_cols);
+    for _ in 0..n_cols {
+        let n_vals = cur.read_usize()?;
+        if n_vals != expected_q {
+            return Err(VerifierError::QueriedValuesCountMismatch {
+                expected: expected_q,
+                actual: n_vals,
+            });
+        }
+        let mut vals = Vec::with_capacity(n_vals);
+        for _ in 0..n_vals {
+            vals.push(cur.read_m31()?);
+        }
+        cols.push(vals);
+    }
+    Ok(cols)
+}
+
+fn read_queried_values_row_slice(
+    proof_bytes: &[u8],
+    off_trees: [usize; 3],
+    shape: &ProofShape,
+    start_row: usize,
+    n_rows: usize,
+    expected_q: usize,
+) -> Result<TreeVec<Vec<Vec<BaseField>>>, VerifierError> {
+    let end_row = start_row.checked_add(n_rows).ok_or_else(decode_eof)?;
+    if end_row > expected_q {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let mut trees = Vec::with_capacity(shape.n_trees);
+    for (tree_idx, &expected_cols) in shape.queried_column_counts.iter().enumerate() {
+        let mut cur = ProofCursor::at(proof_bytes, off_trees[tree_idx])?;
+        let n_cols = cur.read_usize()?;
+        if n_cols != expected_cols {
+            return Err(VerifierError::QueriedValuesShapeMismatch);
+        }
+        let mut cols = Vec::with_capacity(n_cols);
+        for _ in 0..n_cols {
+            let total_rows = cur.read_usize()?;
+            if total_rows != expected_q {
+                return Err(VerifierError::QueriedValuesCountMismatch {
+                    expected: expected_q,
+                    actual: total_rows,
+                });
+            }
+            let col_start = cur.pos;
+            let slice_start = col_start
+                .checked_add(start_row.checked_mul(4).ok_or_else(decode_eof)?)
+                .ok_or_else(decode_eof)?;
+            let col_end = col_start
+                .checked_add(total_rows.checked_mul(4).ok_or_else(decode_eof)?)
+                .filter(|&e| e <= proof_bytes.len())
+                .ok_or_else(decode_eof)?;
+            cur.pos = slice_start;
+            let mut vals = Vec::with_capacity(n_rows);
+            for _ in 0..n_rows {
+                vals.push(cur.read_m31()?);
+            }
+            cur.pos = col_end;
+            cols.push(vals);
+        }
+        trees.push(cols);
+    }
+    Ok(TreeVec(trees))
+}
+
+fn read_fri_layer_witness_only(
+    proof_bytes: &[u8],
+    off: usize,
+    max_fri_witness: usize,
+) -> Result<Vec<SecureField>, VerifierError> {
+    let mut cur = ProofCursor::at(proof_bytes, off)?;
+    let fw_len = cur.read_usize()?;
+    if fw_len > max_fri_witness {
+        return Err(VerifierError::QueryDependentLengthExceeded);
+    }
+    let mut fri_witness = Vec::with_capacity(fw_len);
+    for _ in 0..fw_len {
+        fri_witness.push(cur.read_qm31()?);
+    }
+    Ok(fri_witness)
+}
+
+fn read_fri_layer_full<H: Hasher<Hash = Keccak256Hash> + MerkleHasherLifted>(
+    proof_bytes: &[u8],
+    off: usize,
+    max_fri_witness: usize,
+    max_hashes: usize,
+) -> Result<FriLayerProof<H>, VerifierError> {
+    let mut cur = ProofCursor::at(proof_bytes, off)?;
+    let fw_len = cur.read_usize()?;
+    if fw_len > max_fri_witness {
+        return Err(VerifierError::QueryDependentLengthExceeded);
+    }
+    let mut fri_witness = Vec::with_capacity(fw_len);
+    for _ in 0..fw_len {
+        fri_witness.push(cur.read_qm31()?);
+    }
+    let hw_len = cur.read_usize()?;
+    if hw_len > max_hashes {
+        return Err(VerifierError::QueryDependentLengthExceeded);
+    }
+    let mut hash_witness = Vec::with_capacity(hw_len);
+    for _ in 0..hw_len {
+        hash_witness.push(cur.read_hash()?);
+    }
+    let commitment = cur.read_hash()?;
+    Ok(FriLayerProof {
+        fri_witness,
+        decommitment: MerkleDecommitmentLifted { hash_witness },
+        commitment,
+    })
+}
+
+fn read_fri_layer_commitment_only<H: Hasher<Hash = Keccak256Hash> + MerkleHasherLifted>(
+    proof_bytes: &[u8],
+    off: usize,
+) -> Result<FriLayerProof<H>, VerifierError> {
+    let mut cur = ProofCursor::at(proof_bytes, off)?;
+    let fw_len = cur.read_usize()?;
+    cur.skip(fw_len.checked_mul(16).ok_or_else(decode_eof)?)?;
+    let hw_len = cur.read_usize()?;
+    cur.skip(hw_len.checked_mul(KECCAK_HASH_BYTES).ok_or_else(decode_eof)?)?;
+    let commitment = cur.read_hash()?;
+    Ok(FriLayerProof {
+        fri_witness: Vec::new(),
+        decommitment: MerkleDecommitmentLifted {
+            hash_witness: Vec::new(),
+        },
+        commitment,
+    })
+}
+
+fn read_last_layer_poly(
+    proof_bytes: &[u8],
+    off_poly: usize,
+    off_pow: usize,
+    shape: &ProofShape,
+) -> Result<LinePoly, VerifierError> {
+    let slice = proof_bytes.get(off_poly..off_pow).ok_or_else(decode_eof)?;
+    let expected_len = 8 + shape.last_layer_len * 16 + 4;
+    if slice.len() != expected_len {
+        return Err(VerifierError::LastLayerPolyShapeMismatch);
+    }
+    let poly: LinePoly = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .deserialize(slice)?;
+    Ok(poly)
+}
+
+#[derive(Clone, Copy)]
+enum FriPopulate {
+    None,
+    FirstLayer,
+    InnerRange(usize, usize),
+}
+
+fn read_skeleton_fri_proof<H: Hasher<Hash = Keccak256Hash> + MerkleHasherLifted>(
+    proof_bytes: &[u8],
+    payload: &[u8],
+    shape: &ProofShape,
+    layout: &PayloadLayout,
+    populate: FriPopulate,
+) -> Result<FriProof<H>, VerifierError> {
+    let cfg = shape.pcs_config;
+    let n_q = cfg.fri_params.n_queries;
+    let trace_h = cfg.trace_lifting_log_size as usize;
+    let fold_step = cfg.fri_params.fold_step as usize;
+    let group_size = 1usize << fold_step;
+    let max_fw = n_q.saturating_mul(group_size - 1);
+
+    let off_first = read_u32(payload, OFF_PROOF_FRI_FIRST_LAYER)? as usize;
+    let first_layer = match populate {
+        FriPopulate::FirstLayer => {
+            let max_hw = n_q.saturating_mul(group_size).saturating_mul(trace_h);
+            read_fri_layer_full(proof_bytes, off_first, max_fw, max_hw)?
+        }
+        _ => read_fri_layer_commitment_only(proof_bytes, off_first)?,
+    };
+
+    let n_inner = layout.n_fri_inner_layers;
+    let mut inner_layers = Vec::with_capacity(n_inner);
+    for k in 0..n_inner {
+        let off_k = read_u32(payload, layout.off_fri_inner_layers + k * 4)? as usize;
+        let load_full = matches!(populate, FriPopulate::InnerRange(a, b) if k >= a && k < b);
+        if load_full {
+            let layer_h = trace_h.saturating_sub((k + 1).saturating_mul(fold_step));
+            let max_hw = n_q.saturating_mul(group_size).saturating_mul(layer_h);
+            inner_layers.push(read_fri_layer_full(proof_bytes, off_k, max_fw, max_hw)?);
+        } else {
+            inner_layers.push(read_fri_layer_commitment_only(proof_bytes, off_k)?);
+        }
+    }
+
+    let off_last = read_u32(payload, OFF_PROOF_FRI_LAST_POLY)? as usize;
+    let off_pow = read_u32(payload, OFF_PROOF_FRI_POW)? as usize;
+    let last_layer_poly = read_last_layer_poly(proof_bytes, off_last, off_pow, shape)?;
+    let mut pow_cur = ProofCursor::at(proof_bytes, off_pow)?;
+    let proof_of_work = pow_cur.read_u64()?;
+
+    Ok(FriProof {
+        first_layer,
+        inner_layers,
+        last_layer_poly,
+        proof_of_work,
+    })
+}
+
+fn replay_fri_commit<MC>(
+    proof_bytes: &[u8],
+    payload: &[u8],
+    shape: &ProofShape,
+    layout: &PayloadLayout,
+    populate: FriPopulate,
+) -> Result<FriVerifier<MC>, VerifierError>
+where
+    MC: MerkleChannel,
+    MC::C: Default + DigestChannel,
+    MC::H: Hasher<Hash = Keccak256Hash>,
+{
+    let cfg = shape.pcs_config;
+    let bound = CirclePolyDegreeBound::new(
+        cfg.trace_lifting_log_size - cfg.fri_params.log_blowup_factor,
+    );
+    let fri_proof = read_skeleton_fri_proof::<MC::H>(proof_bytes, payload, shape, layout, populate)?;
+    let mut channel = MC::C::default();
+    channel.set_digest(read_hash(payload, OFF_FRI_COMMIT_DIGEST)?);
+    let verifier = FriVerifier::<MC>::commit(&mut channel, cfg.fri_params, fri_proof, bound)
+        .map_err(VerificationError::from)?;
+    Ok(verifier)
+}
+
+/// Deterministic reconstruction of `column_log_sizes` (with blowup applied) for all 3 trees.
+fn lifted_column_log_sizes<S: Statement>(
+    statement: &S,
+    shape: &ProofShape,
+) -> TreeVec<Vec<u32>> {
+    let cfg = shape.pcs_config;
+    let blowup = cfg.fri_params.log_blowup_factor;
+    let lifting_log_size = cfg.trace_lifting_log_size;
+    let sizes = <S as StatementInternal>::trace_log_degree_bounds(statement);
+    let mut trees: Vec<Vec<u32>> = sizes
+        .0
+        .into_iter()
+        .map(|col_sizes| col_sizes.into_iter().map(|s| s + blowup).collect())
+        .collect();
+    trees.push(vec![lifting_log_size; 2 * SECURE_EXTENSION_DEGREE]);
+    TreeVec(trees)
+}
+
+/// Build `ColumnSampleBatch` deterministically from `statement.sample_points(...)`.
+/// When `sampled_values` is `None`, placeholder zero values are used (suitable for
+/// `accumulate_row_quotients`, which reads only `.point` and `.column_index`).
+fn build_sample_batches<S: Statement>(
+    statement: &S,
+    shape: &ProofShape,
+    oods_point: CirclePoint<SecureField>,
+    sampled_values: Option<&TreeVec<Vec<Vec<SecureField>>>>,
+    quotient_coeff: SecureField,
+) -> Vec<ColumnSampleBatch> {
+    let cfg = shape.pcs_config;
+    let lifting_log_size = cfg.trace_lifting_log_size;
+    let max_log_degree_bound = lifting_log_size - cfg.fri_params.log_blowup_factor;
+    let sample_points =
+        <S as StatementInternal>::sample_points(statement, oods_point, max_log_degree_bound);
+
+    let samples: TreeVec<Vec<Vec<PointSample>>> = match sampled_values {
+        Some(sv) => TreeVec(
+            zip(sample_points.0, sv.0.iter())
+                .map(|(t_pts, t_vals)| {
+                    zip(t_pts, t_vals.iter())
+                        .map(|(c_pts, c_vals)| {
+                            zip(c_pts, c_vals.iter())
+                                .map(|(point, &value)| PointSample { point, value })
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect(),
+        ),
+        None => TreeVec(
+            sample_points
+                .0
+                .into_iter()
+                .map(|t_pts| {
+                    t_pts
+                        .into_iter()
+                        .map(|c_pts| {
+                            c_pts
+                                .into_iter()
+                                .map(|point| PointSample {
+                                    point,
+                                    value: SecureField::zero(),
+                                })
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect(),
+        ),
+    };
+
+    let column_log_sizes = lifted_column_log_sizes(statement, shape);
+    let samples_with_randomness = build_samples_with_randomness_and_periodicity(
+        &samples,
+        column_log_sizes.0.into_iter().map(|x| x.into_iter()).collect(),
+        lifting_log_size,
+        quotient_coeff,
+    );
+    ColumnSampleBatch::new_vec(
+        &samples_with_randomness
+            .iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Fold `trace_query_positions` through `first_layer` and the first `n_inner_done`
+/// inner layers using the exact fold steps from `fri_verifier`.
+fn expected_queries_after_layers<MC: MerkleChannel>(
+    trace_positions: Vec<usize>,
+    trace_lifting_log_size: u32,
+    fri_verifier: &FriVerifier<MC>,
+    n_inner_done: usize,
+) -> Queries {
+    let mut q = Queries {
+        positions: trace_positions,
+        log_domain_size: trace_lifting_log_size,
+    };
+    q = q.fold(fri_verifier.params.fold_step);
+    for layer in fri_verifier.inner_layers.iter().take(n_inner_done) {
+        q = q.fold(layer.fold_step);
+    }
+    q
+}
+
+// --- Core step dispatcher ---
+
 fn step_inner<MC, S>(
     plan: &Plan<S>,
     index: u16,
-    _proof_bytes: &[u8],
+    proof_bytes: &[u8],
     payload: &mut [u8],
 ) -> Result<Option<Verdict>, VerifierError>
 where
     MC: MerkleChannel,
-    MC::C: Default,
+    MC::C: Default + DigestChannel,
     MC::H: Hasher<Hash = Keccak256Hash>,
     S: Statement,
 {
@@ -367,12 +1130,1570 @@ where
             actual: payload.len(),
         });
     }
-    let Some(_kind) = plan.step_kind(index) else {
+    let Some(kind) = plan.step_kind(index) else {
         return Err(VerifierError::InvalidStepIndex {
             index,
             n_steps: plan.n_steps(),
         });
     };
-    // Implementation follows in the next commit after interface review.
-    Err(VerifierError::SplitStateCorrupt)
+
+    let layout = &plan.layout;
+    let shape = &plan.shape;
+
+    match kind {
+        StepKind::WalkAndTranscript => {
+            exec_walk_and_transcript::<MC, S>(plan, proof_bytes, payload)?;
+            Ok(None)
+        }
+        StepKind::OodsCheck => {
+            exec_oods_check::<MC, S>(plan, proof_bytes, payload)?;
+            Ok(None)
+        }
+        StepKind::MerkleTree1 => {
+            exec_merkle_tree::<MC, S>(plan, proof_bytes, payload, 1)?;
+            Ok(None)
+        }
+        StepKind::MerkleTrees0And2 => {
+            exec_merkle_tree::<MC, S>(plan, proof_bytes, payload, 0)?;
+            exec_merkle_tree::<MC, S>(plan, proof_bytes, payload, 2)?;
+            Ok(None)
+        }
+        StepKind::AnswersSetup => {
+            exec_answers_setup(plan, proof_bytes, payload)?;
+            Ok(None)
+        }
+        StepKind::AnswersBatch {
+            start_row,
+            max_rows,
+        } => {
+            exec_answers_batch(plan, proof_bytes, payload, start_row, max_rows)?;
+            Ok(None)
+        }
+        StepKind::FriFirstVerify => {
+            exec_fri_first_verify::<MC>(shape, layout, proof_bytes, payload)?;
+            Ok(None)
+        }
+        StepKind::FriFirstFold => {
+            exec_fri_first_fold::<MC>(shape, layout, proof_bytes, payload)?;
+            Ok(None)
+        }
+        StepKind::FriFirstVerifyAndFold => {
+            exec_fri_first_verify_and_fold::<MC>(shape, layout, proof_bytes, payload)?;
+            Ok(None)
+        }
+        StepKind::FriInnerVerify { layer_idx } => {
+            exec_fri_inner_verify::<MC>(shape, layout, proof_bytes, payload, usize::from(layer_idx))?;
+            Ok(None)
+        }
+        StepKind::FriInnerFold { layer_idx } => {
+            exec_fri_inner_fold::<MC>(shape, layout, proof_bytes, payload, usize::from(layer_idx))?;
+            Ok(None)
+        }
+        StepKind::FriInnerCombined {
+            start_layer,
+            end_layer,
+        } => {
+            exec_fri_inner_combined::<MC>(
+                shape,
+                layout,
+                proof_bytes,
+                payload,
+                usize::from(start_layer),
+                usize::from(end_layer),
+            )?;
+            Ok(None)
+        }
+        StepKind::FriTailAndLast {
+            start_layer,
+            end_layer,
+        } => {
+            if usize::from(index) + 1 != plan.steps.len() {
+                return Err(VerifierError::SplitStateCorrupt);
+            }
+            exec_fri_tail_and_last::<MC>(
+                shape,
+                layout,
+                proof_bytes,
+                payload,
+                usize::from(start_layer),
+                usize::from(end_layer),
+            )?;
+            Ok(Some(Verdict::new(
+                proof_hash(proof_bytes),
+                plan.statement_id(),
+                plan.config_id(),
+            )))
+        }
+    }
+}
+
+fn exec_walk_and_transcript<MC, S>(
+    plan: &Plan<S>,
+    proof_bytes: &[u8],
+    payload: &mut [u8],
+) -> Result<(), VerifierError>
+where
+    MC: MerkleChannel,
+    MC::C: Default + DigestChannel,
+    MC::H: Hasher<Hash = Keccak256Hash>,
+    S: Statement,
+{
+    let shape = &plan.shape;
+    let layout = &plan.layout;
+
+    // Zero payload so Step 0 is a pure function of `proof_bytes`.
+    payload.fill(0);
+
+    // 1. Run the single shared zero-allocation structural + canonical-M31 walk
+    //    (without the one-tx full-decode allocation budget, per D7).
+    let detailed = validate_proof_bytes_inner(proof_bytes, shape, KECCAK_HASH_BYTES, false)?;
+    if detailed.n_fri_inner_layers != layout.n_fri_inner_layers {
+        return Err(VerifierError::FriInnerLayerCountMismatch {
+            expected: layout.n_fri_inner_layers,
+            actual: detailed.n_fri_inner_layers,
+        });
+    }
+
+    // 2. Write offset table into `payload`.
+    let to_u32 = |v: usize| u32::try_from(v).map_err(|_| decode_eof());
+    write_u32(payload, OFF_PROOF_COMMITMENTS, to_u32(detailed.regions.commitments)?)?;
+    write_u32(payload, OFF_PROOF_OODS_POW, to_u32(detailed.regions.oods_proof_of_work)?)?;
+    write_u32(payload, OFF_PROOF_SAMPLED_VALUES, to_u32(detailed.regions.sampled_values)?)?;
+    for t in 0..shape.n_trees {
+        write_u32(payload, OFF_PROOF_DECOMMITMENTS + t * 4, detailed.decommitments[t])?;
+        write_u32(payload, OFF_PROOF_QUERIED_VALUES + t * 4, detailed.queried_values[t])?;
+    }
+    write_u32(payload, OFF_PROOF_FRI_FIRST_LAYER, to_u32(detailed.regions.fri_first_layer)?)?;
+    write_u32(payload, OFF_PROOF_FRI_LAST_POLY, to_u32(detailed.regions.fri_last_layer_poly)?)?;
+    write_u32(payload, OFF_PROOF_FRI_POW, to_u32(detailed.regions.fri_proof_of_work)?)?;
+    for k in 0..layout.n_fri_inner_layers {
+        write_u32(
+            payload,
+            layout.off_fri_inner_layers + k * 4,
+            detailed.fri_inner_layers[k],
+        )?;
+    }
+
+    // 3. Transcript phase (P1, P2, P3, P5, P6) reading only commitments, PoW nonces,
+    //    sampled values, FRI commitments, and last_layer_poly.
+    let cfg = shape.pcs_config;
+    let statement_id = plan.statement_id();
+    let commitments = read_commitments(proof_bytes, detailed.regions.commitments, shape.n_trees)?;
+    let mut pow_cur = ProofCursor::at(proof_bytes, detailed.regions.oods_proof_of_work)?;
+    let oods_pow = pow_cur.read_u64()?;
+    let sampled_values = read_sampled_values(proof_bytes, detailed.regions.sampled_values, shape)?;
+    let skeleton_fri =
+        read_skeleton_fri_proof::<MC::H>(proof_bytes, payload, shape, layout, FriPopulate::None)?;
+
+    let sizes = <S as StatementInternal>::trace_log_degree_bounds(&plan.statement);
+    let mut channel = MC::C::default();
+    bind_transcript(&mut channel, statement_id, cfg);
+
+    let mut commitment_scheme = CommitmentSchemeVerifier::<MC>::new(cfg);
+    for (commitment, col_sizes) in commitments[..sizes.len()].iter().zip(sizes.0.iter()) {
+        commitment_scheme.commit(*commitment, col_sizes, &mut channel);
+    }
+
+    let max_log_degree_bound = cfg.trace_lifting_log_size - cfg.fri_params.log_blowup_factor;
+    let random_coeff = channel.draw_secure_felt();
+
+    commitment_scheme.commit(
+        *commitments.last().ok_or(VerifierError::SplitStateCorrupt)?,
+        &[max_log_degree_bound; 2 * SECURE_EXTENSION_DEGREE],
+        &mut channel,
+    );
+
+    if !channel.verify_pow_nonce(OODS_POW_BITS, oods_pow) {
+        return Err(VerificationError::OodsProofOfWork.into());
+    }
+    channel.mix_u64(oods_pow);
+    let oods_point = CirclePoint::<SecureField>::get_random_point(&mut channel);
+
+    channel.mix_felts(&sampled_values.flatten_cols());
+    let quotient_coeff = channel.draw_secure_felt();
+    let fri_commit_digest = channel.get_digest();
+
+    let bound = CirclePolyDegreeBound::new(max_log_degree_bound);
+    let mut fri_verifier =
+        FriVerifier::<MC>::commit(&mut channel, cfg.fri_params, skeleton_fri, bound)
+            .map_err(VerificationError::from)?;
+    fri_verifier
+        .verify_proof_of_work(&mut channel)
+        .map_err(VerificationError::from)?;
+    let query_positions = fri_verifier.sample_query_positions(&mut channel);
+    let expected_q = query_positions.len();
+    if expected_q == 0 || expected_q > layout.max_queries {
+        return Err(VerifierError::QueryDependentLengthExceeded);
+    }
+
+    // 4. Exact queried-value column length check on every tree without decoding values.
+    for (tree_idx, &expected_cols) in shape.queried_column_counts.iter().enumerate() {
+        let mut qcur = ProofCursor::at(proof_bytes, detailed.queried_values[tree_idx] as usize)?;
+        let n_cols = qcur.read_usize()?;
+        if tree_idx == 0 && shape.preprocessed_empty {
+            if n_cols != 0 {
+                return Err(VerifierError::PreprocessedNotEmpty);
+            }
+            continue;
+        }
+        if n_cols != expected_cols {
+            return Err(VerifierError::QueriedValuesShapeMismatch);
+        }
+        let expected_len = if tree_idx == 0 {
+            prepare_preprocessed_query_positions(
+                &query_positions,
+                cfg.trace_lifting_log_size,
+                cfg.preprocessed_lifting_log_size,
+            )
+            .len()
+        } else {
+            expected_q
+        };
+        for _ in 0..n_cols {
+            let n_vals = qcur.read_usize()?;
+            if n_vals != expected_len {
+                return Err(VerifierError::QueriedValuesCountMismatch {
+                    expected: expected_len,
+                    actual: n_vals,
+                });
+            }
+            qcur.skip(n_vals.checked_mul(4).ok_or_else(decode_eof)?)?;
+        }
+    }
+
+    // 5. Write carried transcript outputs into `payload`.
+    write_u16(payload, OFF_Q, expected_q as u16)?;
+    write_u16(payload, OFF_ANSWERS_CURSOR, 0)?;
+    write_u16(payload, OFF_CUR_LAYER_LEN, 0)?;
+    write_u8(payload, OFF_CUR_LAYER_LOG_SIZE, 0)?;
+    write_u8(payload, OFF_FRI_VERIFIED_LAYER, 0)?;
+    write_qm31(payload, OFF_RANDOM_COEFF, random_coeff)?;
+    write_oods_point(payload, oods_point)?;
+    write_qm31(payload, OFF_QUOTIENT_COEFF, quotient_coeff)?;
+    write_hash(payload, OFF_FRI_COMMIT_DIGEST, fri_commit_digest)?;
+    for (i, &pos) in query_positions.iter().enumerate() {
+        write_u32(
+            payload,
+            layout.off_trace_positions + i * 4,
+            u32::try_from(pos).map_err(|_| VerifierError::SplitStateCorrupt)?,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn exec_oods_check<MC, S>(
+    plan: &Plan<S>,
+    proof_bytes: &[u8],
+    payload: &[u8],
+) -> Result<(), VerifierError>
+where
+    MC: MerkleChannel,
+    MC::H: Hasher<Hash = Keccak256Hash>,
+    S: Statement,
+{
+    let shape = &plan.shape;
+    let cfg = shape.pcs_config;
+    let off_sv = read_u32(payload, OFF_PROOF_SAMPLED_VALUES)? as usize;
+    let random_coeff = read_qm31(payload, OFF_RANDOM_COEFF)?;
+    let oods_point = read_oods_point(payload)?;
+
+    let sampled_values = read_sampled_values(proof_bytes, off_sv, shape)?;
+    let component = <S as StatementInternal>::component(&plan.statement);
+    let n_preprocessed_columns = shape
+        .queried_column_counts
+        .get(PREPROCESSED_TRACE_IDX)
+        .copied()
+        .unwrap_or(0);
+    let components = Components {
+        components: vec![&component as &dyn Component],
+        n_preprocessed_columns,
+    };
+    let split_composition_log_degree_bound =
+        components.composition_log_degree_bound() - COMPOSITION_LOG_SPLIT;
+    let lifting_log_size = cfg
+        .trace_lifting_log_size
+        .max(split_composition_log_degree_bound + cfg.fri_params.log_blowup_factor);
+    let max_log_degree_bound = lifting_log_size - cfg.fri_params.log_blowup_factor;
+
+    // Minimal StarkProof holding only `sampled_values` to call upstream's public
+    // `extract_composition_oods_eval` without copying upstream logic.
+    let minimal_proof: StarkProof<MC::H> = StarkProof(CommitmentSchemeProof {
+        config: cfg,
+        commitments: TreeVec(Vec::new()),
+        oods_proof_of_work: 0,
+        sampled_values,
+        decommitments: TreeVec(Vec::new()),
+        queried_values: TreeVec(Vec::new()),
+        fri_proof: FriProof {
+            first_layer: FriLayerProof {
+                fri_witness: Vec::new(),
+                decommitment: MerkleDecommitmentLifted {
+                    hash_witness: Vec::new(),
+                },
+                commitment: Keccak256Hash([0u8; 32]),
+            },
+            inner_layers: Vec::new(),
+            last_layer_poly: LinePoly::new(vec![SecureField::zero()]),
+            proof_of_work: 0,
+        },
+    });
+
+    let composition_oods_eval = minimal_proof
+        .extract_composition_oods_eval(oods_point, max_log_degree_bound)
+        .ok_or_else(|| {
+            VerificationError::InvalidStructure("Unexpected sampled_values structure".to_string())
+        })?;
+
+    if composition_oods_eval
+        != components.eval_composition_polynomial_at_point(
+            oods_point,
+            &minimal_proof.sampled_values,
+            random_coeff,
+            max_log_degree_bound,
+        )
+    {
+        return Err(VerificationError::OodsNotMatching.into());
+    }
+
+    Ok(())
+}
+
+fn exec_merkle_tree<MC, S>(
+    plan: &Plan<S>,
+    proof_bytes: &[u8],
+    payload: &[u8],
+    tree_idx: usize,
+) -> Result<(), VerifierError>
+where
+    MC: MerkleChannel,
+    MC::H: Hasher<Hash = Keccak256Hash>,
+    S: Statement,
+{
+    let shape = &plan.shape;
+    let layout = &plan.layout;
+    let cfg = shape.pcs_config;
+    if tree_idx >= shape.n_trees {
+        return Err(VerifierError::InvalidStatement);
+    }
+
+    let off_comm = read_u32(payload, OFF_PROOF_COMMITMENTS)? as usize;
+    let commitments = read_commitments(proof_bytes, off_comm, shape.n_trees)?;
+    let trace_positions = read_trace_positions(payload, layout)?;
+    let lifting_log_size = cfg.trace_lifting_log_size;
+    let col_sizes_all = lifted_column_log_sizes(&plan.statement, shape);
+
+    let (col_log_sizes, tree_height, positions, max_hashes) = if tree_idx == 0 {
+        let pp_height = cfg.preprocessed_lifting_log_size;
+        let pp_pos =
+            prepare_preprocessed_query_positions(&trace_positions, lifting_log_size, pp_height);
+        let max_h = if shape.preprocessed_empty {
+            0
+        } else {
+            cfg.fri_params.n_queries.saturating_mul(pp_height as usize)
+        };
+        (col_sizes_all.0[0].clone(), pp_height, pp_pos, max_h)
+    } else {
+        let max_h = cfg
+            .fri_params
+            .n_queries
+            .saturating_mul(lifting_log_size as usize);
+        (
+            col_sizes_all.0[tree_idx].clone(),
+            lifting_log_size,
+            trace_positions,
+            max_h,
+        )
+    };
+
+    let off_qv = read_u32(payload, OFF_PROOF_QUERIED_VALUES + tree_idx * 4)? as usize;
+    let off_dc = read_u32(payload, OFF_PROOF_DECOMMITMENTS + tree_idx * 4)? as usize;
+    let qvals = read_single_tree_queried_values(
+        proof_bytes,
+        off_qv,
+        shape.queried_column_counts[tree_idx],
+        positions.len(),
+    )?;
+    let decomm = read_single_decommitment::<MC::H>(proof_bytes, off_dc, max_hashes)?;
+
+    let merkle_verifier =
+        MerkleVerifierLifted::<MC::H>::new(commitments[tree_idx], col_log_sizes, tree_height);
+    merkle_verifier
+        .verify(&positions, qvals, decomm)
+        .map_err(VerificationError::from)?;
+
+    Ok(())
+}
+
+fn exec_answers_setup<S: Statement>(
+    plan: &Plan<S>,
+    proof_bytes: &[u8],
+    payload: &mut [u8],
+) -> Result<(), VerifierError> {
+    let shape = &plan.shape;
+    let layout = &plan.layout;
+    let off_sv = read_u32(payload, OFF_PROOF_SAMPLED_VALUES)? as usize;
+    let oods_point = read_oods_point(payload)?;
+    let quotient_coeff = read_qm31(payload, OFF_QUOTIENT_COEFF)?;
+
+    let sampled_values = read_sampled_values(proof_bytes, off_sv, shape)?;
+    let sample_batches = build_sample_batches(
+        &plan.statement,
+        shape,
+        oods_point,
+        Some(&sampled_values),
+        quotient_coeff,
+    );
+    let qc = quotient_constants(&sample_batches);
+
+    let mut written = 0usize;
+    for batch_coeffs in &qc.line_coeffs {
+        for &(a, b, c) in batch_coeffs {
+            if written >= layout.n_line_coeffs {
+                return Err(VerifierError::SplitStateCorrupt);
+            }
+            let base = layout.off_line_coeffs + written * 48;
+            write_qm31(payload, base, a)?;
+            write_qm31(payload, base + 16, b)?;
+            write_qm31(payload, base + 32, c)?;
+            written += 1;
+        }
+    }
+    if written != layout.n_line_coeffs {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    write_u16(payload, OFF_ANSWERS_CURSOR, 0)?;
+    Ok(())
+}
+
+fn exec_answers_batch<S: Statement>(
+    plan: &Plan<S>,
+    proof_bytes: &[u8],
+    payload: &mut [u8],
+    start_row: u16,
+    max_rows: u16,
+) -> Result<(), VerifierError> {
+    let shape = &plan.shape;
+    let layout = &plan.layout;
+    let cfg = shape.pcs_config;
+    let lifting_log_size = cfg.trace_lifting_log_size;
+
+    let trace_positions = read_trace_positions(payload, layout)?;
+    let q = trace_positions.len();
+    let cursor = usize::from(read_u16(payload, OFF_ANSWERS_CURSOR)?);
+    let start = usize::from(start_row);
+    let max_r = usize::from(max_rows);
+
+    if start >= q {
+        if cursor != q {
+            return Err(VerifierError::SplitStateCorrupt);
+        }
+        return Ok(());
+    }
+    if cursor != start {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+
+    let end = start.saturating_add(max_r).min(q);
+    let batch_len = end - start;
+
+    let oods_point = read_oods_point(payload)?;
+    let sample_batches =
+        build_sample_batches(&plan.statement, shape, oods_point, None, SecureField::one());
+
+    // Rehydrate stored `QuotientConstants` matching exact batch sizes.
+    let mut line_coeffs = Vec::with_capacity(sample_batches.len());
+    let mut read_idx = 0usize;
+    for batch in &sample_batches {
+        let mut batch_vec = Vec::with_capacity(batch.cols_vals_randpows.len());
+        for _ in 0..batch.cols_vals_randpows.len() {
+            if read_idx >= layout.n_line_coeffs {
+                return Err(VerifierError::SplitStateCorrupt);
+            }
+            let base = layout.off_line_coeffs + read_idx * 48;
+            let a = read_qm31(payload, base)?;
+            let b = read_qm31(payload, base + 16)?;
+            let c = read_qm31(payload, base + 32)?;
+            batch_vec.push((a, b, c));
+            read_idx += 1;
+        }
+        line_coeffs.push(batch_vec);
+    }
+    if read_idx != layout.n_line_coeffs {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let qc = QuotientConstants { line_coeffs };
+
+    let off_qv = [
+        read_u32(payload, OFF_PROOF_QUERIED_VALUES)? as usize,
+        read_u32(payload, OFF_PROOF_QUERIED_VALUES + 4)? as usize,
+        read_u32(payload, OFF_PROOF_QUERIED_VALUES + 8)? as usize,
+    ];
+    let qvals_slice =
+        read_queried_values_row_slice(proof_bytes, off_qv, shape, start, batch_len, q)?;
+    let flat_qvals = qvals_slice.flatten();
+    let lifting_domain = CanonicCoset::new(lifting_log_size).circle_domain();
+
+    let mut row_buf = Vec::with_capacity(flat_qvals.len());
+    for local_idx in 0..batch_len {
+        row_buf.clear();
+        for col in &flat_qvals {
+            row_buf.push(col[local_idx]);
+        }
+        let pos = trace_positions[start + local_idx];
+        let domain_point = lifting_domain.at(bit_reverse_index(pos, lifting_log_size));
+        let answer = accumulate_row_quotients(&sample_batches, &row_buf, &qc, domain_point);
+        write_qm31(payload, layout.off_layer_evals + (start + local_idx) * 16, answer)?;
+    }
+
+    write_u16(payload, OFF_ANSWERS_CURSOR, end as u16)?;
+
+    // Once all `q` answer rows are written, initialize the active FRI layer positions.
+    if end == q {
+        let log_u8 = u8::try_from(lifting_log_size).map_err(|_| VerifierError::SplitStateCorrupt)?;
+        write_u16(payload, OFF_CUR_LAYER_LEN, q as u16)?;
+        write_u8(payload, OFF_CUR_LAYER_LOG_SIZE, log_u8)?;
+        write_u8(payload, OFF_FRI_VERIFIED_LAYER, 0)?;
+        for (i, &pos) in trace_positions.iter().enumerate() {
+            write_u32(
+                payload,
+                layout.off_layer_positions + i * 4,
+                u32::try_from(pos).map_err(|_| VerifierError::SplitStateCorrupt)?,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn require_answers_complete(payload: &[u8], layout: &PayloadLayout) -> Result<(), VerifierError> {
+    let q = usize::from(read_u16(payload, OFF_Q)?);
+    let cursor = usize::from(read_u16(payload, OFF_ANSWERS_CURSOR)?);
+    if q == 0 || q > layout.max_queries || cursor != q {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    Ok(())
+}
+
+fn exec_fri_first_verify<MC>(
+    shape: &ProofShape,
+    layout: &PayloadLayout,
+    proof_bytes: &[u8],
+    payload: &mut [u8],
+) -> Result<(), VerifierError>
+where
+    MC: MerkleChannel,
+    MC::C: Default + DigestChannel,
+    MC::H: Hasher<Hash = Keccak256Hash>,
+{
+    require_answers_complete(payload, layout)?;
+    if read_u8(payload, OFF_FRI_VERIFIED_LAYER)? != 0 {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let fri_verifier =
+        replay_fri_commit::<MC>(proof_bytes, payload, shape, layout, FriPopulate::FirstLayer)?;
+    let (queries, evals) = read_cur_layer_state(payload, layout)?;
+    if queries.log_domain_size != fri_verifier.first_layer.column_commitment_domain.log_size() {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let _sparse = fri_verifier
+        .first_layer
+        .verify(&queries, evals)
+        .map_err(VerificationError::from)?;
+    write_u8(payload, OFF_FRI_VERIFIED_LAYER, 1)?;
+    Ok(())
+}
+
+fn exec_fri_first_fold<MC>(
+    shape: &ProofShape,
+    layout: &PayloadLayout,
+    proof_bytes: &[u8],
+    payload: &mut [u8],
+) -> Result<(), VerifierError>
+where
+    MC: MerkleChannel,
+    MC::C: Default + DigestChannel,
+    MC::H: Hasher<Hash = Keccak256Hash>,
+{
+    require_answers_complete(payload, layout)?;
+    if read_u8(payload, OFF_FRI_VERIFIED_LAYER)? != 1 {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let fri_verifier =
+        replay_fri_commit::<MC>(proof_bytes, payload, shape, layout, FriPopulate::None)?;
+    let (queries, evals) = read_cur_layer_state(payload, layout)?;
+    if queries.log_domain_size != fri_verifier.first_layer.column_commitment_domain.log_size() {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+
+    let fold_step = fri_verifier.first_layer.fold_step;
+    let max_fw = shape
+        .pcs_config
+        .fri_params
+        .n_queries
+        .saturating_mul((1usize << fold_step) - 1);
+    let off_first = read_u32(payload, OFF_PROOF_FRI_FIRST_LAYER)? as usize;
+    let witness_vec = read_fri_layer_witness_only(proof_bytes, off_first, max_fw)?;
+    let mut fri_witness = witness_vec.iter().copied();
+
+    let (_positions, sparse) = compute_decommitment_positions_and_rebuild_evals(
+        &queries,
+        &evals,
+        &mut fri_witness,
+        fold_step,
+    )
+    .map_err(|InsufficientWitnessError| {
+        VerificationError::from(FriVerificationError::FirstLayerEvaluationsInvalid)
+    })?;
+    if fri_witness.next().is_some() {
+        return Err(VerificationError::from(
+            FriVerificationError::FirstLayerEvaluationsInvalid,
+        )
+        .into());
+    }
+
+    let next_queries = queries.fold(fri_verifier.params.fold_step);
+    let next_evals = sparse.fold_circle(
+        fri_verifier.first_layer.folding_alpha,
+        fri_verifier.first_layer.column_commitment_domain,
+        fri_verifier.params.fold_step,
+    );
+    write_cur_layer_state(payload, layout, &next_queries, &next_evals)?;
+    write_u8(payload, OFF_FRI_VERIFIED_LAYER, 0)?;
+    Ok(())
+}
+
+fn exec_fri_first_verify_and_fold<MC>(
+    shape: &ProofShape,
+    layout: &PayloadLayout,
+    proof_bytes: &[u8],
+    payload: &mut [u8],
+) -> Result<(), VerifierError>
+where
+    MC: MerkleChannel,
+    MC::C: Default + DigestChannel,
+    MC::H: Hasher<Hash = Keccak256Hash>,
+{
+    require_answers_complete(payload, layout)?;
+    if read_u8(payload, OFF_FRI_VERIFIED_LAYER)? != 0 {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let fri_verifier =
+        replay_fri_commit::<MC>(proof_bytes, payload, shape, layout, FriPopulate::FirstLayer)?;
+    let (queries, evals) = read_cur_layer_state(payload, layout)?;
+    if queries.log_domain_size != fri_verifier.first_layer.column_commitment_domain.log_size() {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let sparse = fri_verifier
+        .first_layer
+        .verify(&queries, evals)
+        .map_err(VerificationError::from)?;
+    let next_queries = queries.fold(fri_verifier.params.fold_step);
+    let next_evals = sparse.fold_circle(
+        fri_verifier.first_layer.folding_alpha,
+        fri_verifier.first_layer.column_commitment_domain,
+        fri_verifier.params.fold_step,
+    );
+    write_cur_layer_state(payload, layout, &next_queries, &next_evals)?;
+    write_u8(payload, OFF_FRI_VERIFIED_LAYER, 0)?;
+    Ok(())
+}
+
+fn exec_fri_inner_verify<MC>(
+    shape: &ProofShape,
+    layout: &PayloadLayout,
+    proof_bytes: &[u8],
+    payload: &mut [u8],
+    layer_idx: usize,
+) -> Result<(), VerifierError>
+where
+    MC: MerkleChannel,
+    MC::C: Default + DigestChannel,
+    MC::H: Hasher<Hash = Keccak256Hash>,
+{
+    if read_u8(payload, OFF_FRI_VERIFIED_LAYER)? != 0 {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let mut fri_verifier = replay_fri_commit::<MC>(
+        proof_bytes,
+        payload,
+        shape,
+        layout,
+        FriPopulate::InnerRange(layer_idx, layer_idx + 1),
+    )?;
+    if layer_idx >= fri_verifier.inner_layers.len() {
+        return Err(VerifierError::InvalidStatement);
+    }
+    let layer = fri_verifier.inner_layers.swap_remove(layer_idx);
+    let (queries, evals) = read_cur_layer_state(payload, layout)?;
+    if queries.log_domain_size != layer.domain.log_size() {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+
+    let mut fri_witness = layer.proof.fri_witness.iter().copied();
+    let (decommitment_positions, sparse_evaluation) =
+        compute_decommitment_positions_and_rebuild_evals(
+            &queries,
+            &evals,
+            &mut fri_witness,
+            layer.fold_step,
+        )
+        .map_err(|InsufficientWitnessError| {
+            VerificationError::from(FriVerificationError::InnerLayerEvaluationsInvalid {
+                inner_layer: layer.layer_index,
+            })
+        })?;
+
+    if fri_witness.next().is_some() {
+        return Err(VerificationError::from(
+            FriVerificationError::InnerLayerEvaluationsInvalid {
+                inner_layer: layer.layer_index,
+            },
+        )
+        .into());
+    }
+
+    let leaf_log_size = if layer.pack_leaves {
+        LOG_PACKED_LEAF_SIZE
+    } else {
+        0
+    };
+    let (shifted_decommitment_positions, decommitted_values) = build_merkle_verification_inputs(
+        &decommitment_positions,
+        sparse_evaluation.subset_evals.iter().flatten().copied(),
+        leaf_log_size,
+    );
+
+    let log_column_size = layer.domain.log_size() - leaf_log_size;
+    let merkle_verifier = MerkleVerifierLifted::<MC::H>::new(
+        layer.proof.commitment,
+        vec![log_column_size; SECURE_EXTENSION_DEGREE * (1 << leaf_log_size)],
+        log_column_size,
+    );
+    merkle_verifier
+        .verify(
+            &shifted_decommitment_positions,
+            decommitted_values,
+            layer.proof.decommitment,
+        )
+        .map_err(|error| {
+            VerificationError::from(FriVerificationError::InnerLayerCommitmentInvalid {
+                inner_layer: layer.layer_index,
+                error,
+            })
+        })?;
+
+    let tag = u8::try_from(2 + layer_idx).map_err(|_| VerifierError::SplitStateCorrupt)?;
+    write_u8(payload, OFF_FRI_VERIFIED_LAYER, tag)?;
+    Ok(())
+}
+
+fn exec_fri_inner_fold<MC>(
+    shape: &ProofShape,
+    layout: &PayloadLayout,
+    proof_bytes: &[u8],
+    payload: &mut [u8],
+    layer_idx: usize,
+) -> Result<(), VerifierError>
+where
+    MC: MerkleChannel,
+    MC::C: Default + DigestChannel,
+    MC::H: Hasher<Hash = Keccak256Hash>,
+{
+    let expected_tag = u8::try_from(2 + layer_idx).map_err(|_| VerifierError::SplitStateCorrupt)?;
+    if read_u8(payload, OFF_FRI_VERIFIED_LAYER)? != expected_tag {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let fri_verifier =
+        replay_fri_commit::<MC>(proof_bytes, payload, shape, layout, FriPopulate::None)?;
+    let layer = fri_verifier
+        .inner_layers
+        .get(layer_idx)
+        .ok_or(VerifierError::InvalidStatement)?;
+    let (queries, evals) = read_cur_layer_state(payload, layout)?;
+    if queries.log_domain_size != layer.domain.log_size() {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+
+    let max_fw = shape
+        .pcs_config
+        .fri_params
+        .n_queries
+        .saturating_mul((1usize << layer.fold_step) - 1);
+    let off_k = read_u32(payload, layout.off_fri_inner_layers + layer_idx * 4)? as usize;
+    let witness_vec = read_fri_layer_witness_only(proof_bytes, off_k, max_fw)?;
+    let mut fri_witness = witness_vec.iter().copied();
+
+    let (_positions, sparse_evaluation) = compute_decommitment_positions_and_rebuild_evals(
+        &queries,
+        &evals,
+        &mut fri_witness,
+        layer.fold_step,
+    )
+    .map_err(|InsufficientWitnessError| {
+        VerificationError::from(FriVerificationError::InnerLayerEvaluationsInvalid {
+            inner_layer: layer.layer_index,
+        })
+    })?;
+    if fri_witness.next().is_some() {
+        return Err(VerificationError::from(
+            FriVerificationError::InnerLayerEvaluationsInvalid {
+                inner_layer: layer.layer_index,
+            },
+        )
+        .into());
+    }
+
+    let next_queries = queries.fold(layer.fold_step);
+    let next_evals =
+        sparse_evaluation.fold_line(layer.folding_alpha, layer.domain, layer.fold_step);
+    write_cur_layer_state(payload, layout, &next_queries, &next_evals)?;
+    write_u8(payload, OFF_FRI_VERIFIED_LAYER, 0)?;
+    Ok(())
+}
+
+fn exec_fri_inner_combined<MC>(
+    shape: &ProofShape,
+    layout: &PayloadLayout,
+    proof_bytes: &[u8],
+    payload: &mut [u8],
+    start_layer: usize,
+    end_layer: usize,
+) -> Result<(), VerifierError>
+where
+    MC: MerkleChannel,
+    MC::C: Default + DigestChannel,
+    MC::H: Hasher<Hash = Keccak256Hash>,
+{
+    if read_u8(payload, OFF_FRI_VERIFIED_LAYER)? != 0 {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let fri_verifier = replay_fri_commit::<MC>(
+        proof_bytes,
+        payload,
+        shape,
+        layout,
+        FriPopulate::InnerRange(start_layer, end_layer),
+    )?;
+    if end_layer > fri_verifier.inner_layers.len() || start_layer > end_layer {
+        return Err(VerifierError::InvalidStatement);
+    }
+    let (mut cur_queries, mut cur_evals) = read_cur_layer_state(payload, layout)?;
+    for layer in &fri_verifier.inner_layers[start_layer..end_layer] {
+        if cur_queries.log_domain_size != layer.domain.log_size() {
+            return Err(VerifierError::SplitStateCorrupt);
+        }
+        (cur_queries, cur_evals) = layer
+            .verify_and_fold(cur_queries, cur_evals)
+            .map_err(VerificationError::from)?;
+    }
+    write_cur_layer_state(payload, layout, &cur_queries, &cur_evals)?;
+    Ok(())
+}
+
+fn exec_fri_tail_and_last<MC>(
+    shape: &ProofShape,
+    layout: &PayloadLayout,
+    proof_bytes: &[u8],
+    payload: &mut [u8],
+    start_layer: usize,
+    end_layer: usize,
+) -> Result<(), VerifierError>
+where
+    MC: MerkleChannel,
+    MC::C: Default + DigestChannel,
+    MC::H: Hasher<Hash = Keccak256Hash>,
+{
+    require_answers_complete(payload, layout)?;
+    if read_u8(payload, OFF_FRI_VERIFIED_LAYER)? != 0 {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+    let fri_verifier = replay_fri_commit::<MC>(
+        proof_bytes,
+        payload,
+        shape,
+        layout,
+        FriPopulate::InnerRange(start_layer, end_layer),
+    )?;
+    if end_layer != fri_verifier.inner_layers.len() || start_layer > end_layer {
+        return Err(VerifierError::InvalidStatement);
+    }
+
+    let trace_positions = read_trace_positions(payload, layout)?;
+    let trace_lifting_log_size = shape.pcs_config.trace_lifting_log_size;
+    let (mut cur_queries, mut cur_evals) = read_cur_layer_state(payload, layout)?;
+
+    // Check carried query/eval lengths on entry against folded trace queries.
+    let expected_entry = expected_queries_after_layers(
+        trace_positions.clone(),
+        trace_lifting_log_size,
+        &fri_verifier,
+        start_layer,
+    );
+    if cur_queries.positions.len() != expected_entry.positions.len() {
+        return Err(VerifierError::CarriedLengthMismatch {
+            expected: expected_entry.positions.len(),
+            actual: cur_queries.positions.len(),
+        });
+    }
+    if cur_evals.len() != expected_entry.positions.len() {
+        return Err(VerifierError::CarriedLengthMismatch {
+            expected: expected_entry.positions.len(),
+            actual: cur_evals.len(),
+        });
+    }
+    if cur_queries.log_domain_size != expected_entry.log_domain_size
+        || cur_queries.positions != expected_entry.positions
+    {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+
+    for layer in &fri_verifier.inner_layers[start_layer..end_layer] {
+        (cur_queries, cur_evals) = layer
+            .verify_and_fold(cur_queries, cur_evals)
+            .map_err(VerificationError::from)?;
+    }
+
+    // Strict length & position check immediately before upstream `decommit_last_layer`,
+    // whose loop (`core/fri.rs:328`) zips `queries` and `query_evals` without checking lengths.
+    let expected_last = expected_queries_after_layers(
+        trace_positions,
+        trace_lifting_log_size,
+        &fri_verifier,
+        end_layer,
+    );
+    if cur_queries.positions.len() != expected_last.positions.len() {
+        return Err(VerifierError::CarriedLengthMismatch {
+            expected: expected_last.positions.len(),
+            actual: cur_queries.positions.len(),
+        });
+    }
+    if cur_evals.len() != expected_last.positions.len() {
+        return Err(VerifierError::CarriedLengthMismatch {
+            expected: expected_last.positions.len(),
+            actual: cur_evals.len(),
+        });
+    }
+    if cur_queries.log_domain_size != expected_last.log_domain_size
+        || cur_queries.positions != expected_last.positions
+    {
+        return Err(VerifierError::SplitStateCorrupt);
+    }
+
+    fri_verifier
+        .decommit_last_layer(cur_queries, cur_evals)
+        .map_err(VerificationError::from)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::iter::zip;
+
+    use bincode::Options;
+    use stwo::core::air::{Component, Components};
+    use stwo::core::channel::{Channel, Keccak256Channel};
+    use stwo::core::circle::CirclePoint;
+    use stwo::core::fields::qm31::SecureField;
+    use stwo::core::pcs::CommitmentSchemeVerifier;
+    use stwo::core::pcs::quotients::{PointSample, fri_answers};
+    use stwo::core::proof::StarkProof;
+    use stwo::core::vcs_lifted::keccak256_merkle::{Keccak256MerkleChannel, Keccak256MerkleHasher};
+    use stwo::core::verifier::verify as stwo_verify;
+
+    use super::*;
+    use crate::statement::{WIDE_FIB_MAX_LOG_N_ROWS, WIDE_FIB_MIN_LOG_N_ROWS, WideFibonacciStatement};
+    use crate::{verify, verify_syscall, verify_syscall_test_small, verify_test_small};
+
+    fn small_bytes() -> &'static [u8] {
+        include_bytes!("../../../tests/fixtures/wide_fib_small.bincode")
+    }
+
+    fn cairo_log5_bytes() -> &'static [u8] {
+        include_bytes!("../../../tests/fixtures/wide_fib_cairo_log5.bincode")
+    }
+
+    fn cairo_defaults_bytes() -> &'static [u8] {
+        include_bytes!("../../../tests/fixtures/wide_fib_cairo_defaults.bincode")
+    }
+
+    fn cairo_log14_bytes() -> &'static [u8] {
+        include_bytes!("../../../tests/fixtures/wide_fib_cairo_log14.bincode")
+    }
+
+    fn run_all_steps<S: Statement>(
+        p: &Plan<S>,
+        bytes: &[u8],
+        use_syscall: bool,
+    ) -> Result<Verdict, VerifierError> {
+        let mut payload = vec![0u8; p.payload_len()];
+        let mut verdict = None;
+        for idx in 0..p.n_steps() {
+            let out = if use_syscall {
+                step_syscall(p, idx, bytes, &mut payload)?
+            } else {
+                step(p, idx, bytes, &mut payload)?
+            };
+            if idx + 1 < p.n_steps() {
+                assert!(out.is_none(), "non-final step {idx} returned Some(Verdict)");
+            } else {
+                verdict = out;
+            }
+        }
+        Ok(verdict.expect("final step must return Some(Verdict)"))
+    }
+
+    /// Host test 1: Whole split path matches `verify` / `verify_syscall` across all four
+    /// fixtures (small, cairo-log5, cairo-defaults, cairo-log14).
+    #[test]
+    fn split_test_1_whole_path_matches_verify_and_upstream() {
+        // small (test-params)
+        let s4 = WideFibonacciStatement::new(4).unwrap();
+        let p4 = plan_test_small(&s4).unwrap();
+        assert_eq!(p4.n_steps(), 8);
+        let v4_soft = run_all_steps(&p4, small_bytes(), false).unwrap();
+        let v4_sys = run_all_steps(&p4, small_bytes(), true).unwrap();
+        assert_eq!(v4_soft, verify_test_small(small_bytes(), &s4).unwrap());
+        assert_eq!(v4_sys, verify_syscall_test_small(small_bytes(), &s4).unwrap());
+
+        // cairo-log5
+        let s5 = WideFibonacciStatement::new(5).unwrap();
+        let p5 = plan(&s5).unwrap();
+        assert_eq!(p5.n_steps(), 12);
+        let v5_soft = run_all_steps(&p5, cairo_log5_bytes(), false).unwrap();
+        let v5_sys = run_all_steps(&p5, cairo_log5_bytes(), true).unwrap();
+        assert_eq!(v5_soft, verify(cairo_log5_bytes(), &s5).unwrap());
+        assert_eq!(v5_sys, verify_syscall(cairo_log5_bytes(), &s5).unwrap());
+
+        // cairo-defaults (log10)
+        let s10 = WideFibonacciStatement::new(10).unwrap();
+        let p10 = plan(&s10).unwrap();
+        assert_eq!(p10.n_steps(), 21);
+        assert_eq!(p10.payload_len(), 7_052);
+        let v10_soft = run_all_steps(&p10, cairo_defaults_bytes(), false).unwrap();
+        let v10_sys = run_all_steps(&p10, cairo_defaults_bytes(), true).unwrap();
+        assert_eq!(v10_soft, verify(cairo_defaults_bytes(), &s10).unwrap());
+        assert_eq!(v10_sys, verify_syscall(cairo_defaults_bytes(), &s10).unwrap());
+
+        // cairo-log14 (one-tx returns AllocBudgetExceeded; split verifies and agrees with raw upstream)
+        let s14 = WideFibonacciStatement::new(14).unwrap();
+        let p14 = plan(&s14).unwrap();
+        assert_eq!(p14.n_steps(), 29);
+        assert_eq!(p14.payload_len(), 7_068);
+        assert!(matches!(
+            verify(cairo_log14_bytes(), &s14),
+            Err(VerifierError::AllocBudgetExceeded { .. })
+        ));
+        let v14_soft = run_all_steps(&p14, cairo_log14_bytes(), false).unwrap();
+        let v14_sys = run_all_steps(&p14, cairo_log14_bytes(), true).unwrap();
+        assert_eq!(v14_soft, v14_sys);
+        assert_eq!(*v14_soft.proof_hash(), proof_hash(cairo_log14_bytes()));
+        assert_eq!(*v14_soft.statement_id(), s14.id());
+        assert_eq!(*v14_soft.config_id(), p14.config_id());
+
+        // Cross-check log14 against raw upstream `stwo_verify` bound with `bind_transcript`.
+        let proof14: StarkProof<Keccak256MerkleHasher> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize(cairo_log14_bytes())
+            .unwrap();
+        let cfg14 = s14.pcs_config_default();
+        let mut ch = Keccak256Channel::default();
+        bind_transcript(&mut ch, s14.id(), cfg14);
+        let mut cs = CommitmentSchemeVerifier::<Keccak256MerkleChannel>::new(cfg14);
+        let sizes = <WideFibonacciStatement as StatementInternal>::trace_log_degree_bounds(&s14);
+        for (c, sz) in proof14.commitments.0[..sizes.len()].iter().zip(sizes.0.iter()) {
+            cs.commit(*c, sz, &mut ch);
+        }
+        let comp = <WideFibonacciStatement as StatementInternal>::component(&s14);
+        stwo_verify(&[&comp], &mut ch, &mut cs, proof14).unwrap();
+
+        // Wrong payload length and out-of-range step index return errors, never panic.
+        let mut bad_payload = vec![0u8; p10.payload_len() - 1];
+        assert!(matches!(
+            step(&p10, 0, cairo_defaults_bytes(), &mut bad_payload),
+            Err(VerifierError::InvalidPayloadLength { .. })
+        ));
+        let mut ok_payload = vec![0u8; p10.payload_len()];
+        assert!(matches!(
+            step(&p10, p10.n_steps(), cairo_defaults_bytes(), &mut ok_payload),
+            Err(VerifierError::InvalidStepIndex { .. })
+        ));
+    }
+
+    /// Host test 2 (D9 condition 1): `Statement::sample_points` equals upstream `Components::mask_points`
+    /// plus composition tree for every `log_n_rows` in 4..=14 and 1,000 random OODS points.
+    #[test]
+    fn split_test_2_sample_points_equal_upstream_mask_points() {
+        let mut ch = Keccak256Channel::default();
+        ch.mix_u64(0x04c0_2222);
+
+        for log_n in WIDE_FIB_MIN_LOG_N_ROWS..=WIDE_FIB_MAX_LOG_N_ROWS {
+            let stmt = WideFibonacciStatement::new(log_n).unwrap();
+            let comp = <WideFibonacciStatement as StatementInternal>::component(&stmt);
+            let components = Components {
+                components: vec![&comp as &dyn Component],
+                n_preprocessed_columns: 0,
+            };
+            let max_log_degree_bound = log_n;
+
+            for _ in 0..1_000 {
+                let oods_point = CirclePoint::<SecureField>::get_random_point(&mut ch);
+                let mut upstream_pts =
+                    components.mask_points(oods_point, max_log_degree_bound, false);
+                upstream_pts.push(vec![vec![oods_point]; 2 * SECURE_EXTENSION_DEGREE]);
+
+                let ours = <WideFibonacciStatement as StatementInternal>::sample_points(
+                    &stmt,
+                    oods_point,
+                    max_log_degree_bound,
+                );
+                assert_eq!(ours.0, upstream_pts.0, "mismatch at log_n_rows={log_n}");
+            }
+        }
+    }
+
+    /// Host test 3 (D9 condition 2): Answers batch loop returns the exact vector upstream
+    /// `fri_answers` returns on every fixture and on 1,000 random sets of query positions
+    /// for batch sizes 1, 18, and 70.
+    #[test]
+    fn split_test_3_answers_batch_loop_matches_fri_answers() {
+        let fixtures: [(&str, u32, bool, &[u8]); 4] = [
+            ("small", 4, true, small_bytes()),
+            ("cairo-log5", 5, false, cairo_log5_bytes()),
+            ("cairo-defaults", 10, false, cairo_defaults_bytes()),
+            ("cairo-log14", 14, false, cairo_log14_bytes()),
+        ];
+
+        // 1. Check all four fixtures across batch sizes 1, 18, and 70.
+        for (name, log_n, is_small, bytes) in fixtures {
+            let stmt = WideFibonacciStatement::new(log_n).unwrap();
+            let p = if is_small {
+                plan_test_small(&stmt).unwrap()
+            } else {
+                plan(&stmt).unwrap()
+            };
+
+            let mut base_payload = vec![0u8; p.payload_len()];
+            step(&p, 0, bytes, &mut base_payload).unwrap(); // WalkAndTranscript
+            step(&p, 4, bytes, &mut base_payload).unwrap(); // AnswersSetup
+
+            let q = usize::from(read_u16(&base_payload, OFF_Q).unwrap());
+            let oods_point = read_oods_point(&base_payload).unwrap();
+            let quotient_coeff = read_qm31(&base_payload, OFF_QUOTIENT_COEFF).unwrap();
+            let trace_pos = read_trace_positions(&base_payload, &p.layout).unwrap();
+
+            // Upstream reference `fri_answers`.
+            let proof: StarkProof<Keccak256MerkleHasher> = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .reject_trailing_bytes()
+                .deserialize(bytes)
+                .unwrap();
+            let cfg = p.shape.pcs_config;
+            let lifting_log_size = cfg.trace_lifting_log_size;
+            let max_log_deg = lifting_log_size - cfg.fri_params.log_blowup_factor;
+            let sample_pts = <WideFibonacciStatement as StatementInternal>::sample_points(
+                &stmt,
+                oods_point,
+                max_log_deg,
+            );
+            let samples = sample_pts.zip_cols(proof.0.sampled_values).map_cols(|(pts, vals)| {
+                zip(pts, vals)
+                    .map(|(point, value)| PointSample { point, value })
+                    .collect::<Vec<_>>()
+            });
+            let col_log_sizes = lifted_column_log_sizes(&stmt, &p.shape);
+            let expected = fri_answers(
+                col_log_sizes,
+                samples,
+                quotient_coeff,
+                &trace_pos,
+                proof.0.queried_values,
+                lifting_log_size,
+            )
+            .unwrap();
+
+            for batch_size in [1u16, 18, 70] {
+                let mut payload = base_payload.clone();
+                let mut start = 0usize;
+                let max_q = p.layout.max_queries;
+                while start < max_q {
+                    let len = (max_q - start).min(usize::from(batch_size));
+                    exec_answers_batch(&p, bytes, &mut payload, start as u16, len as u16).unwrap();
+                    start += len;
+                }
+                assert_eq!(usize::from(read_u16(&payload, OFF_ANSWERS_CURSOR).unwrap()), q);
+                let (_queries, got) = read_cur_layer_state(&payload, &p.layout).unwrap();
+                assert_eq!(got, expected, "{name} batch_size={batch_size} mismatch");
+            }
+
+            // Stale cursor must be rejected by `exec_answers_batch`.
+            let mut stale_payload = base_payload.clone();
+            write_u16(&mut stale_payload, OFF_ANSWERS_CURSOR, 1).unwrap();
+            assert!(matches!(
+                exec_answers_batch(&p, bytes, &mut stale_payload, 0, 1),
+                Err(VerifierError::SplitStateCorrupt)
+            ));
+        }
+
+        // 2. Check 1,000 random query-position sets on `cairo-defaults` across batch sizes 1, 18, and 70.
+        let stmt10 = WideFibonacciStatement::new(10).unwrap();
+        let p10 = plan(&stmt10).unwrap();
+        let bytes10 = cairo_defaults_bytes();
+        let mut setup_payload = vec![0u8; p10.payload_len()];
+        step(&p10, 0, bytes10, &mut setup_payload).unwrap();
+        step(&p10, 4, bytes10, &mut setup_payload).unwrap();
+
+        let q = usize::from(read_u16(&setup_payload, OFF_Q).unwrap());
+        let oods_point = read_oods_point(&setup_payload).unwrap();
+        let quotient_coeff = read_qm31(&setup_payload, OFF_QUOTIENT_COEFF).unwrap();
+        let proof10: StarkProof<Keccak256MerkleHasher> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize(bytes10)
+            .unwrap();
+        let cfg10 = p10.shape.pcs_config;
+        let lifting_log_size = cfg10.trace_lifting_log_size;
+        let domain_mask = (1usize << lifting_log_size) - 1;
+        let max_log_deg = lifting_log_size - cfg10.fri_params.log_blowup_factor;
+        let sample_pts = <WideFibonacciStatement as StatementInternal>::sample_points(
+            &stmt10,
+            oods_point,
+            max_log_deg,
+        );
+        let base_samples = sample_pts
+            .zip_cols(proof10.0.sampled_values)
+            .map_cols(|(pts, vals)| {
+                zip(pts, vals)
+                    .map(|(point, value)| PointSample { point, value })
+                    .collect::<Vec<_>>()
+            });
+        let col_log_sizes = lifted_column_log_sizes(&stmt10, &p10.shape);
+
+        let mut rng_state: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_u64 = || -> u64 {
+            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng_state
+        };
+
+        for iter in 0..1_000usize {
+            let mut positions = Vec::with_capacity(q);
+            for _ in 0..q {
+                positions.push((next_u64() as usize) & domain_mask);
+            }
+            positions.sort_unstable();
+
+            let expected = fri_answers(
+                col_log_sizes.clone(),
+                base_samples.clone(),
+                quotient_coeff,
+                &positions,
+                proof10.0.queried_values.clone(),
+                lifting_log_size,
+            )
+            .unwrap();
+
+            let batch_size = match iter % 3 {
+                0 => 1u16,
+                1 => 18u16,
+                _ => 70u16,
+            };
+            let mut payload = setup_payload.clone();
+            for (i, &pos) in positions.iter().enumerate() {
+                write_u32(&mut payload, p10.layout.off_trace_positions + i * 4, pos as u32).unwrap();
+            }
+            let mut start = 0usize;
+            while start < p10.layout.max_queries {
+                let len = (p10.layout.max_queries - start).min(usize::from(batch_size));
+                exec_answers_batch(&p10, bytes10, &mut payload, start as u16, len as u16).unwrap();
+                start += len;
+            }
+            let (_q_out, got) = read_cur_layer_state(&payload, &p10.layout).unwrap();
+            assert_eq!(got, expected, "random iter={iter} batch_size={batch_size} mismatch");
+        }
+    }
+
+    /// Host test 4 (D9 condition 3): Layer verify + fold halves match upstream `first_layer.verify`
+    /// + `fold_circle` and `inner_layers[k].verify_and_fold` on every layer of every fixture,
+    /// reject the same altered witnesses, and prevent folding without verifying.
+    #[test]
+    fn split_test_4_layer_halves_match_upstream_and_block_unverified_fold() {
+        let fixtures: [(&str, u32, bool, &[u8]); 4] = [
+            ("small", 4, true, small_bytes()),
+            ("cairo-log5", 5, false, cairo_log5_bytes()),
+            ("cairo-defaults", 10, false, cairo_defaults_bytes()),
+            ("cairo-log14", 14, false, cairo_log14_bytes()),
+        ];
+
+        for (name, log_n, is_small, bytes) in fixtures {
+            let stmt = WideFibonacciStatement::new(log_n).unwrap();
+            let p = if is_small {
+                plan_test_small(&stmt).unwrap()
+            } else {
+                plan(&stmt).unwrap()
+            };
+
+            // Structural plan check: every fold half is immediately preceded by its verify half.
+            for (i, &kind) in p.steps().iter().enumerate() {
+                match kind {
+                    StepKind::FriFirstFold => {
+                        assert_eq!(p.step_kind((i - 1) as u16), Some(StepKind::FriFirstVerify));
+                    }
+                    StepKind::FriInnerFold { layer_idx } => {
+                        assert_eq!(
+                            p.step_kind((i - 1) as u16),
+                            Some(StepKind::FriInnerVerify { layer_idx })
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            // Run split path up to FRI entry, simultaneously stepping upstream `FriVerifier`.
+            let mut payload = vec![0u8; p.payload_len()];
+            let mut idx = 0u16;
+            while idx < p.n_steps() {
+                match p.step_kind(idx).unwrap() {
+                    StepKind::FriFirstVerify | StepKind::FriFirstVerifyAndFold => break,
+                    _ => {
+                        step(&p, idx, bytes, &mut payload).unwrap();
+                        idx += 1;
+                    }
+                }
+            }
+
+            let proof: StarkProof<Keccak256MerkleHasher> = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .reject_trailing_bytes()
+                .deserialize(bytes)
+                .unwrap();
+            let fri_up = {
+                let mut ch = Keccak256Channel::default();
+                ch.set_digest(read_hash(&payload, OFF_FRI_COMMIT_DIGEST).unwrap());
+                let cfg = p.shape.pcs_config;
+                let bound = CirclePolyDegreeBound::new(
+                    cfg.trace_lifting_log_size - cfg.fri_params.log_blowup_factor,
+                );
+                FriVerifier::<Keccak256MerkleChannel>::commit(
+                    &mut ch,
+                    cfg.fri_params,
+                    proof.0.fri_proof.clone(),
+                    bound,
+                )
+                .unwrap()
+            };
+
+            let (mut up_queries, mut up_evals) = read_cur_layer_state(&payload, &p.layout).unwrap();
+
+            // Check first layer (whether split or combined).
+            match p.step_kind(idx).unwrap() {
+                StepKind::FriFirstVerify => {
+                    // Attempting FriFirstFold directly before FriFirstVerify must fail.
+                    let mut skipped = payload.clone();
+                    assert!(matches!(
+                        step(&p, idx + 1, bytes, &mut skipped),
+                        Err(VerifierError::SplitStateCorrupt)
+                    ));
+
+                    // Alter first layer's hash_witness so only the verify half notices (fold never reads hash_witness).
+                    let mut bad_proof = proof.clone();
+                    bad_proof.0.fri_proof.first_layer.decommitment.hash_witness[0].0[0] ^= 0x01;
+                    let bad_bytes = bincode::DefaultOptions::new()
+                        .with_fixint_encoding()
+                        .serialize(&bad_proof)
+                        .unwrap();
+                    let mut bad_payload = payload.clone();
+                    assert!(matches!(
+                        step(&p, idx, &bad_bytes, &mut bad_payload),
+                        Err(VerifierError::Verify(_))
+                    ));
+                    // Even after failed verify, fold still cannot proceed.
+                    assert!(matches!(
+                        step(&p, idx + 1, &bad_bytes, &mut bad_payload),
+                        Err(VerifierError::SplitStateCorrupt)
+                    ));
+
+                    // Run real verify + fold and compare with upstream.
+                    step(&p, idx, bytes, &mut payload).unwrap();
+                    step(&p, idx + 1, bytes, &mut payload).unwrap();
+                    idx += 2;
+                }
+                StepKind::FriFirstVerifyAndFold => {
+                    step(&p, idx, bytes, &mut payload).unwrap();
+                    idx += 1;
+                }
+                other => panic!("unexpected step {other:?}"),
+            }
+
+            let up_sparse = fri_up.first_layer.verify(&up_queries, up_evals).unwrap();
+            up_queries = up_queries.fold(fri_up.params.fold_step);
+            up_evals = up_sparse.fold_circle(
+                fri_up.first_layer.folding_alpha,
+                fri_up.first_layer.column_commitment_domain,
+                fri_up.params.fold_step,
+            );
+            let (got_q, got_e) = read_cur_layer_state(&payload, &p.layout).unwrap();
+            assert_eq!(got_q.log_domain_size, up_queries.log_domain_size, "{name} first layer log_size");
+            assert_eq!(got_q.positions, up_queries.positions, "{name} first layer positions");
+            assert_eq!(got_e, up_evals, "{name} first layer evals");
+
+            // Check every inner layer step against upstream `verify_and_fold`.
+            let mut up_layer = 0usize;
+            while idx < p.n_steps() {
+                match p.step_kind(idx).unwrap() {
+                    StepKind::FriInnerVerify { layer_idx } => {
+                        let k = usize::from(layer_idx);
+                        assert_eq!(k, up_layer);
+                        // Unverified fold must fail.
+                        let mut skipped = payload.clone();
+                        assert!(matches!(
+                            step(&p, idx + 1, bytes, &mut skipped),
+                            Err(VerifierError::SplitStateCorrupt)
+                        ));
+
+                        // Altered hash witness rejected by verify half (and fold still blocked).
+                        if !proof.0.fri_proof.inner_layers[k]
+                            .decommitment
+                            .hash_witness
+                            .is_empty()
+                        {
+                            let mut bad_proof = proof.clone();
+                            bad_proof.0.fri_proof.inner_layers[k]
+                                .decommitment
+                                .hash_witness[0]
+                                .0[0] ^= 0x01;
+                            let bad_bytes = bincode::DefaultOptions::new()
+                                .with_fixint_encoding()
+                                .serialize(&bad_proof)
+                                .unwrap();
+                            let mut bad_payload = payload.clone();
+                            assert!(matches!(
+                                step(&p, idx, &bad_bytes, &mut bad_payload),
+                                Err(VerifierError::Verify(_))
+                            ));
+                            assert!(matches!(
+                                step(&p, idx + 1, &bad_bytes, &mut bad_payload),
+                                Err(VerifierError::SplitStateCorrupt)
+                            ));
+                        }
+
+                        step(&p, idx, bytes, &mut payload).unwrap();
+                        step(&p, idx + 1, bytes, &mut payload).unwrap();
+                        idx += 2;
+
+                        (up_queries, up_evals) = fri_up.inner_layers[k]
+                            .verify_and_fold(up_queries, up_evals)
+                            .unwrap();
+                        up_layer += 1;
+
+                        let (got_q, got_e) = read_cur_layer_state(&payload, &p.layout).unwrap();
+                        assert_eq!(got_q.log_domain_size, up_queries.log_domain_size, "{name} inner {k}");
+                        assert_eq!(got_q.positions, up_queries.positions, "{name} inner {k}");
+                        assert_eq!(got_e, up_evals, "{name} inner {k}");
+                    }
+                    StepKind::FriInnerCombined {
+                        start_layer,
+                        end_layer,
+                    } => {
+                        assert_eq!(usize::from(start_layer), up_layer);
+                        step(&p, idx, bytes, &mut payload).unwrap();
+                        idx += 1;
+                        for k in usize::from(start_layer)..usize::from(end_layer) {
+                            (up_queries, up_evals) = fri_up.inner_layers[k]
+                                .verify_and_fold(up_queries, up_evals)
+                                .unwrap();
+                            up_layer += 1;
+                        }
+                        let (got_q, got_e) = read_cur_layer_state(&payload, &p.layout).unwrap();
+                        assert_eq!(got_q.positions, up_queries.positions);
+                        assert_eq!(got_e, up_evals);
+                    }
+                    StepKind::FriTailAndLast {
+                        start_layer,
+                        end_layer,
+                    } => {
+                        assert_eq!(usize::from(start_layer), up_layer);
+                        for k in usize::from(start_layer)..usize::from(end_layer) {
+                            (up_queries, up_evals) = fri_up.inner_layers[k]
+                                .verify_and_fold(up_queries, up_evals)
+                                .unwrap();
+                            up_layer += 1;
+                        }
+                        fri_up.decommit_last_layer(up_queries, up_evals).unwrap();
+                        let verdict = step(&p, idx, bytes, &mut payload).unwrap();
+                        assert!(verdict.is_some());
+                        assert_eq!(idx + 1, p.n_steps());
+                        break;
+                    }
+                    other => panic!("unexpected step {other:?}"),
+                }
+            }
+            assert_eq!(up_layer, p.shape.n_fri_inner_layers);
+        }
+    }
+
+    /// Host test 5: A payload whose carried query/eval length is one short or one long
+    /// is rejected by the last step with `VerifierError::CarriedLengthMismatch`.
+    #[test]
+    fn split_test_5_last_step_rejects_short_or_long_carried_lengths() {
+        let stmt = WideFibonacciStatement::new(10).unwrap();
+        let p = plan(&stmt).unwrap();
+        let bytes = cairo_defaults_bytes();
+        let last_idx = p.n_steps() - 1;
+
+        let mut payload = vec![0u8; p.payload_len()];
+        for idx in 0..last_idx {
+            step(&p, idx, bytes, &mut payload).unwrap();
+        }
+        let valid_len = read_u16(&payload, OFF_CUR_LAYER_LEN).unwrap();
+        assert!(valid_len >= 2);
+
+        // One short: must fail with CarriedLengthMismatch.
+        let mut short_payload = payload.clone();
+        write_u16(&mut short_payload, OFF_CUR_LAYER_LEN, valid_len - 1).unwrap();
+        assert!(matches!(
+            step(&p, last_idx, bytes, &mut short_payload),
+            Err(VerifierError::CarriedLengthMismatch { expected, actual })
+                if expected == usize::from(valid_len) && actual == usize::from(valid_len - 1)
+        ));
+
+        // One long: must fail with CarriedLengthMismatch.
+        let mut long_payload = payload.clone();
+        write_u16(&mut long_payload, OFF_CUR_LAYER_LEN, valid_len + 1).unwrap();
+        assert!(matches!(
+            step(&p, last_idx, bytes, &mut long_payload),
+            Err(VerifierError::CarriedLengthMismatch { expected, actual })
+                if expected == usize::from(valid_len) && actual == usize::from(valid_len + 1)
+        ));
+
+        // Unmodified payload still succeeds and produces the Verdict.
+        assert!(step(&p, last_idx, bytes, &mut payload).unwrap().is_some());
+    }
+
+    /// Host test 6: Running every step twice from the same starting payload produces
+    /// byte-identical output payloads.
+    #[test]
+    fn split_test_6_every_step_is_byte_deterministic() {
+        let stmt = WideFibonacciStatement::new(10).unwrap();
+        let p = plan(&stmt).unwrap();
+        let bytes = cairo_defaults_bytes();
+
+        let mut payload_a = vec![0u8; p.payload_len()];
+        for idx in 0..p.n_steps() {
+            let mut payload_b = payload_a.clone();
+            let res_a = step(&p, idx, bytes, &mut payload_a).unwrap();
+            let res_b = step(&p, idx, bytes, &mut payload_b).unwrap();
+            assert_eq!(res_a, res_b, "verdict differed at step {idx}");
+            assert_eq!(payload_a, payload_b, "payload bytes differed at step {idx}");
+        }
+
+        // Also confirm Step 0 produces identical output starting from dirty non-zero bytes.
+        let mut dirty_a = vec![0xaa; p.payload_len()];
+        let mut clean_b = vec![0u8; p.payload_len()];
+        step(&p, 0, bytes, &mut dirty_a).unwrap();
+        step(&p, 0, bytes, &mut clean_b).unwrap();
+        assert_eq!(dirty_a, clean_b);
+    }
 }
