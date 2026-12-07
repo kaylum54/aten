@@ -22,9 +22,9 @@ Commands run under `flock`, `-j 1`, and `prlimit --as=1800000000 --`:
 
 | Fixture | Proof (B) | Buffer (B) | State (B) | Writes (`p=0` / `p>0`) | Steps | Total txs (`p=0` / `p>0`) | Base fee lamports (`p=0` / `p>0`) |
 |---|---:|---:|---:|---|---:|---|---|
-| `wide_fib_cairo_log5` (`log 5`) | 23,788 | 23,866 | 7,206 | 24 / 25 | 14 | 43 / 44 | 225,000 / 230,000 |
-| `wide_fib_cairo_defaults` (`log 10`) | 72,220 | 72,298 | 7,226 | 71 / 74 | 23 | 99 / 102 | 505,000 / 520,000 |
-| `wide_fib_cairo_log14` (`log 14`) | 147,516 | 147,594 | 7,242 | 145 / 151 | 31 | 181 / 187 | 915,000 / 945,000 |
+| `wide_fib_cairo_log5` (`log 5`) | 23,788 | 23,866 | 7,208 | 24 / 25 | 14 | 43 / 44 | 225,000 / 230,000 |
+| `wide_fib_cairo_defaults` (`log 10`) | 72,220 | 72,298 | 7,228 | 71 / 74 | 23 | 99 / 102 | 505,000 / 520,000 |
+| `wide_fib_cairo_log14` (`log 14`) | 147,516 | 147,594 | 7,244 | 145 / 151 | 31 | 181 / 187 | 915,000 / 945,000 |
 
 Measured legacy transaction wire sizes (all `<= 1,232` B):
 

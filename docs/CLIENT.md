@@ -90,8 +90,8 @@ Base fee figures below come from local `--dry-run` measurements (`5,000` lamport
 
 | Fixture | Proof (B) | Write txs (1,023 B) | VerifyStep txs | Total txs (incl. init/seal/begin/close) | Base fee (lamports) | Validator wall (s) | Largest step CU |
 |---|---:|---:|---:|---:|---:|---|---|
-| `wide_fib_cairo_log5` (`log 5`) | 23,788 | 24 | 14 | 43 (45 sigs) | 225,000 | UNVERIFIED (run `scripts/e2e-validator.sh`) | UNVERIFIED (LiteSVM: 1,036,725) |
-| `wide_fib_cairo_defaults` (`log 10`) | 72,220 | 71 | 23 | 99 (101 sigs) | 505,000 | UNVERIFIED (run `scripts/e2e-validator.sh`) | UNVERIFIED (LiteSVM: 1,034,350) |
-| `wide_fib_cairo_log14` (`log 14`) | 147,516 | 145 | 31 | 181 (183 sigs) | 915,000 | UNVERIFIED (run `scripts/e2e-validator.sh`) | UNVERIFIED (LiteSVM: 1,033,568) |
+| `wide_fib_cairo_log5` (`log 5`) | 23,788 | 24 | 14 | 43 (45 sigs) | 225,000 | UNVERIFIED (run `scripts/e2e-validator.sh`) | UNVERIFIED (LiteSVM: 1,038,286) |
+| `wide_fib_cairo_defaults` (`log 10`) | 72,220 | 71 | 23 | 99 (101 sigs) | 505,000 | UNVERIFIED (run `scripts/e2e-validator.sh`) | UNVERIFIED (LiteSVM: 1,036,182) |
+| `wide_fib_cairo_log14` (`log 14`) | 147,516 | 145 | 31 | 181 (183 sigs) | 915,000 | UNVERIFIED (run `scripts/e2e-validator.sh`) | UNVERIFIED (LiteSVM: 1,035,408) |
 
 Every step transaction requests `1,400,000` CU and a `256 KiB` heap frame. Rent locked in the buffer and state accounts is returned in full when closed (default behavior without `--keep`).
