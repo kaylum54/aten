@@ -2185,7 +2185,7 @@ fn vm_profile_split_steps_0_4a() {
 
     let s14 = WideFibonacciStatement::new(14).unwrap();
     let shape14 = ProofShape::for_default(&s14).unwrap();
-    let bytes14 = load_fixture("profile/wide_fib_cairo_log14.bincode");
+    let bytes14 = load_fixture("wide_fib_cairo_log14.bincode");
     let trace14 = derive_native_split_trace(&bytes14, &s14, &shape14);
 
     // Build Input 3A: malformed log_n_rows = 14 with EVERY witness padded to the exact
