@@ -112,6 +112,36 @@ jobs:
         name: Mutation check on the program's split verification rules
         run: test ! -f scripts/bite-split.sh || bash scripts/bite-split.sh
 
+  # The whole path on a real solana-test-validator, which enforces the real transaction size,
+  # compute and heap limits. The validator and its keypair live in the script's temporary directory.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+      - id: has
+        run: test -f scripts/e2e-validator.sh && echo "yes=true" >> "$GITHUB_OUTPUT" || echo "no scripts/e2e-validator.sh on this ref"
+      - if: steps.has.outputs.yes
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/solana
+            target
+            tools/aten-cli/target
+          key: e2e-${{ env.SOLANA_VERSION }}-${{ hashFiles('**/Cargo.lock') }}
+      - if: steps.has.outputs.yes
+        name: Install Solana CLI
+        run: |
+          sh -c "$(curl -sSfL https://release.anza.xyz/${SOLANA_VERSION}/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - if: steps.has.outputs.yes
+        name: Upload, verify and close on a local validator
+        run: bash scripts/e2e-validator.sh
+
   buffer:
     runs-on: ubuntu-latest
     timeout-minutes: 20
