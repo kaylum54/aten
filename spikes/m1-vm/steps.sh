@@ -29,9 +29,24 @@ vm_compile() {
   cd "$dir"
   # Upstream's lockfile pins the third-party crates to the versions upstream builds with.
   test -f Cargo.lock || cp "$UPSTREAM/Cargo.lock" Cargo.lock
-  # --keep-going: report every crate that fails, not only the first.
-  measured vm_build cargo-build-sbf --arch v3 --tools-version "$SBF_TOOLS" --manifest-path "$dir/Cargo.toml" \
-    --sbf-out-dir "$dir/target/deploy" -- --keep-going || status=$?
+  # At the default opt-level 3, LLVM's SBF backend stops on cairo-air with "Branch target out of insn
+  # range" (run 47761359386): a function's jump is longer than an SBF branch reaches. Less inlining
+  # in cairo-air alone makes functions shorter without changing what they compute. Try opt-levels
+  # in order and keep the first that builds; --keep-going reports every crate that fails.
+  local opt value
+  for opt in s z 1; do
+    case "$opt" in [0-9]) value="$opt" ;; *) value="'$opt'" ;; esac
+    status=0
+    measured "vm_build_opt_$opt" cargo-build-sbf --arch v3 --tools-version "$SBF_TOOLS" --manifest-path "$dir/Cargo.toml" \
+      --sbf-out-dir "$dir/target/deploy" -- --keep-going --config "profile.release.package.cairo-air.opt-level=$value" || status=$?
+    cp "$OUT_DIR/vm_build_opt_$opt.log" "$OUT_DIR/vm_build.log"
+    grep -m3 "LLVM ERROR" "$OUT_DIR/vm_build.log" || true
+    if [ "$status" -eq 0 ]; then
+      figure vm_build.cairo_air_opt_level "$opt"
+      break
+    fi
+    figure "vm_build_opt_$opt.outcome" "failed_exit_$status"
+  done
 
   echo "== crates that failed"
   grep -E "could not compile" "$OUT_DIR/vm_build.log" | sort -u || echo "none"

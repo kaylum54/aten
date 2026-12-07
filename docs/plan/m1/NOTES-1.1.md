@@ -37,4 +37,10 @@ Patch 1, `spikes/m1-vm/patches/cairo-air-sbf.patch` (cairo-air only, cfg lines, 
 
 With patch 1, `is_terminal_polyfill` is gone and every crate below `cairo-air` compiles. `cairo-air` itself fails after the build has run `4:04.89` (peak 926,992 KB, so not memory): cargo reports `could not compile cairo-air (lib); 10 warnings emitted` and `process didn't exit successfully`, but the log has no `error:` line from rustc. UNVERIFIED cause: an LLVM fatal error in the SBF backend (printed as `LLVM ERROR`, exit status 1), a rustc crash, or a stack overflow would each look like this. The next run prints those lines and rustc's exit reason; no patch is guessed until it is known.
 
+### Run 47761359386 (`c0b5a35`): LLVM's SBF backend cannot place a branch in `cairo-air`
+
+The failure line is `rustc-LLVM ERROR: Branch target out of insn range`, rustc exit status 101, after `3:12.62` (peak 937,236 KB). A function in `cairo-air`, as compiled at opt-level 3, has a jump longer than an SBF branch instruction can reach (its offset field is 16 bits). LLVM does not name the function. UNVERIFIED which one; the generated constraint evaluations and the claim plumbing are the long candidates.
+
+Next run: no source patch. `cairo-air` alone is built at a lower opt-level through `--config profile.release.package.cairo-air.opt-level=...`, trying `s`, then `z`, then `1`, keeping the first that builds. That changes inlining and therefore function length and compute units, not what any function computes. If none builds, the long function itself has to be found and split, which would be a source patch.
+
 Figures: pending.
