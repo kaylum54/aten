@@ -126,10 +126,94 @@ keccak() {
   return "$failed"
 }
 
+# Step 4: the preprocessed roots computed without proving, then step 2's four proofs, and a
+# comparison of each proof's tree 0 root with the computed one.
+preprocessed() {
+  local status=0
+  keccak || status=$?
+  local driver="$SPIKE/target/release/m1-driver"
+  measured preprocessed "$driver" root "$SPIKE/params-baseline.json" "$OUT_DIR/preprocessed" || status=1
+  grep "^FIGURE" "$OUT_DIR/preprocessed.log" >> "$OUT_DIR/figures.txt" || true
+  local channel program computed in_proof
+  for channel in blake2s keccak; do
+    computed="$(sed -n "s/^FIGURE preprocessed\.${channel}_root //p" "$OUT_DIR/figures.txt")"
+    for program in cairo0_array_sum cairo1_tiny_bootloader; do
+      in_proof="$(sed -n "s/^FIGURE $program\.$channel\.tree0_root //p" "$OUT_DIR/figures.txt")"
+      echo "$program.$channel: computed $computed, in proof $in_proof"
+      if [ -n "$computed" ] && [ "$computed" = "$in_proof" ]; then
+        figure "$program.$channel.root_equals_computed" yes
+      else
+        figure "$program.$channel.root_equals_computed" no; status=1
+      fi
+    done
+  done
+  return "$status"
+}
+
+# Step 5: upstream's end-to-end recursive route on its committed test registry (the only full
+# registry upstream commits; production has a definition only, and generating it is not attempted).
+# leaf_prover proves the leaf bootloader running our tiny Cairo 1 executable and wraps that proof in
+# the leaf verifier circuit; stwo_run_and_prove_recursive_tree folds the leaf to a root.
+recursive() {
+  clone_upstream
+  install_scarb
+  compile_program
+  cd "$UPSTREAM"
+  cargo --version
+  measured recursive_build cargo build --release -p leaf-prover --bin leaf_prover \
+    -p stwo-run-and-prove-recursive-tree --bin stwo_run_and_prove_recursive_tree
+  BIN="$UPSTREAM/target/release"
+  local registry="$UPSTREAM/crates/stwo_run_and_prove_recursive_tree/test_data/canonical_small_for_tests_circuit_registry.json"
+  python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({k: d[k] for k in ('cairo_prover_params', 'circuit_proof_configs')}, indent=1))" "$registry"
+  cd "$OUT_DIR"
+
+  # The leaf input format of upstream's own test (src/test_support.rs), with our task, then
+  # upstream's simple_output task as a fallback.
+  local task leaf=""
+  for task in cairo1_tiny simple_output; do
+    if [ "$task" = cairo1_tiny ]; then
+      local spec="{\"type\": \"Cairo1Executable\", \"path\": \"$PROGRAM\", \"program_hash_function\": \"blake\"}"
+    else
+      local spec="{\"type\": \"RunProgramTask\", \"path\": \"$UPSTREAM/crates/stwo_run_and_prove_recursive_tree/test_data/simple_output_compiled.json\", \"program_input\": {\"output\": [11, 13, 17]}, \"program_hash_function\": \"blake\"}"
+    fi
+    printf '{"tasks": [%s], "fact_topologies_path": null, "single_page": true, "output_preimage_dump_path": "%s", "output_hash_func": "blake"}\n' \
+      "$spec" "$OUT_DIR/leaf_$task.preimage.json" > "$OUT_DIR/leaf_$task.input.json"
+    if measured "leaf_$task" "$BIN/leaf_prover" --program "$UPSTREAM/compiled_cairo_programs/leaf_simple_bootloader_compiled.json" \
+        --program_input "$OUT_DIR/leaf_$task.input.json" --circuit_registry_json "$registry" --output_path "$OUT_DIR/leaf_$task.json"; then
+      figure "leaf_$task.bytes" "$(stat -c %s "$OUT_DIR/leaf_$task.json")"
+      leaf="$task"
+      break
+    fi
+  done
+  test -n "$leaf"
+
+  # The tree's leaf file: the leaf_prover output with the output preimage added (LeafInput, src/leaf_io.rs).
+  python3 -c "import json,sys; d=json.load(open(sys.argv[1])); d['output']={'hash_type': 'blake2s', 'preimage': json.load(open(sys.argv[2]))}; json.dump(d, open(sys.argv[3], 'w'))" \
+    "$OUT_DIR/leaf_$leaf.json" "$OUT_DIR/leaf_$leaf.preimage.json" "$OUT_DIR/leaf_$leaf.tree.json"
+  printf '{"leaves": ["%s"]}\n' "$OUT_DIR/leaf_$leaf.tree.json" > "$OUT_DIR/leaves.json"
+
+  # Default format first (the Cairo verifier's felt stream), then the circuit format (binary bytes).
+  local format status=0
+  for format in cairo_verifier circuit; do
+    if measured "root_$format" "$BIN/stwo_run_and_prove_recursive_tree" --program_input "$OUT_DIR/leaves.json" \
+        --proof_path "$OUT_DIR/root_$format.proof" --program_output "$OUT_DIR/root_$format.output.json" \
+        --packed_node_tree_path "$OUT_DIR/root_$format.packed.json" --circuit_registry_json "$registry" --proof_format "$format"; then
+      figure "root_$format.bytes" "$(stat -c %s "$OUT_DIR/root_$format.proof")"
+    else
+      status=1
+    fi
+  done
+  test -f "$OUT_DIR/root_cairo_verifier.proof" &&
+    figure root_cairo_verifier.felts "$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))))" "$OUT_DIR/root_cairo_verifier.proof")"
+  return "$status"
+}
+
 case "${1:-}" in
   baseline) baseline ;;
   keccak) keccak ;;
-  *) echo "unknown step '${1:-}' (known: baseline, keccak)"; exit 2 ;;
+  preprocessed) preprocessed ;;
+  recursive) recursive ;;
+  *) echo "unknown step '${1:-}' (known: baseline, keccak, preprocessed, recursive)"; exit 2 ;;
 esac
 
 echo "== figures"

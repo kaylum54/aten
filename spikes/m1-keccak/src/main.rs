@@ -5,14 +5,16 @@
 //! Usage: m1-driver <blake2s|keccak> <params.json> <out prefix> <program.json> [program_input.json]
 //! Exits 1 if the proof does not verify.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Display;
 use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use cairo_air::cairo_components::CairoComponents;
+use cairo_air::relations::CommonLookupElements;
 use cairo_air::utils::binary_serialize_to_file;
 use cairo_air::verifier::verify_cairo;
 use cairo_air::{CairoProof, CairoProofForRustVerifier};
@@ -21,15 +23,23 @@ use cairo_program_runner_lib::{ProgramInput, cairo_run_program};
 use cairo_vm::types::layout_name::LayoutName;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use stwo::core::channel::MerkleChannel;
+use stwo::core::air::{Component, Components};
+use stwo::core::channel::{Blake2sChannel, MerkleChannel};
+use stwo::core::circle::CirclePoint;
+use stwo::core::fields::qm31::SecureField;
+use stwo::core::poly::circle::CanonicCoset;
 use stwo::core::vcs_lifted::blake2_merkle::Blake2sMerkleChannel;
 use stwo::core::vcs_lifted::keccak256_merkle::Keccak256MerkleChannel;
 use stwo::core::vcs_lifted::merkle_hasher::MerkleHasherLifted;
+use stwo::prover::CommitmentTreeProver;
 use stwo::prover::backend::BackendForChannel;
 use stwo::prover::backend::simd::SimdBackend;
+use stwo::prover::mempool::BaseColumnPool;
+use stwo::prover::poly::circle::PolyOps;
 use stwo_cairo_adapter::ProverInput;
 use stwo_cairo_adapter::adapter::adapt;
 use stwo_cairo_prover::prover::{ProverParameters, prove_cairo};
+use stwo_cairo_prover::witness::preprocessed_trace::gen_trace;
 
 static LABEL: OnceLock<String> = OnceLock::new();
 
@@ -38,16 +48,25 @@ fn figure(name: &str, value: impl Display) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let [_, channel, params, out, program, rest @ ..] = args.as_slice() else {
-        panic!("usage: m1-driver <blake2s|keccak> <params.json> <out prefix> <program.json> [program_input.json]");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (channel, params, out, program, program_input) = match args.as_slice() {
+        [channel, params, out, program, rest @ ..] => (channel, params, out, Some(program), rest.first()),
+        [mode, params, out] if mode == "root" => (mode, params, out, None, None),
+        _ => panic!(
+            "usage: m1-driver <blake2s|keccak> <params.json> <out prefix> <program.json> [program_input.json]\n   or: m1-driver root <params.json> <label>"
+        ),
     };
     LABEL.set(Path::new(out).file_name().unwrap().to_string_lossy().into_owned()).unwrap();
     // `prove_cairo` ignores `channel_hash`; the type parameter below picks the channel.
     let params: ProverParameters =
         serde_json::from_str(&std::fs::read_to_string(params).unwrap()).unwrap();
 
-    let input = run(program, rest.first());
+    let Some(program) = program else {
+        print_root::<Keccak256MerkleChannel>("keccak", &params);
+        print_root::<Blake2sMerkleChannel>("blake2s", &params);
+        return;
+    };
+    let input = run(program, program_input);
     let verified = match channel.as_str() {
         "blake2s" => prove_and_check::<Blake2sMerkleChannel>(input, params, out),
         "keccak" => prove_and_check::<Keccak256MerkleChannel>(input, params, out),
@@ -100,6 +119,25 @@ where
     verified
 }
 
+/// The preprocessed commitment computed without proving, as `prove_cairo` computes it under
+/// `LiftingSizePolicy::Auto` (crates/prover/src/prover.rs:134-185 at the pinned commit).
+fn print_root<MC: MerkleChannel>(name: &str, params: &ProverParameters)
+where
+    SimdBackend: BackendForChannel<MC>,
+{
+    let start = Instant::now();
+    let variant = params.preprocessed_trace_variant;
+    let log_blowup = params.fri_params.log_blowup_factor;
+    let lifting_log_size = variant.max_log_trace_size() + log_blowup;
+    let twiddles = SimdBackend::precompute_twiddles(CanonicCoset::new(lifting_log_size).circle_domain().half_coset);
+    let polys = SimdBackend::interpolate_columns(gen_trace(Arc::new(variant.to_preprocessed_trace())), &twiddles);
+    let pool = BaseColumnPool::new();
+    let tree = CommitmentTreeProver::<SimdBackend, MC>::new(polys, log_blowup, &twiddles, false, lifting_log_size, &pool);
+    figure(&format!("{name}_root"), tree.commitment.root());
+    figure(&format!("{name}_seconds"), format!("{:.2}", start.elapsed().as_secs_f64()));
+    figure(&format!("{name}_lifting_log_size"), lifting_log_size);
+}
+
 fn bincode_bytes(value: &impl Serialize) -> u64 {
     bincode::serialized_size(value).unwrap()
 }
@@ -148,6 +186,31 @@ fn print_shape<H: MerkleHasherLifted + Serialize>(p: &CairoProofForRustVerifier<
     figure("pow.interaction", p.interaction_pow);
     figure("pow.oods", sp.oods_proof_of_work);
     figure("pow.fri", f.proof_of_work);
+
+    figure("tree0_root", sp.commitments[0]);
+
+    // Mask points and constraints, from the components `verify_cairo_ex` builds. Lookup elements
+    // do not change mask offsets, so any draw will do.
+    let pp = p.preprocessed_trace_variant.to_preprocessed_trace();
+    let ids = pp.ids();
+    let lookup_elements = CommonLookupElements::draw(&mut Blake2sChannel::default());
+    let cairo_components = CairoComponents::new(&p.claim, &lookup_elements, &p.interaction_claim, &ids);
+    let components = Components { components: cairo_components.components(), n_preprocessed_columns: ids.len() };
+    let composition_bound = components.composition_log_degree_bound();
+    figure("n_constraints", components.components.iter().map(|c| c.n_constraints()).sum::<usize>());
+    figure("composition_log_degree_bound", composition_bound);
+    // As `verify_ex` sets it (crates/stwo/src/core/verifier.rs:47-69, COMPOSITION_LOG_SPLIT = 1).
+    let blowup = sp.config.fri_params.log_blowup_factor;
+    let max_log_degree_bound = sp.config.trace_lifting_log_size.max(composition_bound - 1 + blowup) - blowup;
+    let mask = components.mask_points(CirclePoint::<SecureField>::get_point(1_234_567), max_log_degree_bound, false);
+    let mut all_points = HashSet::new();
+    for (i, tree) in mask.iter().enumerate() {
+        let points: HashSet<_> = tree.iter().flatten().copied().collect();
+        figure(&format!("tree{i}.mask_points"), tree.iter().map(Vec::len).sum::<usize>());
+        figure(&format!("tree{i}.distinct_mask_points"), points.len());
+        all_points.extend(points);
+    }
+    figure("distinct_mask_points_all_trees", all_points.len());
 
     figure("bytes.claim", bincode_bytes(&p.claim));
     figure("bytes.interaction_claim", bincode_bytes(&p.interaction_claim));

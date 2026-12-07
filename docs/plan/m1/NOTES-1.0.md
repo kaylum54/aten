@@ -74,4 +74,280 @@ Setup, from `spikes/m1-keccak/ci.sh keccak`:
 - No patch to upstream: `prove_cairo` needs only `SimdBackend: BackendForChannel<MC>`, implemented for Keccak (`crates/stwo/src/prover/backend/simd/mod.rs:43`). The CLI's `serialize_proof_to_file` also needs `CairoSerialize` on the hash, which Keccak lacks, so the driver calls `binary_serialize_to_file` directly.
 - Shape figures for step 3 are printed in the same run.
 
+### Run 47734311603 (`faaeb70`): Keccak proves and verifies
+
+All four proofs verify with upstream's `verify_cairo`, Keccak included, with no upstream edit and no patch. The Blake2s control reproduces step 1's binary sizes exactly (500,689 and 912,923 bytes). Driver build `6:34.06`, peak 3,378,016 KB.
+
+Keccak against Blake2s on the same input: the proof shape is identical except for the hashes and nonces. Keccak proving is 22.9 times slower on `cairo0_array_sum` (54.88 s against 2.40 s) and 30.0 times slower on `cairo1_tiny_bootloader` (76.38 s against 2.55 s). FINDINGS says the SIMD backend's Keccak proof-of-work grind is single-threaded, which would account for it. UNVERIFIED: the time is not split by phase. To check, add tracing spans or time `grind` separately.
+
+### Step 3: the shape of the Keccak proofs against milestone 0
+
+Milestone 0 figures: 100 trace columns of one size, 108 sampled values, at most 13 inner FRI layers, 70 queries, largest proof 147,516 bytes. Computed from run 47734311603's figures with a script over the printed lines:
+
+| Keccak proof | Base trace columns | Distinct base log sizes | Sampled values, all trees | Inner FRI layers | Queries | Bincode bytes | Binary (bzip2) bytes |
+|---|---|---|---|---|---|---|---|
+| `cairo0_array_sum` | 312 (3.12x) | 11 (against 1) | 801 (7.42x) | 19 (1.46x) | 70 (1.0x) | 596,164 (4.04x) | 494,371 (3.35x) |
+| `cairo1_tiny_bootloader` | 1,114 (11.14x) | 13 (against 1) | 2,188 (20.26x) | 19 (1.46x) | 70 (1.0x) | 1,131,364 (7.67x) | 921,509 (6.25x) |
+
+Other shape facts from the same run, both Keccak proofs:
+
+- 4 trees: preprocessed (156 columns, 17 distinct log sizes from 4 to 20), base trace, interaction trace (320 and 836 columns), composition (8 columns).
+- Components enabled: 30 (`cairo0_array_sum`) and 42 (`cairo1_tiny_bootloader`).
+- Lifting log size 21 for both the trace trees and the preprocessed tree; blowup 1 (log), fold step 1, last layer bound 0, 26 proof-of-work bits.
+- Three proof-of-work nonces: interaction (24 bits, `verify_cairo_ex`), OODS, and FRI.
+- Bytes by part (`cairo1_tiny_bootloader`): queried values 608,872; FRI proof 228,060; trace decommitments 126,888; claim 114,629; sampled values 51,960; interaction claim 763; commitments 136. The claim is 10% of the proof for the bootloader run (2,485 bytes for `cairo0_array_sum`).
+- Not yet printed: distinct mask points per tree, the constraint count and the composition degree bound. Step 4's run prints them.
+
+Every line the run printed, as printed:
+
+```
+FIGURE program.bytecode_words 53
+FIGURE driver_build.wall 6:34.06
+FIGURE driver_build.peak_rss_kb 3378016
+FIGURE cairo0_array_sum.blake2s.prove_seconds 2.40
+FIGURE cairo0_array_sum.blake2s.proof_bincode.bytes 599748
+FIGURE cairo0_array_sum.blake2s.proof_binary.bytes 500689
+FIGURE cairo0_array_sum.blake2s.pow_bits 26
+FIGURE cairo0_array_sum.blake2s.log_blowup_factor 1
+FIGURE cairo0_array_sum.blake2s.n_queries 70
+FIGURE cairo0_array_sum.blake2s.fold_step 1
+FIGURE cairo0_array_sum.blake2s.log_last_layer_degree_bound 0
+FIGURE cairo0_array_sum.blake2s.trace_lifting_log_size 21
+FIGURE cairo0_array_sum.blake2s.preprocessed_lifting_log_size 21
+FIGURE cairo0_array_sum.blake2s.components_enabled 30
+FIGURE cairo0_array_sum.blake2s.trees 4
+FIGURE cairo0_array_sum.blake2s.tree0.proof_columns 156
+FIGURE cairo0_array_sum.blake2s.tree0.sampled_values 41
+FIGURE cairo0_array_sum.blake2s.tree0.queried_values 10920
+FIGURE cairo0_array_sum.blake2s.tree0.decommitment_hashes 978
+FIGURE cairo0_array_sum.blake2s.tree0.claimed_columns 156
+FIGURE cairo0_array_sum.blake2s.tree0.log_size_counts {4: 17, 5: 1, 6: 31, 7: 3, 8: 6, 9: 1, 10: 1, 11: 1, 12: 1, 13: 1, 14: 7, 15: 62, 16: 8, 17: 1, 18: 10, 19: 1, 20: 4}
+FIGURE cairo0_array_sum.blake2s.tree1.proof_columns 312
+FIGURE cairo0_array_sum.blake2s.tree1.sampled_values 312
+FIGURE cairo0_array_sum.blake2s.tree1.queried_values 21840
+FIGURE cairo0_array_sum.blake2s.tree1.decommitment_hashes 978
+FIGURE cairo0_array_sum.blake2s.tree1.claimed_columns 312
+FIGURE cairo0_array_sum.blake2s.tree1.log_size_counts {4: 253, 6: 27, 7: 1, 8: 3, 11: 1, 12: 1, 14: 2, 15: 1, 16: 3, 18: 12, 20: 8}
+FIGURE cairo0_array_sum.blake2s.tree2.proof_columns 320
+FIGURE cairo0_array_sum.blake2s.tree2.sampled_values 440
+FIGURE cairo0_array_sum.blake2s.tree2.queried_values 22400
+FIGURE cairo0_array_sum.blake2s.tree2.decommitment_hashes 978
+FIGURE cairo0_array_sum.blake2s.tree2.claimed_columns 320
+FIGURE cairo0_array_sum.blake2s.tree2.log_size_counts {4: 204, 6: 28, 7: 4, 8: 12, 11: 4, 12: 4, 14: 8, 15: 4, 16: 8, 18: 28, 20: 16}
+FIGURE cairo0_array_sum.blake2s.tree3.proof_columns 8
+FIGURE cairo0_array_sum.blake2s.tree3.sampled_values 8
+FIGURE cairo0_array_sum.blake2s.tree3.queried_values 560
+FIGURE cairo0_array_sum.blake2s.tree3.decommitment_hashes 978
+FIGURE cairo0_array_sum.blake2s.fri.first_layer.witness 70
+FIGURE cairo0_array_sum.blake2s.fri.first_layer.decommitment_hashes 908
+FIGURE cairo0_array_sum.blake2s.fri.inner_layers 19
+FIGURE cairo0_array_sum.blake2s.fri.inner_layers.witness 908
+FIGURE cairo0_array_sum.blake2s.fri.inner_layers.decommitment_hashes 5533
+FIGURE cairo0_array_sum.blake2s.pow.interaction 32486573
+FIGURE cairo0_array_sum.blake2s.pow.oods 30899
+FIGURE cairo0_array_sum.blake2s.pow.fri 72975228
+FIGURE cairo0_array_sum.blake2s.bytes.claim 2485
+FIGURE cairo0_array_sum.blake2s.bytes.interaction_claim 571
+FIGURE cairo0_array_sum.blake2s.bytes.commitments 136
+FIGURE cairo0_array_sum.blake2s.bytes.sampled_values 19224
+FIGURE cairo0_array_sum.blake2s.bytes.decommitments 125224
+FIGURE cairo0_array_sum.blake2s.bytes.queried_values 229288
+FIGURE cairo0_array_sum.blake2s.bytes.fri_proof 222764
+FIGURE cairo0_array_sum.blake2s.bytes.fri_last_layer_poly 28
+FIGURE cairo0_array_sum.blake2s.verify_seconds 0.006
+FIGURE cairo0_array_sum.blake2s.verified yes
+FIGURE cairo0_array_sum.blake2s.wall 0:02.53
+FIGURE cairo0_array_sum.blake2s.peak_rss_kb 1534900
+FIGURE cairo1_tiny_bootloader.blake2s.prove_seconds 2.55
+FIGURE cairo1_tiny_bootloader.blake2s.proof_bincode.bytes 1128596
+FIGURE cairo1_tiny_bootloader.blake2s.proof_binary.bytes 912923
+FIGURE cairo1_tiny_bootloader.blake2s.pow_bits 26
+FIGURE cairo1_tiny_bootloader.blake2s.log_blowup_factor 1
+FIGURE cairo1_tiny_bootloader.blake2s.n_queries 70
+FIGURE cairo1_tiny_bootloader.blake2s.fold_step 1
+FIGURE cairo1_tiny_bootloader.blake2s.log_last_layer_degree_bound 0
+FIGURE cairo1_tiny_bootloader.blake2s.trace_lifting_log_size 21
+FIGURE cairo1_tiny_bootloader.blake2s.preprocessed_lifting_log_size 21
+FIGURE cairo1_tiny_bootloader.blake2s.components_enabled 42
+FIGURE cairo1_tiny_bootloader.blake2s.trees 4
+FIGURE cairo1_tiny_bootloader.blake2s.tree0.proof_columns 156
+FIGURE cairo1_tiny_bootloader.blake2s.tree0.sampled_values 62
+FIGURE cairo1_tiny_bootloader.blake2s.tree0.queried_values 10920
+FIGURE cairo1_tiny_bootloader.blake2s.tree0.decommitment_hashes 984
+FIGURE cairo1_tiny_bootloader.blake2s.tree0.claimed_columns 156
+FIGURE cairo1_tiny_bootloader.blake2s.tree0.log_size_counts {4: 17, 5: 1, 6: 31, 7: 3, 8: 6, 9: 1, 10: 1, 11: 1, 12: 1, 13: 1, 14: 7, 15: 62, 16: 8, 17: 1, 18: 10, 19: 1, 20: 4}
+FIGURE cairo1_tiny_bootloader.blake2s.tree1.proof_columns 1114
+FIGURE cairo1_tiny_bootloader.blake2s.tree1.sampled_values 1114
+FIGURE cairo1_tiny_bootloader.blake2s.tree1.queried_values 77980
+FIGURE cairo1_tiny_bootloader.blake2s.tree1.decommitment_hashes 984
+FIGURE cairo1_tiny_bootloader.blake2s.tree1.claimed_columns 1114
+FIGURE cairo1_tiny_bootloader.blake2s.tree1.log_size_counts {4: 330, 6: 31, 7: 355, 8: 144, 9: 92, 10: 109, 11: 10, 12: 1, 14: 2, 15: 1, 16: 3, 18: 12, 20: 24}
+FIGURE cairo1_tiny_bootloader.blake2s.tree2.proof_columns 836
+FIGURE cairo1_tiny_bootloader.blake2s.tree2.sampled_values 1004
+FIGURE cairo1_tiny_bootloader.blake2s.tree2.queried_values 58520
+FIGURE cairo1_tiny_bootloader.blake2s.tree2.decommitment_hashes 984
+FIGURE cairo1_tiny_bootloader.blake2s.tree2.claimed_columns 836
+FIGURE cairo1_tiny_bootloader.blake2s.tree2.log_size_counts {4: 248, 6: 36, 7: 172, 8: 104, 9: 92, 10: 68, 11: 16, 12: 4, 14: 8, 15: 4, 16: 8, 18: 28, 20: 48}
+FIGURE cairo1_tiny_bootloader.blake2s.tree3.proof_columns 8
+FIGURE cairo1_tiny_bootloader.blake2s.tree3.sampled_values 8
+FIGURE cairo1_tiny_bootloader.blake2s.tree3.queried_values 560
+FIGURE cairo1_tiny_bootloader.blake2s.tree3.decommitment_hashes 984
+FIGURE cairo1_tiny_bootloader.blake2s.fri.first_layer.witness 70
+FIGURE cairo1_tiny_bootloader.blake2s.fri.first_layer.decommitment_hashes 914
+FIGURE cairo1_tiny_bootloader.blake2s.fri.inner_layers 19
+FIGURE cairo1_tiny_bootloader.blake2s.fri.inner_layers.witness 914
+FIGURE cairo1_tiny_bootloader.blake2s.fri.inner_layers.decommitment_hashes 5631
+FIGURE cairo1_tiny_bootloader.blake2s.pow.interaction 7094642
+FIGURE cairo1_tiny_bootloader.blake2s.pow.oods 9362
+FIGURE cairo1_tiny_bootloader.blake2s.pow.fri 69183493
+FIGURE cairo1_tiny_bootloader.blake2s.bytes.claim 114629
+FIGURE cairo1_tiny_bootloader.blake2s.bytes.interaction_claim 763
+FIGURE cairo1_tiny_bootloader.blake2s.bytes.commitments 136
+FIGURE cairo1_tiny_bootloader.blake2s.bytes.sampled_values 51960
+FIGURE cairo1_tiny_bootloader.blake2s.bytes.decommitments 125992
+FIGURE cairo1_tiny_bootloader.blake2s.bytes.queried_values 608872
+FIGURE cairo1_tiny_bootloader.blake2s.bytes.fri_proof 226188
+FIGURE cairo1_tiny_bootloader.blake2s.bytes.fri_last_layer_poly 28
+FIGURE cairo1_tiny_bootloader.blake2s.verify_seconds 0.009
+FIGURE cairo1_tiny_bootloader.blake2s.verified yes
+FIGURE cairo1_tiny_bootloader.blake2s.wall 0:02.78
+FIGURE cairo1_tiny_bootloader.blake2s.peak_rss_kb 2050584
+FIGURE cairo0_array_sum.keccak.prove_seconds 54.88
+FIGURE cairo0_array_sum.keccak.proof_bincode.bytes 596164
+FIGURE cairo0_array_sum.keccak.proof_binary.bytes 494371
+FIGURE cairo0_array_sum.keccak.pow_bits 26
+FIGURE cairo0_array_sum.keccak.log_blowup_factor 1
+FIGURE cairo0_array_sum.keccak.n_queries 70
+FIGURE cairo0_array_sum.keccak.fold_step 1
+FIGURE cairo0_array_sum.keccak.log_last_layer_degree_bound 0
+FIGURE cairo0_array_sum.keccak.trace_lifting_log_size 21
+FIGURE cairo0_array_sum.keccak.preprocessed_lifting_log_size 21
+FIGURE cairo0_array_sum.keccak.components_enabled 30
+FIGURE cairo0_array_sum.keccak.trees 4
+FIGURE cairo0_array_sum.keccak.tree0.proof_columns 156
+FIGURE cairo0_array_sum.keccak.tree0.sampled_values 41
+FIGURE cairo0_array_sum.keccak.tree0.queried_values 10920
+FIGURE cairo0_array_sum.keccak.tree0.decommitment_hashes 970
+FIGURE cairo0_array_sum.keccak.tree0.claimed_columns 156
+FIGURE cairo0_array_sum.keccak.tree0.log_size_counts {4: 17, 5: 1, 6: 31, 7: 3, 8: 6, 9: 1, 10: 1, 11: 1, 12: 1, 13: 1, 14: 7, 15: 62, 16: 8, 17: 1, 18: 10, 19: 1, 20: 4}
+FIGURE cairo0_array_sum.keccak.tree1.proof_columns 312
+FIGURE cairo0_array_sum.keccak.tree1.sampled_values 312
+FIGURE cairo0_array_sum.keccak.tree1.queried_values 21840
+FIGURE cairo0_array_sum.keccak.tree1.decommitment_hashes 970
+FIGURE cairo0_array_sum.keccak.tree1.claimed_columns 312
+FIGURE cairo0_array_sum.keccak.tree1.log_size_counts {4: 253, 6: 27, 7: 1, 8: 3, 11: 1, 12: 1, 14: 2, 15: 1, 16: 3, 18: 12, 20: 8}
+FIGURE cairo0_array_sum.keccak.tree2.proof_columns 320
+FIGURE cairo0_array_sum.keccak.tree2.sampled_values 440
+FIGURE cairo0_array_sum.keccak.tree2.queried_values 22400
+FIGURE cairo0_array_sum.keccak.tree2.decommitment_hashes 970
+FIGURE cairo0_array_sum.keccak.tree2.claimed_columns 320
+FIGURE cairo0_array_sum.keccak.tree2.log_size_counts {4: 204, 6: 28, 7: 4, 8: 12, 11: 4, 12: 4, 14: 8, 15: 4, 16: 8, 18: 28, 20: 16}
+FIGURE cairo0_array_sum.keccak.tree3.proof_columns 8
+FIGURE cairo0_array_sum.keccak.tree3.sampled_values 8
+FIGURE cairo0_array_sum.keccak.tree3.queried_values 560
+FIGURE cairo0_array_sum.keccak.tree3.decommitment_hashes 970
+FIGURE cairo0_array_sum.keccak.fri.first_layer.witness 70
+FIGURE cairo0_array_sum.keccak.fri.first_layer.decommitment_hashes 900
+FIGURE cairo0_array_sum.keccak.fri.inner_layers 19
+FIGURE cairo0_array_sum.keccak.fri.inner_layers.witness 900
+FIGURE cairo0_array_sum.keccak.fri.inner_layers.decommitment_hashes 5465
+FIGURE cairo0_array_sum.keccak.pow.interaction 31606531
+FIGURE cairo0_array_sum.keccak.pow.oods 9623
+FIGURE cairo0_array_sum.keccak.pow.fri 9907255
+FIGURE cairo0_array_sum.keccak.bytes.claim 2485
+FIGURE cairo0_array_sum.keccak.bytes.interaction_claim 571
+FIGURE cairo0_array_sum.keccak.bytes.commitments 136
+FIGURE cairo0_array_sum.keccak.bytes.sampled_values 19224
+FIGURE cairo0_array_sum.keccak.bytes.decommitments 124200
+FIGURE cairo0_array_sum.keccak.bytes.queried_values 229288
+FIGURE cairo0_array_sum.keccak.bytes.fri_proof 220204
+FIGURE cairo0_array_sum.keccak.bytes.fri_last_layer_poly 28
+FIGURE cairo0_array_sum.keccak.verify_seconds 0.011
+FIGURE cairo0_array_sum.keccak.verified yes
+FIGURE cairo0_array_sum.keccak.wall 0:55.01
+FIGURE cairo0_array_sum.keccak.peak_rss_kb 2006444
+FIGURE cairo1_tiny_bootloader.keccak.prove_seconds 76.38
+FIGURE cairo1_tiny_bootloader.keccak.proof_bincode.bytes 1131364
+FIGURE cairo1_tiny_bootloader.keccak.proof_binary.bytes 921509
+FIGURE cairo1_tiny_bootloader.keccak.pow_bits 26
+FIGURE cairo1_tiny_bootloader.keccak.log_blowup_factor 1
+FIGURE cairo1_tiny_bootloader.keccak.n_queries 70
+FIGURE cairo1_tiny_bootloader.keccak.fold_step 1
+FIGURE cairo1_tiny_bootloader.keccak.log_last_layer_degree_bound 0
+FIGURE cairo1_tiny_bootloader.keccak.trace_lifting_log_size 21
+FIGURE cairo1_tiny_bootloader.keccak.preprocessed_lifting_log_size 21
+FIGURE cairo1_tiny_bootloader.keccak.components_enabled 42
+FIGURE cairo1_tiny_bootloader.keccak.trees 4
+FIGURE cairo1_tiny_bootloader.keccak.tree0.proof_columns 156
+FIGURE cairo1_tiny_bootloader.keccak.tree0.sampled_values 62
+FIGURE cairo1_tiny_bootloader.keccak.tree0.queried_values 10920
+FIGURE cairo1_tiny_bootloader.keccak.tree0.decommitment_hashes 991
+FIGURE cairo1_tiny_bootloader.keccak.tree0.claimed_columns 156
+FIGURE cairo1_tiny_bootloader.keccak.tree0.log_size_counts {4: 17, 5: 1, 6: 31, 7: 3, 8: 6, 9: 1, 10: 1, 11: 1, 12: 1, 13: 1, 14: 7, 15: 62, 16: 8, 17: 1, 18: 10, 19: 1, 20: 4}
+FIGURE cairo1_tiny_bootloader.keccak.tree1.proof_columns 1114
+FIGURE cairo1_tiny_bootloader.keccak.tree1.sampled_values 1114
+FIGURE cairo1_tiny_bootloader.keccak.tree1.queried_values 77980
+FIGURE cairo1_tiny_bootloader.keccak.tree1.decommitment_hashes 991
+FIGURE cairo1_tiny_bootloader.keccak.tree1.claimed_columns 1114
+FIGURE cairo1_tiny_bootloader.keccak.tree1.log_size_counts {4: 330, 6: 31, 7: 355, 8: 144, 9: 92, 10: 109, 11: 10, 12: 1, 14: 2, 15: 1, 16: 3, 18: 12, 20: 24}
+FIGURE cairo1_tiny_bootloader.keccak.tree2.proof_columns 836
+FIGURE cairo1_tiny_bootloader.keccak.tree2.sampled_values 1004
+FIGURE cairo1_tiny_bootloader.keccak.tree2.queried_values 58520
+FIGURE cairo1_tiny_bootloader.keccak.tree2.decommitment_hashes 991
+FIGURE cairo1_tiny_bootloader.keccak.tree2.claimed_columns 836
+FIGURE cairo1_tiny_bootloader.keccak.tree2.log_size_counts {4: 248, 6: 36, 7: 172, 8: 104, 9: 92, 10: 68, 11: 16, 12: 4, 14: 8, 15: 4, 16: 8, 18: 28, 20: 48}
+FIGURE cairo1_tiny_bootloader.keccak.tree3.proof_columns 8
+FIGURE cairo1_tiny_bootloader.keccak.tree3.sampled_values 8
+FIGURE cairo1_tiny_bootloader.keccak.tree3.queried_values 560
+FIGURE cairo1_tiny_bootloader.keccak.tree3.decommitment_hashes 991
+FIGURE cairo1_tiny_bootloader.keccak.fri.first_layer.witness 70
+FIGURE cairo1_tiny_bootloader.keccak.fri.first_layer.decommitment_hashes 921
+FIGURE cairo1_tiny_bootloader.keccak.fri.inner_layers 19
+FIGURE cairo1_tiny_bootloader.keccak.fri.inner_layers.witness 921
+FIGURE cairo1_tiny_bootloader.keccak.fri.inner_layers.decommitment_hashes 5679
+FIGURE cairo1_tiny_bootloader.keccak.pow.interaction 8657675
+FIGURE cairo1_tiny_bootloader.keccak.pow.oods 107131
+FIGURE cairo1_tiny_bootloader.keccak.pow.fri 55425628
+FIGURE cairo1_tiny_bootloader.keccak.bytes.claim 114629
+FIGURE cairo1_tiny_bootloader.keccak.bytes.interaction_claim 763
+FIGURE cairo1_tiny_bootloader.keccak.bytes.commitments 136
+FIGURE cairo1_tiny_bootloader.keccak.bytes.sampled_values 51960
+FIGURE cairo1_tiny_bootloader.keccak.bytes.decommitments 126888
+FIGURE cairo1_tiny_bootloader.keccak.bytes.queried_values 608872
+FIGURE cairo1_tiny_bootloader.keccak.bytes.fri_proof 228060
+FIGURE cairo1_tiny_bootloader.keccak.bytes.fri_last_layer_poly 28
+FIGURE cairo1_tiny_bootloader.keccak.verify_seconds 0.016
+FIGURE cairo1_tiny_bootloader.keccak.verified yes
+FIGURE cairo1_tiny_bootloader.keccak.wall 1:16.60
+FIGURE cairo1_tiny_bootloader.keccak.peak_rss_kb 2775296
+```
+
+## Step 4: the preprocessed root
+
+`ci.sh preprocessed` reruns step 2's four proofs, then `m1-driver root` computes the preprocessed commitment for the parameters file without proving and compares it with tree 0's root inside each proof.
+
+From the source at the pinned commit (`crates/prover/src/prover.rs:130-185`), the preprocessed tree is the interpolation of the variant's columns (`gen_trace`), committed with blowup `log_blowup_factor` and lifted to `preprocessed_lifting_log_size`. Under `LiftingSizePolicy::Auto` that height is `variant.max_log_trace_size() + log_blowup_factor`. So the root depends on the variant, the Merkle hash, the blowup and the lifting policy, not on the program. Under `Fixed(n)` it depends on `n`. Under `AtLeastPreprocessed` (the policy upstream's circuit registries use) it also depends on the program's trace height, through `max(trace, preprocessed)`.
+
+What an on-chain verifier must pin: `verify_cairo_ex` takes `stark_proof.commitments[0]` from the proof and mixes it into the channel without comparing it to anything (`crates/cairo-air/src/verifier.rs:285-292`). It also takes `preprocessed_trace_variant` and the `PcsConfig` (including `preprocessed_lifting_log_size`) from the proof. UNVERIFIED consequence, by reading only: a prover could commit to preprocessed columns of their choosing and be checked against constraints over those columns. An on-chain verifier must pin the root for the one variant, hash, blowup and lifting height it accepts, and reject a proof whose `commitments[0]`, variant or lifting sizes differ.
+
+Figures: pending.
+
+## Step 5: the recursive route
+
+`ci.sh recursive` builds upstream's `leaf_prover` and `stwo_run_and_prove_recursive_tree` and runs them on upstream's committed test registry `crates/stwo_run_and_prove_recursive_tree/test_data/canonical_small_for_tests_circuit_registry.json`. Upstream commits no full production registry, only `circuit_registry_definitions/production/definition.json`. A full registry would have to be generated first (with `circuit_params --registry`), so this spike does not attempt the production route.
+
+- `leaf_prover` does not take an existing Cairo proof. It runs and proves the leaf simple bootloader itself under the registry's Cairo parameters (test registry: Blake2s, 16 proof-of-work bits, blowup 1, 70 queries, fold step 4, `canonical_small`, `at_least_preprocessed`), then proves the leaf verifier circuit over that proof. The task is our tiny Cairo 1 executable; if that fails, upstream's `simple_output` test task runs instead.
+- The tree binary self-folds the one leaf to a root, first in its default format (`cairo_verifier`: the felt stream for the Cairo circuit verifier, proven under the registry's `cairo_verifier_root` config: 24 proof-of-work bits, blowup 3 (log), 24 queries, fold step 4), then in the `circuit` format (the serialized circuit proof bytes).
+- Root shape from the registry: circuit components `eq` (log size 20), `qm31_ops` (23), `m31_to_u32` (20), `triple_xor` (19) and `blake_g_gate` (23). The root proof's own tree and FRI shape is not printed: the binary only writes serialized bytes, and parsing them needs more driver code.
+
+From the source (`crates/stwo_run_and_prove_recursive_tree/src/fold.rs`), what assumes Blake2s or Poseidon in producing the root:
+
+- `ProofFormat` has only `CairoVerifier` (calls `prove_fold::<Blake2sMerkleChannel>`), `PoseidonCairoVerifier` (`prove_fold::<Poseidon252MerkleChannel>`), `Circuit` and `ApplicativeCircuit` (both `Blake2sMerkleChannel`), at lines 215-295.
+- Each root's circuit hash is checked against the registry: `cairo_verifier_root.blake_circuit_hash` or `poseidon_circuit_hash`. The registry has no Keccak entry.
+- `HashDigest`, used to extract the root and circuit hash, is implemented only for `Blake2sHash` and `Poseidon252Hash` (lines 371-391).
+- The `cairo_verifier` serialisation needs `CairoSerialize` on the hash, which Keccak lacks.
+- The children stay Blake2s: the multiverifier circuit checks its inputs' Merkle paths with Blake2s gates (`blake_g_gate`).
+
+What a Keccak root would need, from the source, with no fork attempted: `prove_fold` is already generic over `MC: MerkleChannel` with `SimdBackend: BackendForChannel<MC>`, which Keccak satisfies. A fork would add a `ProofFormat` variant calling `prove_fold::<Keccak256MerkleChannel>`, a `HashDigest` impl for `Keccak256Hash`, a Keccak root circuit hash in the registry (computed with `compute_circuit_hash::<Keccak256MerkleHasher>`), and an output in the `circuit` byte format or bincode rather than the felt stream. UNVERIFIED: that `prove_circuit_assignment_with_channel` and `compute_circuit_hash` have no Blake2s-only bound further down.
+
 Figures: pending.
