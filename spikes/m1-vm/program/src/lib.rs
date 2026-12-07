@@ -1,19 +1,20 @@
-//! Milestone 1 spike (brief 1.1): upstream's Cairo verifier linked into an SBF program, with a copy
-//! of `aten-verifier`'s `sol_keccak256`-backed Keccak channel. Measurement only: every path returns
-//! an error, so it can never report a proof as accepted.
+//! Milestone 1 spike (brief 1.1b step 1): upstream's Cairo verification without the constraint
+//! evaluation, on SBF, with a copy of `aten-verifier`'s `sol_keccak256`-backed Keccak channel.
+//! Measuring tool only: the constraint value comes from the host (`Layout`), so a pass proves
+//! nothing, and every path returns an error, so it can never report a proof as accepted.
 //!
-//! Instruction data `[0]`: upstream's `verify_cairo_ex`, the accept/reject check.
-//! Instruction data `[1]`: the same verification, copied with a compute-unit log between parts.
-//! Account 0 holds the proof as bincode. `cairo-air` is built at `opt-level = "s"` (see steps.sh).
+//! Account 0 holds the proof as bincode, account 1 the host's `Layout` as bincode.
+//! `cairo-air` is built at the opt-level steps.sh reports.
 
 extern crate alloc;
 
 mod heap;
-mod measured;
+pub mod layout;
 mod syscall_keccak;
+mod verify_core;
 
 use cairo_air::CairoProofForRustVerifier;
-use cairo_air::verifier::verify_cairo_ex;
+use layout::Layout;
 use solana_account_info::{AccountInfo, next_account_info};
 use solana_msg::msg;
 use solana_program_error::{ProgramError, ProgramResult};
@@ -40,18 +41,20 @@ pub fn phase(label: &str) {
 pub fn process_instruction(
     _program_id: &Pubkey,
     accounts: &[AccountInfo],
-    instruction_data: &[u8],
+    _instruction_data: &[u8],
 ) -> ProgramResult {
-    let proof_account = next_account_info(&mut accounts.iter())?;
-    let proof_bytes = proof_account.try_borrow_data()?;
+    let accounts = &mut accounts.iter();
+    let proof_bytes = next_account_info(accounts)?.try_borrow_data()?;
+    let layout_bytes = next_account_info(accounts)?.try_borrow_data()?;
     phase("start");
     let proof: CairoProofForRustVerifier<SolanaKeccak256Hasher> =
         bincode::deserialize(&proof_bytes).map_err(|_| ProgramError::InvalidInstructionData)?;
     phase("decode");
-    let verified = match instruction_data.first() {
-        Some(1) => measured::verify::<SolanaKeccak256MerkleChannel>(proof).map_err(|e| msg!("rejected: {}", e)).is_ok(),
-        _ => verify_cairo_ex::<SolanaKeccak256MerkleChannel>(proof, false).map_err(|e| msg!("rejected: {}", e)).is_ok(),
-    };
+    let layout: Layout = bincode::deserialize(&layout_bytes).map_err(|_| ProgramError::InvalidInstructionData)?;
+    phase("decode_layout");
+    let verified = verify_core::verify::<SolanaKeccak256MerkleChannel>(proof, &layout)
+        .map_err(|e| msg!("rejected: {}", e))
+        .is_ok();
     phase("end");
     heap::log_stats();
     Err(ProgramError::Custom(if verified { ERR_MEASURE_ONLY } else { ERR_REJECTED }))

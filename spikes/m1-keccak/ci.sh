@@ -309,7 +309,7 @@ case "${1:-}" in
   recursive) recursive ;;
   # Brief 1.1 (spikes/m1-vm): step=vm-<name> runs vm_<name> (steps.sh).
   vm-*) source "$SPIKE/../m1-vm/steps.sh"; "$(echo "$1" | tr - _)" ;;
-  *) echo "unknown step '${1:-}' (known: baseline, keccak, preprocessed, recursive, vm-compile, vm-frames, vm-measure)"; exit 2 ;;
+  *) echo "unknown step '${1:-}' (known: baseline, keccak, preprocessed, recursive, vm-compile, vm-frames, vm-measure-core)"; exit 2 ;;
 esac
 
 echo "== figures"
