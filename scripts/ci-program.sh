@@ -26,6 +26,13 @@ sha256sum target/deploy/aten.so target/deploy/aten_profile.so
 readelf -S -W target/deploy/aten.so
 readelf -S -W target/deploy/aten_profile.so
 
+echo "=== 1b. No stack access outside a function's own frame (D12) ==="
+bash scripts/check-stack-frames.sh target/deploy/aten.so
+bash scripts/check-stack-frames.sh target/deploy/aten_profile.so
+# The check must bite: one load from above the frame pointer has to fail it.
+printf 'a:\tstxdw [r10 - 0x10], r1\nb:\tldxdw r1, [r10 + 0x8]\n' > "${RUNNER_TEMP:-/tmp}/frames-bite.dis"
+if bash scripts/check-stack-frames.sh --dis "${RUNNER_TEMP:-/tmp}/frames-bite.dis"; then echo "check-stack-frames did not bite"; exit 1; fi
+
 echo "=== 2. Run host verifier and LiteSVM VM tests ==="
 cargo test --release -p aten-verifier
 (cd tests/vm-tests && cargo test --release -- --nocapture --test-threads=1)
