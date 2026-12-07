@@ -9,7 +9,7 @@ Every VM measurement in this note uses the exact SBF build that `scripts/ci-prog
 | Binary | Size (B) | ELF sections | SHA-256 |
 |---|---:|---:|---|
 | `aten_profile.so` | 704,912 | 9 | `2b2c923f2e6b0b59cb6bbc907c3d9f02444fe61f002fb90581e29440a5e942c7` |
-| `aten.so` | 434,736 | 9 | `cd43fc8e5b9421f7d0c4e627a879e586da229b6b189a239e72b1687c9fae97b2` |
+| `aten.so` | 443,632 | 9 | `245794279b389405f5f3e08b2bb2002342cf66d8a81c8bc547771d73c55280b3` |
 
 ## 2. Fixed payload layout (`crates/aten-verifier/src/split.rs`)
 
