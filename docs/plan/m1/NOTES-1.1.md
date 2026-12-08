@@ -161,3 +161,46 @@ The gate passed again (706,600 bytes, 0 flagged linked, exit 0), the harness bui
 The first VM run then panicked in `solana-program-runtime` 4.3.2 (`vm.rs`, "invalid heap size"): its memory pool hands out buffers of `MAX_HEAP_FRAME_BYTES`, 256 KiB, and slices them to the requested size, so a `heap_size` above 256 KiB cannot be given whatever the `ComputeBudget` says. The chain's limit is the same 256 KiB, and the native run alone peaks at about 4 times that: verification as written does not fit one invocation's heap, which the split design must account for.
 
 To measure anyway, the harness's runtime is patched (`patches/harness/solana-program-runtime-heap.patch`, applied by `steps.sh` to the published 4.3.2 crate): a heap request above 256 KiB gets a fresh buffer of that size. Host tool only; the program and the verifier are unchanged.
+
+### Run 48015959143 (`04e301a`): step 1 of brief 1.1b done
+
+Every figure from the run's `vm_measure_core.log` (artifact `m1-spike-vm-measure-core-48015959143`), Keccak proofs, `cairo-air` at opt-level `s`, program 706,600 bytes, stack-frame gate exit 0 (0 flagged functions linked). This program is a measuring tool and accepts nothing: the constraint value comes from the host, and it returns error 99, never success.
+
+Self-checks, both proofs `selftest ok`: natively upstream accepts the valid proof and rejects the tampered one, and the host's constraint value equals the proof's composition value; in the VM the valid proof returns 99, and the tampered proof and the valid proof with the constraint value plus one both return 1 with "composition OODS value does not match the host's constraint value".
+
+| part (compute units) | `cairo0_array_sum` | `cairo1_tiny_bootloader` |
+|---|---|---|
+| decode (bincode, proof) | 10,655,246 | 13,582,685 |
+| decode_layout | 62,171 | 185,780 |
+| verify_claim | 51,617 | 104,145 |
+| salt_config_log_sizes | 341,676 | 355,876 |
+| commit_preprocessed | 4,144 | 4,144 |
+| claim_mix_into | 111,434 | 4,613,113 |
+| commit_trace | 6,973 | 21,417 |
+| interaction_pow_and_elements | 44,077 | 44,087 |
+| logup_public_data_only | 477,408 | 18,077,601 |
+| count_public_entries | 2,795 | 3,258 |
+| logup_sum (includes the public data's part again) | 478,890 | 18,079,628 |
+| commit_interaction | 10,009 | 20,105 |
+| commit_composition | 10,960 | 10,958 |
+| oods_pow_and_point | 3,057 | 3,050 |
+| mask_points | 1,064,769 | 2,994,200 |
+| extract_composition_oods_eval | 28,724 | 28,699 |
+| verify_values (Merkle and FRI) | 32,370,060 | 59,963,592 |
+| end | 734 | 734 |
+| sum of parts | 45,724,744 | 118,093,072 |
+| transaction total | 46,001,235 | 118,394,617 |
+
+The transaction total also holds the entrypoint and the VM's up-front charge for the 1 GiB heap. Without `decode`, `decode_layout` and `end`, the parts sum to 35,006,593 and 104,323,873; `verify_values` is 92.5% and 57.5% of that. `logup_public_data_only` is computed only to measure it and is not part of verification, so verification without it and without decoding is 34,529,185 and 86,246,272.
+
+Heap (bump allocator, never frees): `cairo0_array_sum` used 6,178,264 bytes, peak live 994,564, 15,436 allocations; `cairo1_tiny_bootloader` used 13,243,352, peak live 2,582,442, 32,532 allocations. Native (upstream `verify_cairo` on the host, with components and constraints): peak live 1,047,414 and 2,446,881 bytes, 18,181 and 39,610 allocations. The chain's heap limit is 256 KiB (262,144 bytes); peak live is 3.8 and 9.9 times that.
+
+Layout sent from the host: 11,452 and 33,092 bytes; trace columns 312 and 1,114 (one mask point each), interaction columns 320 and 836 (440 and 1,004 mask points), preprocessed columns read 41 and 62, composition log degree bound 21 for both.
+
+What this says for the split, before any constraint is evaluated:
+
+- One `verify_values` call (Merkle and FRI) costs 32.4 and 60.0 million units, 33 and 60 transactions at the brief's 1,000,000 per transaction; it has to be split itself, by tree and by FRI layer, which brief 1.1's next part measures.
+- Decoding the whole proof with bincode costs 10.7 and 13.6 million units. A split verifier that reads proof fields in place from the account, rather than decoding all of it in each transaction, avoids most of that.
+- The public data's lookup sum grows with public memory (83 entries: 0.48 million; 3,197 entries: 18.1 million) and is computed twice by upstream's `logup_sum`, once alone here for the figure; for the bootloader proof it is the second largest part.
+- `claim_mix_into` is 4.6 million for the bootloader proof (its claim is 114,629 bytes in bincode against 2,485).
+- No single call fits the chain's 256 KiB heap, even without the constraints.
