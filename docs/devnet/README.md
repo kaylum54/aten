@@ -13,6 +13,17 @@ Devnet is a test cluster. The program here is upgradeable by a devnet key, unaud
 | Checked | `solana program dump` of the deployed program gives the same hash as the build that CI run `47751639940` tested. |
 | Cluster | Agave 4.5.0-rc.1 |
 
+### Upgrade 1 (8 December 2026): step 1.3, upload to 2 MiB
+
+| | |
+|---|---|
+| Slot | 530,746,277, signature `4LHLkioddVcxrrhmS5ikKm1PjsnbX7hNwgRKTMMg37aET4XUYNHd3PfAmFhX1ctshZKxdVgVve26S47NCQv88EnU` |
+| Build | `main` at `c6dec1c`, SBPF v3, 527,832 bytes, SHA-256 `34ade8a9b222829939692de1d5e0454dcce2683e765f166c041b3a6888c6fd65` |
+| Checked | The local build, CI run 47770801158 and `solana program dump` after the upgrade give the same hash. Program data grew by 200 bytes; the wallet paid 3,140,000 lamports in all, most of it the added rent. |
+| Smoke test | `aten-cli verify` on `wide_fib_cairo_log5.bincode` (23,788 bytes): `Accepted`, 14 of 14 steps, 43 transactions, 225,000 lamports in fees, rent of 80,674,750 lamports locked and returned, 100 s through the public RPC. |
+
+The state account and buffer of the first verification below were written by the earlier build and are unchanged.
+
 ## First verification (7 December 2026)
 
 The largest test proof, `tests/fixtures/wide_fib_cairo_log14.bincode` (147,516 bytes, 64 columns by 2^14 rows, Cairo's default security settings), uploaded and verified with `aten-cli` and left in place.
