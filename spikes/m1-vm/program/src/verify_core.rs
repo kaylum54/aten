@@ -22,12 +22,11 @@ use cairo_air::relations::CommonLookupElements;
 use cairo_air::verifier::{INTERACTION_POW_BITS, verify_claim};
 use core::hint::black_box;
 use num_traits::Zero;
-use serde::de::DeserializeOwned;
 use solana_msg::msg;
 use stwo::core::channel::{Channel, MerkleChannel};
 use stwo::core::circle::CirclePoint;
 use stwo::core::fields::qm31::{SECURE_EXTENSION_DEGREE, SecureField};
-use stwo::core::fri::{CirclePolyDegreeBound, FriLayerProof, FriVerifier};
+use stwo::core::fri::{CirclePolyDegreeBound, FriVerifier};
 use stwo::core::pcs::quotients::{
     ColumnSampleBatch, CommitmentSchemeProof, PointSample, accumulate_row_quotients,
     build_samples_with_randomness_and_periodicity, quotient_constants,
@@ -38,12 +37,11 @@ use stwo::core::poly::circle::CanonicCoset;
 use stwo::core::proof::StarkProof;
 use stwo::core::proof_of_work::OODS_POW_BITS;
 use stwo::core::utils::bit_reverse_index;
-use stwo::core::vcs_lifted::verifier::MerkleDecommitmentLifted;
 use stwo::core::verifier::{COMPOSITION_LOG_SPLIT, PREPROCESSED_TRACE_IDX};
 use stwo_cairo_common::memory::LOG_MEMORY_ADDRESS_BOUND;
 use stwo_cairo_common::preprocessed_columns::preprocessed_trace::PreProcessedTraceVariant;
 
-use crate::in_place::{InPlace, placeholder};
+use crate::in_place::{InPlace, RawHash, placeholder};
 use crate::layout::Layout;
 use crate::{phase, public_logup, state};
 
@@ -61,8 +59,7 @@ pub struct ProofParts<'a, H: stwo::core::vcs_lifted::merkle_hasher::MerkleHasher
 
 pub fn verify<MC: MerkleChannel>(proof: ProofParts<'_, MC::H>, layout: Layout) -> Result<(), &'static str>
 where
-    MerkleDecommitmentLifted<MC::H>: DeserializeOwned,
-    FriLayerProof<MC::H>: DeserializeOwned,
+    MC::H: RawHash,
 {
     let ProofParts {
         claim,
@@ -172,8 +169,7 @@ fn oods_and_values<MC: MerkleChannel>(
     commitment_scheme_verifier: &mut CommitmentSchemeVerifier<MC>,
 ) -> Result<(), &'static str>
 where
-    MerkleDecommitmentLifted<MC::H>: DeserializeOwned,
-    FriLayerProof<MC::H>: DeserializeOwned,
+    MC::H: RawHash,
 {
     let n_preprocessed_columns =
         commitment_scheme_verifier.trees[PREPROCESSED_TRACE_IDX].column_log_sizes.len();
@@ -249,8 +245,7 @@ fn verify_values<MC: MerkleChannel>(
     channel: &mut MC::C,
 ) -> Result<(), &'static str>
 where
-    MerkleDecommitmentLifted<MC::H>: DeserializeOwned,
-    FriLayerProof<MC::H>: DeserializeOwned,
+    MC::H: RawHash,
 {
     channel.mix_felts(&proof.sampled_values.clone().flatten_cols());
     let random_coeff = channel.draw_secure_felt();

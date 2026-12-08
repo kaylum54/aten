@@ -2,8 +2,9 @@
 //! the bincode bytes once, keeps the small fields, and records where each tree's decommitment, each
 //! queried column and each FRI layer proof start. Each part of `verify_values` then reads only its
 //! own bytes and drops them when done. The values read are the ones `bincode::deserialize` would
-//! produce: the same decoder is used for every structured field, and a queried value is
-//! `M31(pub u32)` with derived serde, four little-endian bytes with no check to keep.
+//! produce: the same decoder is used for every structured field except the plain ones read as
+//! bytes, each with derived serde and no check to keep: a queried value `M31(pub u32)` (four
+//! little-endian bytes), a FRI witness value (four of them) and a hash `Keccak256Hash(pub [u8; 32])`.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -14,14 +15,18 @@ use num_traits::Zero;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use solana_program_error::ProgramError;
+use stwo::core::fields::cm31::CM31;
 use stwo::core::fields::m31::{BaseField, M31};
-use stwo::core::fields::qm31::SecureField;
+use stwo::core::fields::qm31::{QM31, SecureField};
 use stwo::core::fri::{FriLayerProof, FriProof};
 use stwo::core::pcs::TreeVec;
 use stwo::core::pcs::quotients::CommitmentSchemeProof;
 use stwo::core::proof::StarkProof;
 use stwo::core::vcs_lifted::merkle_hasher::MerkleHasherLifted;
+use stwo::core::vcs::keccak256_hash::Keccak256Hash;
 use stwo::core::vcs_lifted::verifier::MerkleDecommitmentLifted;
+
+use crate::syscall_keccak::SolanaKeccak256Hasher;
 
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
 
@@ -58,8 +63,23 @@ fn skip_vec(r: &mut &[u8], item_bytes: usize) -> Result<usize, ProgramError> {
     Ok(n)
 }
 
+/// A hasher whose hash is its bytes as the encoder writes them, so it can be read without serde.
+pub trait RawHash: MerkleHasherLifted {
+    fn from_bytes(bytes: &[u8]) -> Option<Self::Hash>;
+}
+
+/// `Keccak256Hash(pub [u8; 32])` with derived serde: bincode writes the 32 bytes as they are.
+impl RawHash for SolanaKeccak256Hasher {
+    fn from_bytes(bytes: &[u8]) -> Option<Keccak256Hash> {
+        bytes.try_into().ok().map(Keccak256Hash)
+    }
+}
+
 pub struct InPlace<'a> {
     bytes: &'a [u8],
+    /// Encoded sizes of a hash and of a field element, from the encoder (`walk`).
+    hash: usize,
+    felt: usize,
     decommitments: Vec<usize>,
     /// Per tree, per column: the offset of the column's first value and its number of values.
     columns: Vec<Vec<(usize, usize)>>,
@@ -72,11 +92,39 @@ impl InPlace<'_> {
         (self.decommitments.len(), self.columns.len())
     }
 
-    pub fn decommitment<H: MerkleHasherLifted>(&self, tree: usize) -> Result<MerkleDecommitmentLifted<H>, ProgramError>
-    where
-        MerkleDecommitmentLifted<H>: DeserializeOwned,
-    {
-        Ok(*at(&self.bytes[self.decommitments[tree]..])?)
+    /// The length prefix of the `Vec` at `offset`, and where its items start.
+    fn len_at(&self, offset: usize) -> Result<(usize, usize), ProgramError> {
+        let prefix = self.bytes.get(offset..offset + 8).ok_or(BAD)?;
+        let n = usize::try_from(u64::from_le_bytes(prefix.try_into().unwrap())).map_err(|_| BAD)?;
+        Ok((n, offset + 8))
+    }
+
+    /// The `Vec<Hash>` at `offset` copied hash by hash (item 3 (d): serde reads a hash as 32
+    /// separate `u8`s), and the offset after it.
+    fn hashes<H: RawHash>(&self, offset: usize) -> Result<(Vec<H::Hash>, usize), ProgramError> {
+        let (n, start) = self.len_at(offset)?;
+        let end = n.checked_mul(self.hash).and_then(|len| len.checked_add(start)).ok_or(BAD)?;
+        let hashes = self.bytes.get(start..end).ok_or(BAD)?.chunks_exact(self.hash).map(H::from_bytes);
+        Ok((hashes.collect::<Option<_>>().ok_or(BAD)?, end))
+    }
+
+    /// The `Vec<SecureField>` at `offset`: `QM31(CM31(M31, M31), CM31(M31, M31))` with derived
+    /// serde, four little-endian `u32`s with no range check, as `value` reads a base field element.
+    fn felts(&self, offset: usize) -> Result<(Vec<SecureField>, usize), ProgramError> {
+        if self.felt != 16 {
+            return Err(BAD);
+        }
+        let (n, start) = self.len_at(offset)?;
+        let end = n.checked_mul(16).and_then(|len| len.checked_add(start)).ok_or(BAD)?;
+        let felt = |c: &[u8]| {
+            let m = |i: usize| M31(u32::from_le_bytes(c[4 * i..4 * i + 4].try_into().unwrap()));
+            QM31(CM31(m(0), m(1)), CM31(m(2), m(3)))
+        };
+        Ok((self.bytes.get(start..end).ok_or(BAD)?.chunks_exact(16).map(felt).collect(), end))
+    }
+
+    pub fn decommitment<H: RawHash>(&self, tree: usize) -> Result<MerkleDecommitmentLifted<H>, ProgramError> {
+        Ok(MerkleDecommitmentLifted { hash_witness: self.hashes::<H>(self.decommitments[tree])?.0 })
     }
 
     /// One tree's queried values, as `ColumnVec<Vec<BaseField>>`.
@@ -95,12 +143,12 @@ impl InPlace<'_> {
     }
 
     /// The first FRI layer's proof (`None`) or inner layer `j`'s.
-    pub fn layer<H: MerkleHasherLifted>(&self, j: Option<usize>) -> Result<FriLayerProof<H>, ProgramError>
-    where
-        FriLayerProof<H>: DeserializeOwned,
-    {
+    pub fn layer<H: RawHash>(&self, j: Option<usize>) -> Result<FriLayerProof<H>, ProgramError> {
         let offset = j.map_or(self.first_layer, |j| self.inner_layers[j]);
-        Ok(*at(&self.bytes[offset..])?)
+        let (fri_witness, offset) = self.felts(offset)?;
+        let (hash_witness, offset) = self.hashes::<H>(offset)?;
+        let commitment = H::from_bytes(self.bytes.get(offset..offset + self.hash).ok_or(BAD)?).ok_or(BAD)?;
+        Ok(FriLayerProof { fri_witness, decommitment: MerkleDecommitmentLifted { hash_witness }, commitment })
     }
 }
 
@@ -120,8 +168,6 @@ pub fn walk<'a, H: MerkleHasherLifted>(
     r: &mut &'a [u8],
 ) -> Result<(Box<StarkProof<H>>, InPlace<'a>), ProgramError>
 where
-    MerkleDecommitmentLifted<H>: DeserializeOwned,
-    FriLayerProof<H>: DeserializeOwned,
     TreeVec<H::Hash>: DeserializeOwned + Serialize,
     H::Hash: DeserializeOwned + Serialize,
 {
@@ -172,5 +218,5 @@ where
         queried_values: TreeVec::new(vec![]),
         fri_proof: FriProof { first_layer: placeholder(first), inner_layers: inner, last_layer_poly, proof_of_work },
     });
-    Ok((Box::new(skeleton), InPlace { bytes, decommitments, columns, first_layer, inner_layers }))
+    Ok((Box::new(skeleton), InPlace { bytes, hash, felt, decommitments, columns, first_layer, inner_layers }))
 }
