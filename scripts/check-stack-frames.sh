@@ -44,7 +44,9 @@ awk -v ARG_BYTES=256 '
   {
     if (reg != "" && match($0, /add64 r[0-9]+, -?(0x)?[0-9a-f]+$/)) {
       split(substr($0, RSTART), p, /[ ,]+/)
-      if (p[2] == reg) { v = num(p[3]); if (v >= 0 || v < -4096) { bad++; if (shown++ < 10) print "  address outside the frame: " $0 } }
+      # A loop over an array from its top end keeps its base one element below the array, so an
+      # address up to 8 bytes under the frame is allowed; it is never read at that bias (run 47772054851).
+      if (p[2] == reg) { v = num(p[3]); if (v >= 0 || v < -4104) { bad++; if (shown++ < 10) print "  address outside the frame: " $0 } }
     }
     reg = ""
     if (match($0, /mov64 r[0-9]+, r10$/)) { split(substr($0, RSTART), q, /[ ,]+/); reg = q[2] }

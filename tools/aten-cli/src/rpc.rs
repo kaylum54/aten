@@ -4,6 +4,8 @@
 //! `getMinimumBalanceForRentExemption`, `getLatestBlockhash`, `getBlockHeight`,
 //! `getAccountInfo`, `sendTransaction`, `getSignatureStatuses`, and `getTransaction`.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,7 +31,8 @@ pub struct RpcAccount {
 #[derive(Clone, Debug, Default)]
 pub struct ConfirmedTx {
     pub signature: String,
-    pub fee: u64,
+    /// `None` when the RPC had no record of the transaction to read its fee from.
+    pub fee: Option<u64>,
     pub compute_units: Option<u64>,
     pub logs: Vec<String>,
 }
@@ -58,6 +61,8 @@ pub struct RpcClient {
     url: String,
     agent: ureq::Agent,
     next_id: AtomicU64,
+    /// HTTP requests made, by method, counting each retry after a 429.
+    requests: Mutex<BTreeMap<String, u64>>,
 }
 
 impl RpcClient {
@@ -69,7 +74,13 @@ impl RpcClient {
             url,
             agent,
             next_id: AtomicU64::new(1),
+            requests: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// HTTP requests made so far, by method.
+    pub fn request_counts(&self) -> BTreeMap<String, u64> {
+        self.requests.lock().unwrap().clone()
     }
 
     fn call_raw(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -84,6 +95,7 @@ impl RpcClient {
         // this way was not processed, and a resent transaction is deduplicated by its signature.
         let mut waits = 0u64;
         let resp = loop {
+            *self.requests.lock().unwrap().entry(method.to_string()).or_default() += 1;
             match self.agent.post(&self.url).send_json(&body) {
                 Err(ureq::Error::Status(429, _)) if waits < 20 => {
                     waits += 1;
@@ -185,28 +197,21 @@ impl RpcClient {
         }))
     }
 
-    /// Sends a signed legacy transaction and polls until it reaches `confirmed` or `finalized`,
-    /// or until its blockhash expires / preflight fails.
-    pub fn send_and_confirm(
-        &self,
-        tx: &Transaction,
-        last_valid_block_height: u64,
-    ) -> Result<ConfirmedTx, TxFailure> {
-        let wire = encode_legacy_tx(tx);
-        let b64 = BASE64.encode(&wire);
+    /// Sends a signed legacy transaction once, with preflight, and returns its signature.
+    /// `rpc_resends` lets the RPC node resend it until its blockhash expires; without it the
+    /// caller rebroadcasts.
+    pub fn send_transaction(&self, tx: &Transaction, rpc_resends: bool) -> Result<String, TxFailure> {
+        let b64 = BASE64.encode(encode_legacy_tx(tx));
+        let mut config = json!({
+            "encoding": "base64",
+            "skipPreflight": false,
+            "preflightCommitment": "confirmed",
+        });
+        if !rpc_resends {
+            config["maxRetries"] = json!(0);
+        }
         let resp = self
-            .call_raw(
-                "sendTransaction",
-                json!([
-                    b64,
-                    {
-                        "encoding": "base64",
-                        "skipPreflight": false,
-                        "preflightCommitment": "confirmed",
-                        "maxRetries": 0
-                    }
-                ]),
-            )
+            .call_raw("sendTransaction", json!([b64, config]))
             .map_err(|e| TxFailure {
                 custom_code: None,
                 summary: e,
@@ -245,16 +250,40 @@ impl RpcClient {
             });
         }
 
-        let sig = resp
-            .get("result")
+        resp.get("result")
             .and_then(|v| v.as_str())
+            .map(ToString::to_string)
             .ok_or_else(|| TxFailure {
                 custom_code: None,
                 summary: format!("sendTransaction missing signature: {resp}"),
                 logs: Vec::new(),
                 expired_or_dropped: true,
-            })?
-            .to_string();
+            })
+    }
+
+    /// Statuses of up to 256 signatures in one request: `null` for one the node has not seen.
+    pub fn get_signature_statuses(&self, sigs: &[&str]) -> Result<Vec<Value>, String> {
+        let res = self.call(
+            "getSignatureStatuses",
+            json!([sigs, { "searchTransactionHistory": false }]),
+        )?;
+        let statuses = res
+            .get("value")
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == sigs.len())
+            .ok_or_else(|| format!("getSignatureStatuses: not one status per signature: {res}"))?;
+        Ok(statuses.clone())
+    }
+
+    /// Sends a signed legacy transaction and polls until it reaches `confirmed` or `finalized`,
+    /// or until its blockhash expires / preflight fails.
+    pub fn send_and_confirm(
+        &self,
+        tx: &Transaction,
+        last_valid_block_height: u64,
+    ) -> Result<ConfirmedTx, TxFailure> {
+        let b64 = BASE64.encode(encode_legacy_tx(tx));
+        let sig = self.send_transaction(tx, false)?;
 
         // Poll getSignatureStatuses until confirmed/finalized or blockhash expires.
         let started = Instant::now();
@@ -288,8 +317,9 @@ impl RpcClient {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if conf == "confirmed" || conf == "finalized" {
-                    let (logs, fee, compute_units) =
-                        self.fetch_tx_meta_with_retry(&sig).unwrap_or((Vec::new(), 5_000, None));
+                    let (logs, fee, compute_units) = self
+                        .fetch_tx_meta_with_retry(&sig)
+                        .map_or((Vec::new(), None, None), |(l, f, c)| (l, Some(f), c));
                     return Ok(ConfirmedTx {
                         signature: sig,
                         fee,
@@ -376,7 +406,7 @@ impl RpcClient {
         Ok((logs, fee, cu))
     }
 
-    fn fetch_tx_meta_with_retry(&self, sig: &str) -> Result<(Vec<String>, u64, Option<u64>), String> {
+    pub fn fetch_tx_meta_with_retry(&self, sig: &str) -> Result<(Vec<String>, u64, Option<u64>), String> {
         for _ in 0..10 {
             if let Ok(meta) = self.fetch_tx_meta(sig) {
                 return Ok(meta);
@@ -432,7 +462,9 @@ mod tests {
                 stream.write_all(answer.as_bytes()).unwrap();
             }
         });
-        assert_eq!(RpcClient::new(url).get_block_height(), Ok(7654));
+        let rpc = RpcClient::new(url);
+        assert_eq!(rpc.get_block_height(), Ok(7654));
+        assert_eq!(rpc.request_counts(), BTreeMap::from([("getBlockHeight".to_string(), 2)]));
         server.join().unwrap();
     }
 

@@ -32,9 +32,31 @@ Options:
 - `--keep`: keep the sealed buffer and Accepted state accounts open instead of closing them and reclaiming rent.
 - `--force`: skip native host split verification before sending transactions. By default `aten-cli` runs every step of `aten_verifier::split` locally and refuses to spend fees on an invalid proof.
 - `--priority-micro-lamports <u64>`: attach a `SetComputeUnitPrice` instruction to each transaction (default `0`, no priority fee). When non-zero, `Write` chunks shrink automatically from `1,023` bytes to `979` bytes so every transaction stays at or below Solana's `1,232`-byte packet limit.
-- `--concurrency <n>`: maximum concurrent in-flight `Write` chunk transactions (default `8`). Lost or expired chunk confirmations are retried automatically. When the RPC answers 429 (rate limit) the client waits and asks again; on the public devnet RPC use `--concurrency 2` and expect the largest proof to take about a quarter of an hour.
+- `--concurrency <n>`: how many `sendTransaction` requests for `Write` chunks run at once (default `8`). When the RPC answers 429 (rate limit) the client waits and asks again; on the public devnet RPC use `--concurrency 2`.
 - `--max-steps <n>`: stop after submitting `<n>` `VerifyStep` transactions without closing accounts (useful for testing interruption and resume).
 - `--dry-run`: run native preflight, build every transaction using throwaway in-memory keypairs, verify every wire size against `1,232` bytes, and print sizes and base fee totals without touching the network or any keypair file.
+
+## How the upload is sent
+
+`Write` chunks go out in windows of 128. Each window uses one blockhash (one `getLatestBlockhash`), sends its 128 transactions, then reads their statuses with one `getSignatureStatuses` request a second until each is `confirmed`. The RPC node resends each transaction until its blockhash expires. Once the blockhash has expired, a status the node no longer reports may belong to a `Write` that landed and dropped out of its cache, so the client reads the buffer: a chunk whose bytes are already there counts as landed, and only the others go into a later window. Writing the same bytes twice leaves the buffer unchanged. A chunk refused at preflight or failed on chain stops the upload with its error code. The fee of one `Write` is read once with `getTransaction` and counted for every confirmed `Write`, since all of them have the same signer and instructions.
+
+As soon as `InitBuffer` lands, the client prints `buffer=<address>` and, on stderr, the `resume` command that finishes the upload, so the address of a funded buffer is known even if the run stops before `Seal`.
+
+At the end every command prints `total_fee_lamports` and `fee_unknown_txs`: the number of transactions that landed but whose fee the RPC could not report (no `getTransaction` record, or a `Write` found in the buffer rather than by its status). Those fees are not in `total_fee_lamports`. It also prints `rpc_requests`, the number of HTTP requests it made, and one `rpc.<method>` line per method. A request repeated after a 429 answer counts again.
+
+`InitBuffer` and `Seal` each request `1,400,000` CU: at a megabyte they need about `426,000` and `567,000`.
+
+## Upload any file
+
+```bash
+aten-cli upload \
+  --url http://127.0.0.1:8899 \
+  --keypair /path/to/payer.json \
+  --program <PROGRAM_ID> \
+  --file blob.bin
+```
+
+`upload` puts the bytes of `--file` (up to `2,097,152` bytes) in a fresh buffer and seals it, with no proof check. It prints `buffer`, the `sealed_hash` read from the account and the `client_hash` it computed with Keccak-256 over the same bytes, and fails if they differ. It then closes the buffer unless `--keep` is given. It takes `--priority-micro-lamports` and `--concurrency` as above.
 
 ## Check a state account as a third party
 
@@ -65,7 +87,7 @@ aten-cli resume \
 
 `resume` inspects the on-chain accounts and continues from whatever state they hold:
 
-- If the buffer is still `Open`, pass `--proof <file>` to re-upload chunks idempotently and seal it.
+- If the buffer is still `Open`, pass `--proof <file>`: `resume` reads the buffer, writes only the chunks whose bytes on chain differ from the file, and seals it.
 - If `--state` is omitted on a `Sealed` buffer, `resume` creates a fresh state account and sends `BeginVerify`.
 - During `VerifyStep`, `aten-cli` reads `next_step` before every transaction. If a submission fails because another payer already advanced the counter, `aten-cli` treats that advance as progress and continues. Any verifier, buffer, or binding error stops the run immediately and prints the custom error code and name.
 - When `Accepted` is reached and `--keep` is absent, `resume` closes the state and buffer only if the given keypair matches `state.creator` / `buffer.authority`.
@@ -86,7 +108,7 @@ What `Accepted` does not mean:
 
 ## Measured costs
 
-Figures below were measured against a real `solana-test-validator` (Agave 4.4.2) on a clean Ubuntu GitHub runner: CI run `47751639940`, branch `t3/sbpf-v3`, the SBPF v3 build of `aten.so` (`527,632` B, SHA-256 `ef85b353fd4c33af06c6f9b4c049b72cb49093737566e7a2a78281a3399957f5`), `priority=0`, all 6 scenarios passing. Totals include closing both accounts.
+These figures predate step 1.3 (the windowed `Write` sender); the megabyte upload's figures are in `docs/plan/m1/NOTES-1.3.md`. Figures below were measured against a real `solana-test-validator` (Agave 4.4.2) on a clean Ubuntu GitHub runner: CI run `47751639940`, branch `t3/sbpf-v3`, the SBPF v3 build of `aten.so` (`527,632` B, SHA-256 `ef85b353fd4c33af06c6f9b4c049b72cb49093737566e7a2a78281a3399957f5`), `priority=0`, all 6 scenarios passing. Totals include closing both accounts.
 
 | Fixture | Proof (B) | Write txs (1,023 B) | VerifyStep txs | Total txs | Base fee (lamports) | Rent locked (lamports, returned on close) | Validator wall (s) | Largest step CU |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -94,4 +116,4 @@ Figures below were measured against a real `solana-test-validator` (Agave 4.4.2)
 | `wide_fib_cairo_defaults` (`log 10`) | 72,220 | 71 | 23 | 99 | 505,000 | 555,282,720 | 14.66 | 1,006,081 |
 | `wide_fib_cairo_log14` (`log 14`) | 147,516 | 145 | 31 | 181 | 915,000 | 1,079,454,240 | 22.21 | 1,005,117 |
 
-Every step transaction requests `1,400,000` CU and a `256 KiB` heap frame. Rent locked in the buffer and state accounts is returned in full when closed (default behavior without `--keep`).
+Every step transaction requests `1,400,000` CU and a `256 KiB` heap frame. Since step 1.3 `Seal` also requests `1,400,000` CU, like `InitBuffer`. With `--priority-micro-lamports` set, the priority fee is charged on the requested units whatever the transaction uses: at `1,000,000` micro-lamports a unit, `Seal` pays `1,400,000` lamports of priority fee, against `200,000` before step 1.3. Rent locked in the buffer and state accounts is returned in full when closed (default behavior without `--keep`).

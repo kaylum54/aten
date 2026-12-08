@@ -63,6 +63,13 @@ fn init_rejects_nonzero_account() {
         d[at] = 1;
         rejects(&mut d, NotZeroed, |d| init(d, &A, 10));
     }
+    // The block scan: each word of the first block, the last block and the remainder.
+    // 96 bytes: three 32-byte blocks, no remainder; 82 bytes: two blocks and an 18-byte remainder.
+    for (total_len, at) in [(18, 0), (18, 8), (18, 16), (18, 24), (18, 95), (4, 0), (4, 63), (4, 64), (4, 81)] {
+        let mut d = account(total_len);
+        d[at] = 1;
+        rejects(&mut d, NotZeroed, |d| init(d, &A, total_len));
+    }
 }
 
 #[test]
@@ -77,6 +84,10 @@ fn init_rejects_total_len_above_max() {
     rejects(&mut d, BadTotalLen, |d| init(d, &A, MAX_PROOF_LEN + 1));
     let mut d = account(MAX_PROOF_LEN);
     assert_eq!(init(&mut d, &A, MAX_PROOF_LEN), Ok(()));
+    // Checked before the all-zero scan, so an oversized claim never pays for a scan.
+    let mut d = open(4);
+    rejects(&mut d, BadTotalLen, |d| init(d, &A, MAX_PROOF_LEN + 1));
+    rejects(&mut d, BadTotalLen, |d| init(d, &A, 0));
 }
 
 #[test]
