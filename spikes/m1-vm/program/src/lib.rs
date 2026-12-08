@@ -9,15 +9,13 @@
 extern crate alloc;
 
 mod heap;
+mod in_place;
 pub mod layout;
 mod syscall_keccak;
 mod verify_core;
 
-use alloc::boxed::Box;
-
-use bincode::Options;
+use in_place::next;
 use layout::Layout;
-use serde::{Deserialize, Deserializer};
 use solana_account_info::{AccountInfo, next_account_info};
 use solana_msg::msg;
 use solana_program_error::{ProgramError, ProgramResult};
@@ -50,12 +48,6 @@ pub fn state(bytes: usize) {
     msg!("state: {}", bytes);
 }
 
-/// The next value from the proof bytes, on the heap; not inlined, so each type decodes in its own frame.
-#[inline(never)]
-fn next<'de, T: Deserialize<'de>, D: Deserializer<'de>>(de: D) -> Result<Box<T>, ProgramError> {
-    T::deserialize(de).map(Box::new).map_err(|_| ProgramError::InvalidInstructionData)
-}
-
 pub fn process_instruction(
     _program_id: &Pubkey,
     accounts: &[AccountInfo],
@@ -66,23 +58,27 @@ pub fn process_instruction(
     let layout_bytes = next_account_info(accounts)?.try_borrow_data()?;
     phase("start");
     // `CairoProofForRustVerifier` field by field, as bincode::deserialize reads a struct: its
-    // fields in order, fixint encoding, trailing bytes allowed. Whole, it overran the frame.
-    let de = &mut bincode::Deserializer::from_slice(
-        &proof_bytes,
-        bincode::DefaultOptions::new().with_fixint_encoding().allow_trailing_bytes(),
-    );
-    let proof = ProofParts::<SolanaKeccak256Hasher> {
-        claim: next(&mut *de)?,
-        interaction_pow: *next::<u64, _>(&mut *de)?,
-        interaction_claim: next(&mut *de)?,
-        stark_proof: next(&mut *de)?,
-        channel_salt: *next::<u32, _>(&mut *de)?,
-        preprocessed_trace_variant: *next(&mut *de)?,
+    // fields in order, fixint encoding, trailing bytes allowed. The stark proof's large fields stay
+    // in the account and are read in place by the part that needs them (in_place.rs).
+    let bytes: &[u8] = &proof_bytes;
+    let r = &mut &bytes[..];
+    let claim = next(r)?;
+    let interaction_pow = *next::<u64>(r)?;
+    let interaction_claim = next(r)?;
+    let (stark_proof, in_place) = in_place::walk::<SolanaKeccak256Hasher>(bytes, r)?;
+    let proof = ProofParts {
+        claim,
+        interaction_pow,
+        interaction_claim,
+        stark_proof,
+        channel_salt: *next::<u32>(r)?,
+        preprocessed_trace_variant: *next(r)?,
+        in_place,
     };
     phase("decode");
-    let layout: Layout = bincode::deserialize(&layout_bytes).map_err(|_| ProgramError::InvalidInstructionData)?;
+    let layout: Layout = *next(&mut &layout_bytes[..])?;
     phase("decode_layout");
-    let verified = verify_core::verify::<SolanaKeccak256MerkleChannel>(proof, &layout)
+    let verified = verify_core::verify::<SolanaKeccak256MerkleChannel>(proof, layout)
         .map_err(|e| msg!("rejected: {}", e))
         .is_ok();
     phase("end");

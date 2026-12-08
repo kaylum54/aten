@@ -22,12 +22,12 @@ use cairo_air::relations::CommonLookupElements;
 use cairo_air::verifier::{INTERACTION_POW_BITS, verify_claim};
 use core::hint::black_box;
 use num_traits::Zero;
+use serde::de::DeserializeOwned;
 use solana_msg::msg;
 use stwo::core::channel::{Channel, MerkleChannel};
 use stwo::core::circle::CirclePoint;
-use stwo::core::fields::m31::BaseField;
 use stwo::core::fields::qm31::{SECURE_EXTENSION_DEGREE, SecureField};
-use stwo::core::fri::{CirclePolyDegreeBound, FriVerifier};
+use stwo::core::fri::{CirclePolyDegreeBound, FriLayerProof, FriVerifier};
 use stwo::core::pcs::quotients::{
     ColumnSampleBatch, CommitmentSchemeProof, PointSample, accumulate_row_quotients,
     build_samples_with_randomness_and_periodicity, quotient_constants,
@@ -38,24 +38,32 @@ use stwo::core::poly::circle::CanonicCoset;
 use stwo::core::proof::StarkProof;
 use stwo::core::proof_of_work::OODS_POW_BITS;
 use stwo::core::utils::bit_reverse_index;
+use stwo::core::vcs_lifted::verifier::MerkleDecommitmentLifted;
 use stwo::core::verifier::{COMPOSITION_LOG_SPLIT, PREPROCESSED_TRACE_IDX};
 use stwo_cairo_common::memory::LOG_MEMORY_ADDRESS_BOUND;
 use stwo_cairo_common::preprocessed_columns::preprocessed_trace::PreProcessedTraceVariant;
 
+use crate::in_place::{InPlace, placeholder};
 use crate::layout::Layout;
 use crate::{phase, state};
 
-/// The fields of `CairoProofForRustVerifier`, in its order, the large ones on the heap.
-pub struct ProofParts<H: stwo::core::vcs_lifted::merkle_hasher::MerkleHasherLifted> {
+/// The fields of `CairoProofForRustVerifier`, in its order: the claims on the heap, the stark
+/// proof's small fields decoded and its large ones read in place (`in_place`).
+pub struct ProofParts<'a, H: stwo::core::vcs_lifted::merkle_hasher::MerkleHasherLifted> {
     pub claim: Box<CairoClaim>,
     pub interaction_pow: u64,
     pub interaction_claim: Box<CairoInteractionClaim>,
     pub stark_proof: Box<StarkProof<H>>,
     pub channel_salt: u32,
     pub preprocessed_trace_variant: PreProcessedTraceVariant,
+    pub in_place: InPlace<'a>,
 }
 
-pub fn verify<MC: MerkleChannel>(proof: ProofParts<MC::H>, layout: &Layout) -> Result<(), &'static str> {
+pub fn verify<MC: MerkleChannel>(proof: ProofParts<'_, MC::H>, layout: Layout) -> Result<(), &'static str>
+where
+    MerkleDecommitmentLifted<MC::H>: DeserializeOwned,
+    FriLayerProof<MC::H>: DeserializeOwned,
+{
     let ProofParts {
         claim,
         interaction_pow,
@@ -63,6 +71,7 @@ pub fn verify<MC: MerkleChannel>(proof: ProofParts<MC::H>, layout: &Layout) -> R
         stark_proof,
         channel_salt,
         preprocessed_trace_variant,
+        in_place,
     } = proof;
 
     // verify_cairo_ex
@@ -87,7 +96,10 @@ pub fn verify<MC: MerkleChannel>(proof: ProofParts<MC::H>, layout: &Layout) -> R
         channel,
         commitment_scheme_verifier,
     )?;
-    oods_and_values::<MC>(stark_proof, layout, channel, commitment_scheme_verifier)
+    // Not read again: the heap is for the parts that follow.
+    drop(claim);
+    drop(interaction_claim);
+    oods_and_values::<MC>(stark_proof, in_place, layout, channel, commitment_scheme_verifier)
 }
 
 /// Upstream's `CommonLookupElements::draw`, called through an opaque function pointer so it is not
@@ -151,10 +163,15 @@ fn commit_traces<MC: MerkleChannel>(
 #[inline(never)]
 fn oods_and_values<MC: MerkleChannel>(
     stark_proof: Box<StarkProof<MC::H>>,
-    layout: &Layout,
+    in_place: InPlace<'_>,
+    layout: Layout,
     channel: &mut MC::C,
     commitment_scheme_verifier: &mut CommitmentSchemeVerifier<MC>,
-) -> Result<(), &'static str> {
+) -> Result<(), &'static str>
+where
+    MerkleDecommitmentLifted<MC::H>: DeserializeOwned,
+    FriLayerProof<MC::H>: DeserializeOwned,
+{
     let n_preprocessed_columns =
         commitment_scheme_verifier.trees[PREPROCESSED_TRACE_IDX].column_log_sizes.len();
     let split_composition_log_degree_bound =
@@ -194,17 +211,19 @@ fn oods_and_values<MC: MerkleChannel>(
         );
     }
     sample_points.push(vec![vec![oods_point]; 2 * SECURE_EXTENSION_DEGREE]);
+    let composition_eval = layout.composition_eval;
+    drop(layout);
     phase("mask_points");
     let composition_oods_eval = stark_proof
         .extract_composition_oods_eval(oods_point, max_log_degree_bound)
         .ok_or("unexpected sampled_values structure")?;
     phase("extract_composition_oods_eval");
     // The constraint evaluation is not done here: its value is the host's.
-    if composition_oods_eval != layout.composition_eval {
+    if composition_oods_eval != composition_eval {
         return Err("composition OODS value does not match the host's constraint value");
     }
     let StarkProof(commitment_scheme_proof) = *stark_proof;
-    verify_values(commitment_scheme_verifier, sample_points, commitment_scheme_proof, channel)
+    verify_values(commitment_scheme_verifier, sample_points, commitment_scheme_proof, &in_place, channel)
 }
 
 /// Bytes of a `SecureField` and of a query position, for the carried-state figures.
@@ -223,8 +242,13 @@ fn verify_values<MC: MerkleChannel>(
     cs: &CommitmentSchemeVerifier<MC>,
     sampled_points: TreeVec<Vec<Vec<CirclePoint<SecureField>>>>,
     proof: CommitmentSchemeProof<MC::H>,
+    in_place: &InPlace<'_>,
     channel: &mut MC::C,
-) -> Result<(), &'static str> {
+) -> Result<(), &'static str>
+where
+    MerkleDecommitmentLifted<MC::H>: DeserializeOwned,
+    FriLayerProof<MC::H>: DeserializeOwned,
+{
     channel.mix_felts(&proof.sampled_values.clone().flatten_cols());
     let random_coeff = channel.draw_secure_felt();
     let lifting_log_size = cs.trees.last().unwrap().height;
@@ -248,14 +272,15 @@ fn verify_values<MC: MerkleChannel>(
     state(carried);
     phase("fri_pow_and_queries");
 
-    // Verify decommitments, one tree at a time (upstream zips with zip_eq, which panics on a length mismatch).
-    let queried_values = proof.queried_values.clone();
-    assert_eq!(cs.trees.len(), proof.decommitments.len());
-    assert_eq!(cs.trees.len(), queried_values.len());
-    for (i, ((tree, decommitment), values)) in
-        cs.trees.iter().zip(proof.decommitments.0).zip(queried_values.0).enumerate()
-    {
+    // Verify decommitments, one tree at a time, each read from the proof bytes when its turn comes
+    // (upstream zips with zip_eq, which panics on a length mismatch).
+    let (n_decommitments, n_value_trees) = in_place.n_trees();
+    assert_eq!(cs.trees.len(), n_decommitments);
+    assert_eq!(cs.trees.len(), n_value_trees);
+    for (i, tree) in cs.trees.iter().enumerate() {
         let positions = if i == 0 { &preprocessed_query_positions } else { &query_positions };
+        let decommitment = in_place.decommitment(i).map_err(|_| "proof bytes")?;
+        let values = in_place.tree_values(i);
         tree.verify(positions, values, decommitment).map_err(|_| "Merkle decommitment")?;
         state(carried);
         phase(&format!("merkle_tree{i}"));
@@ -265,14 +290,16 @@ fn verify_values<MC: MerkleChannel>(
     let samples = sampled_points.zip_cols(proof.sampled_values).map_cols(|(sampled_points, sampled_values)| {
         zip(sampled_points, sampled_values).map(|(point, value)| PointSample { point, value }).collect::<Vec<_>>()
     });
-    let fri_answers = answers(cs, samples, random_coeff, &query_positions, proof.queried_values, lifting_log_size, carried)?;
+    let fri_answers = answers(cs, samples, random_coeff, &query_positions, in_place, lifting_log_size, carried)?;
 
     // FriVerifier::decommit.
     let queries = fri_verifier.queries.take().expect("queries not sampled");
+    fri_verifier.first_layer.proof = in_place.layer(None).map_err(|_| "proof bytes")?;
     let first_layer_sparse_eval = fri_verifier
         .first_layer
         .verify(&queries, fri_answers)
         .map_err(|_| "FRI first layer")?;
+    fri_verifier.first_layer.proof = placeholder(fri_verifier.first_layer.proof.commitment);
     let sparse: usize = first_layer_sparse_eval.subset_evals.iter().map(Vec::len).sum();
     state(alphas + FELT * sparse + POSITION * (queries.positions.len() + first_layer_sparse_eval.subset_domain_initial_indexes.len()));
     phase("fri_first_layer");
@@ -285,9 +312,12 @@ fn verify_values<MC: MerkleChannel>(
     let n_inner = fri_verifier.inner_layers.len();
     state(FELT * n_inner + FELT * layer_query_evals.len() + POSITION * layer_queries.positions.len());
     phase("fri_fold_first");
-    for (j, layer) in fri_verifier.inner_layers.iter().enumerate() {
+    for j in 0..n_inner {
+        let layer = &mut fri_verifier.inner_layers[j];
+        layer.proof = in_place.layer(Some(j)).map_err(|_| "proof bytes")?;
         (layer_queries, layer_query_evals) =
             layer.verify_and_fold(layer_queries, layer_query_evals).map_err(|_| "FRI inner layer")?;
+        layer.proof = placeholder(layer.proof.commitment);
         state(FELT * (n_inner - j - 1) + FELT * layer_query_evals.len() + POSITION * layer_queries.positions.len());
         phase(&format!("fri_inner_{j}"));
     }
@@ -304,13 +334,13 @@ fn answers<MC: MerkleChannel>(
     samples: TreeVec<Vec<Vec<PointSample>>>,
     random_coeff: SecureField,
     query_positions: &[usize],
-    queried_values: TreeVec<Vec<Vec<BaseField>>>,
+    in_place: &InPlace<'_>,
     lifting_log_size: u32,
     carried: usize,
 ) -> Result<Vec<SecureField>, &'static str> {
     let column_log_sizes = cs.trees.as_ref().map(|tree| tree.column_log_sizes.clone());
-    let queried_values = queried_values.flatten();
-    assert!(queried_values.iter().all(|queries_per_col| queries_per_col.len() == query_positions.len()));
+    let columns = in_place.all_columns().collect::<Vec<_>>();
+    assert!(columns.iter().all(|&&(_, queries_per_col)| queries_per_col == query_positions.len()));
     let samples_with_randomness = build_samples_with_randomness_and_periodicity(
         &samples,
         column_log_sizes.0.into_iter().map(|x| x.into_iter()).collect(),
@@ -325,7 +355,7 @@ fn answers<MC: MerkleChannel>(
     phase("fri_answers_setup");
     let mut res = Vec::with_capacity(query_positions.len());
     for (idx, position) in query_positions.iter().enumerate() {
-        let queried_values_at_row = queried_values.iter().map(|col| col[idx]).collect::<Vec<_>>();
+        let queried_values_at_row = columns.iter().map(|&&(offset, _)| in_place.value(offset, idx)).collect::<Vec<_>>();
         let domain_point = lifting_domain.at(bit_reverse_index(*position, lifting_log_size));
         res.push(accumulate_row_quotients(&sample_batches, &queried_values_at_row, &quotient_constants, domain_point));
         if (idx + 1) % ANSWER_BATCH == 0 || idx + 1 == query_positions.len() {
