@@ -1,0 +1,19 @@
+[package]
+name = "gen-constraints"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Its own workspace (host tool), outside the root one. Nightly (rust-toolchain.toml): upstream's
+# expression evaluator is behind stwo-constraint-framework's `prover` feature.
+[workspace]
+
+[dependencies]
+aten-constraints = { path = "../../crates/aten-constraints" }
+bincode = "1.3"
+num-traits = "0.2.19"
+sha3 = "0.11.0"
+cairo-air = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28" }
+stwo = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28" }
+stwo-constraint-framework = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28", features = ["prover"] }
