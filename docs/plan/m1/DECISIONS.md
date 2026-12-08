@@ -49,3 +49,21 @@ So step 1.1's measurement of the full upstream verifier in the VM is not run, an
 The gate is the same for both. On the host, for every component, on random inputs and on the fixtures' real out-of-domain points, the result equals upstream's own evaluation exactly. The generated data or code is rebuilt from the pinned commit by a script in the repository, and CI fails if it differs.
 
 Route A is preferred if its compute cost per constraint, measured in the VM, is within twice that of compiled code. The parts of verification that do not evaluate constraints (channel, proofs of work, FRI, Merkle decommitment) do not have this problem and are measured now, with the composition value supplied from the host.
+
+## D6. How Cairo verification is split (8 December 2026, draft until route A reports)
+
+From spike 1.1b (`NOTES-1.1.md` on `t3/m1-vm`, runs 48015959143 to 48046757453, the two Keccak proofs `cairo0_array_sum` and `cairo1_tiny_bootloader`). Without constraint evaluation, verification costs about 36 and 90 million compute units: the parts of run 48015959143 other than decoding and the measuring-only public sum, with `verify_values` and decoding as run 48046757453 measured them. At D9's 1,000,000 a step that is at least 37 and 91 transactions, before route A's figure. The compute is not the hard limit. The heap is: four upstream steps hold work for every column or every public memory entry at once and peak at up to 1.6 MB against 256 KiB.
+
+- **The proof is never decoded whole.** It stays in the sealed buffer and every step reads the fields it needs in place, as spike items 2 and 3 (d) do. The claim is read the same way, which also removes decoding's bootloader peak (264,096 bytes).
+- **Aten has its own resumable versions of five steps**, each checked against upstream's function on both proofs before it is used:
+  - Merkle verify of each tree: leaves by query range, each row hashed straight from the buffer, then the walk up by level. Carries at most 2,816 bytes.
+  - FRI answers: by column range in sample-batch order, all queries each transaction. Carries 2,288 bytes. That upstream's order allows this is UNVERIFIED; the first build step checks it against upstream's answers.
+  - FRI inner layer 0: by query range, then by level. Carries at most 6,752 bytes. The other layers already fit one per step.
+  - The public-data lookup sum: by entry range, about 191 entries a step (17 for the bootloader). Carries 56 bytes.
+  - The claim's `mix_into`: its three preimages are written into a scratch region by range, then each is hashed with one `sol_keccak256` call. About 370,000 bytes for the bootloader, so the region's size is set from the claim when verification begins.
+- **One state account per verification** holds the shared context (channel, out-of-domain point, random coefficient, folding challenges, query positions: about 964 bytes), the step cursor, the largest per-step state above, and the scratch region. The client creates it at the size BeginVerify computes from the claim.
+- **The program plans the steps**, from the validated claim and the measured cost per column, per query and per entry, as milestone 0's plan does. A step instruction carries only its index. Every planned step must measure at or under D9's ceiling of 1,200,000 on both fixtures, and a test fails if one does not.
+- **Constraint evaluation** goes where route A or B puts it. Route A can stop between any two operations, so it splits by operation count.
+- **The gate is the roadmap's:** the split path gives the same verdict and the same error as step 1.2's verifier on every altered proof in the testkit.
+
+Left open until route A reports: the cost and heap of constraint evaluation, and so the total transaction count.
