@@ -3,7 +3,8 @@
 //! Measuring tool only: the constraint value comes from the host (`Layout`), so a pass proves
 //! nothing, and every path returns an error, so it can never report a proof as accepted.
 //!
-//! Account 0 holds the proof as bincode, account 1 the host's `Layout` as bincode.
+//! Account 0 holds the proof as bincode, account 1 the host's `Layout` as bincode, and an optional
+//! account 2 route A's programs (brief 1.1b step 2, `route_a.rs`).
 //! `cairo-air` is built at the opt-level steps.sh reports.
 
 extern crate alloc;
@@ -12,6 +13,7 @@ mod heap;
 mod in_place;
 pub mod interp;
 mod public_logup;
+mod route_a;
 pub mod layout;
 mod syscall_keccak;
 mod verify_core;
@@ -58,6 +60,7 @@ pub fn process_instruction(
     let accounts = &mut accounts.iter();
     let proof_bytes = next_account_info(accounts)?.try_borrow_data()?;
     let layout_bytes = next_account_info(accounts)?.try_borrow_data()?;
+    let route_a_bytes = next_account_info(accounts).ok().map(|a| a.try_borrow_data()).transpose()?;
     phase("start");
     // `CairoProofForRustVerifier` field by field, as bincode::deserialize reads a struct: its
     // fields in order, fixint encoding, trailing bytes allowed. The stark proof's large fields stay
@@ -76,6 +79,7 @@ pub fn process_instruction(
         channel_salt: *next::<u32>(r)?,
         preprocessed_trace_variant: *next(r)?,
         in_place,
+        route_a: route_a_bytes.as_ref().map(|b| &***b),
     };
     phase("decode");
     let layout: Layout = *next(&mut &layout_bytes[..])?;

@@ -412,3 +412,13 @@ The host test is the gate for the VM figures and it holds: the interpreter equal
 Largest components (bootloader): `blake_compress_opcode` 52 constraints, 2,230 ops (643 mul, 1,084 add/sub/neg, 38 combine), 114 registers, 25,688 bytes; `mul_opcode` 58 constraints, 2,197 ops (796 mul, 1,054 add/sub/neg), 253 registers (4,048 bytes of heap), 24,008 bytes; `blake_round` 31 constraints, 2,093 ops, 23,942 bytes. The smallest (range checks, xor tables) are 33 to 54 ops. Every component has exactly one inverse (the lookup `cumsum_shift`'s `1 / column_size`, a constant the generator could fold).
 
 Programs are per proof: none of the 30 components the two proofs share has an identical program, because a mask input names the column's global index in its tree (which depends on which components are enabled) and `column_size` is a constant from the claim. The op counts of shared components match to within one or two ops. A proof-independent program would take column indices relative to the component's span and the log size as an input; not done here.
+
+## Route A, part 2: the interpreter in the VM (step `vm-route-a`, after the host test)
+
+Setup, before the run. The step now builds and gates the SBF program as `vm-measure-core` does, runs the host test, and only if it passes runs the VM with each proof's programs in a third account (`program/src/route_a.rs`):
+
+- after the host constraint value is checked (unchanged), the program evaluates every component's program in turn from the account, chaining the accumulation, and rejects the proof unless the result equals the proof's composition value. Inputs: the sampled values, the claimed sums taken from the interaction claim in the generator's component order, `z` and `alpha` through `Relation::combine`, the composition random coefficient, and the denominator inverse from upstream's `coset_vanishing`. Every sampled-value input is bounds-checked before a program runs.
+- a phase per component for decoding its program (`ra_decode_*`) and running it (`ra_run_*`), giving units and heap peak per component;
+- one multiplication and one addition, compiled (a loop with `black_box` on the operand) and interpreted (a program of the same op repeated), at 1,000 and 3,000 ops, so per op = (units at 3,000 - units at 1,000) / 2,000.
+
+The harness's self-check adds a case: the valid proof with a copy of the programs where the first component's first addition is a subtraction must be rejected.

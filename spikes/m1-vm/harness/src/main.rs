@@ -5,13 +5,18 @@
 //! proof runs to the end, and the tampered proof and the valid proof with a wrong constraint value
 //! are both rejected. Exits 1 if any check fails.
 //!
-//! Usage: m1-vm-harness <program.so> <build config> <label>=<proof.bincode>...
+//! With route A's programs for a proof (`<label>=<proof>,<programs>`, brief 1.1b step 2), the program also
+//! computes the constraint value itself, and a copy of the programs with one op changed must be rejected.
+//!
+//! Usage: m1-vm-harness <program.so> <build config> <label>=<proof.bincode>[,<programs.bincode>]...
 //! Every figure line ends with the build config in brackets (steps.sh passes the cairo-air opt-level).
 
 extern crate alloc;
 
 #[path = "../../program/src/layout.rs"]
 mod layout;
+#[path = "../../program/src/interp.rs"]
+mod interp;
 
 use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 use std::fmt::Display;
@@ -92,6 +97,16 @@ fn native(bytes: &[u8]) -> (bool, usize, usize) {
     })
     .unwrap_or(false);
     (accepted, PEAK.load(Relaxed) - base, COUNT.load(Relaxed) - count)
+}
+
+/// Route A's programs with the first component's first addition made a subtraction.
+fn wrong_op(programs: &[u8]) -> Vec<u8> {
+    let mut programs: Vec<(String, interp::Program)> = bincode::deserialize(programs).expect("decode programs");
+    let op = programs[0].1.ops.iter_mut().find(|op| matches!(op, interp::Op::Add(..))).expect("an addition");
+    if let interp::Op::Add(d, a, b) = *op {
+        *op = interp::Op::Sub(d, a, b);
+    }
+    bincode::serialize(&programs).expect("encode programs")
 }
 
 /// The proof with its first sampled value of the base trace tree changed by one.
@@ -180,7 +195,7 @@ struct Outcome {
     logs: Vec<String>,
 }
 
-fn run(program: &[u8], proof: &[u8], layout: &Layout) -> Outcome {
+fn run(program: &[u8], proof: &[u8], layout: &Layout, programs: Option<&[u8]>) -> Outcome {
     let mut budget = ComputeBudget::new_with_defaults(false);
     budget.compute_unit_limit = CU_LIMIT;
     budget.heap_size = HEAP_BYTES;
@@ -190,7 +205,9 @@ fn run(program: &[u8], proof: &[u8], layout: &Layout) -> Outcome {
     let program_id = Address::new_unique();
     svm.add_program(program_id, program).expect("add_program");
     let mut metas = vec![];
-    for data in [proof.to_vec(), bincode::serialize(layout).expect("encode layout")] {
+    let mut data = vec![proof.to_vec(), bincode::serialize(layout).expect("encode layout")];
+    data.extend(programs.map(<[u8]>::to_vec));
+    for data in data {
         let addr = Address::new_unique();
         svm.set_account(addr, Account { lamports: LAMPORTS_PER_SOL, data, owner: program_id, executable: false, rent_epoch: 0 })
             .expect("set_account");
@@ -293,8 +310,11 @@ fn main() {
     figure("vm_program.bytes".into(), &program.len());
     let mut failed = false;
     for spec in &args[3..] {
-        let (label, path) = spec.split_once('=').expect("label=path");
+        let (label, paths) = spec.split_once('=').expect("label=path");
+        let (path, programs_path) = paths.split_once(',').map_or((paths, None), |(a, b)| (a, Some(b)));
         let bytes = std::fs::read(path).expect("read proof");
+        let programs = programs_path.map(|p| std::fs::read(p).expect("read programs"));
+        let programs = programs.as_deref();
         figure(format!("{label}.proof_bytes"), &bytes.len());
         let tampered = tamper(&bytes);
 
@@ -319,21 +339,27 @@ fn main() {
         let mut wrong_value = good_layout.clone();
         wrong_value.composition_eval += SecureField::from_m31_array([1, 0, 0, 0].map(M31::from_u32_unchecked));
 
-        let valid = run(&program, &bytes, &good_layout);
-        let bad = run(&program, &tampered, &bad_layout);
-        let wrong = run(&program, &bytes, &wrong_value);
+        let valid = run(&program, &bytes, &good_layout, programs);
+        let bad = run(&program, &tampered, &bad_layout, programs);
+        let wrong = run(&program, &bytes, &wrong_value, programs);
+        let wrong_program = programs.map(|p| run(&program, &bytes, &good_layout, Some(&wrong_op(p))));
         figure(format!("{label}.vm.valid"), &format!("{} cu={}", valid.code, valid.compute_units));
         figure(format!("{label}.vm.tampered"), &format!("{} cu={}", bad.code, bad.compute_units));
         figure(format!("{label}.vm.wrong_constraint_value"), &format!("{} cu={}", wrong.code, wrong.compute_units));
         print_logs(&format!("{label}.vm.tampered"), &bad);
         print_logs(&format!("{label}.vm.wrong_constraint_value"), &wrong);
+        if let Some(w) = &wrong_program {
+            figure(format!("{label}.vm.wrong_route_a_program"), &format!("{} cu={}", w.code, w.compute_units));
+            print_logs(&format!("{label}.vm.wrong_route_a_program"), w);
+        }
         // Rejections must be the verifier's own, not a crash or a resource limit.
         let ok = native_valid
             && !native_tampered
             && good_matches
             && valid.code == PASSED
             && bad.code == REJECTED
-            && wrong.code == REJECTED;
+            && wrong.code == REJECTED
+            && wrong_program.as_ref().is_none_or(|w| w.code == REJECTED);
         figure(format!("{label}.selftest"), &if ok { "ok" } else { "failed" });
         if !ok {
             failed = true;

@@ -145,19 +145,11 @@ vm_frames() {
   return "$failed"
 }
 
-# Brief 1.1b step 1 (D5): verification without the constraint evaluation, in LiteSVM with the limits
-# raised, on the Keccak proofs this same run writes; the host supplies each proof's Layout. The harness
-# (harness/src/main.rs) first checks valid proofs pass and tampered ones are rejected,
-# natively and in the VM, and only then prints compute units per part. vm_compile runs first and
-# stops the run if the build fails or does not pass the stack-frame gate (D12): a build that
-# overruns its frames can give any verdict.
-vm_measure_core() {
-  vm_compile
-  keccak
+# The harness (host, stable) with LiteSVM's runtime allowing heaps over 256 KiB.
+vm_harness_build() {
   # litesvm 0.18.2 needs rustc 1.97.1 or newer; stwo's default (std) features build on stable.
   rustup toolchain install stable --profile minimal
-  local harness="$VM_DIR/harness" status=0
-  cd "$harness"
+  cd "$VM_DIR/harness"
   test -f Cargo.lock || cp "$VM_DIR/upstream/Cargo.lock" Cargo.lock
   # The runtime pool hands out 256 KiB heaps at most (run 48012792034); see the patch's header.
   rm -rf solana-program-runtime-4.3.2
@@ -167,6 +159,19 @@ vm_measure_core() {
   # Without the spike's target-cpu=native: on an avx512f runner stwo then enables a nightly-only
   # feature, which stable refuses (run 48010189971).
   measured vm_harness_build env -u RUSTFLAGS cargo +stable build --release
+}
+
+# Brief 1.1b step 1 (D5): verification without the constraint evaluation, in LiteSVM with the limits
+# raised, on the Keccak proofs this same run writes; the host supplies each proof's Layout. The harness
+# (harness/src/main.rs) first checks valid proofs pass and tampered ones are rejected,
+# natively and in the VM, and only then prints compute units per part. vm_compile runs first and
+# stops the run if the build fails or does not pass the stack-frame gate (D12): a build that
+# overruns its frames can give any verdict.
+vm_measure_core() {
+  vm_compile
+  keccak
+  vm_harness_build
+  local harness="$VM_DIR/harness" status=0
   measured vm_measure_core "$harness/target/release/m1-vm-harness" "$VM_DIR/program/target-$VM_BUILD/deploy/m1_vm_program.so" \
     "$VM_CONFIG" "cairo0_array_sum=$OUT_DIR/cairo0_array_sum.keccak.bincode" \
     "cairo1_tiny_bootloader=$OUT_DIR/cairo1_tiny_bootloader.keccak.bincode" || status=$?
@@ -174,13 +179,15 @@ vm_measure_core() {
   return "$status"
 }
 
-# Brief 1.1b step 2 (route A), part 1: on the host, each component's constraints lowered to a
+# Brief 1.1b step 2 (route A). First on the host: each component's constraints lowered to a
 # straight-line program (gen/src/main.rs, from upstream's ExprEvaluator) and the interpreter
 # (program/src/interp.rs) checked equal to upstream's PointEvaluator, per component, on both Keccak
-# proofs' real points and on 100 random inputs. The step fails on any mismatch. The generator
-# writes each proof's programs to $OUT_DIR/<label>.route_a.bincode.
+# proofs' real points and on 100 random inputs; any mismatch stops the step before the VM. Then in
+# the VM: the program (built and gated as for vm-measure-core) also computes the constraint value
+# from the generator's programs (account 2), which must equal the proof's composition value; the
+# harness also checks a copy of the programs with one op changed is rejected.
 vm_route_a() {
-  vm_upstream
+  vm_compile
   keccak
   local gen="$VM_DIR/gen" status=0
   cd "$gen"
@@ -193,5 +200,15 @@ vm_route_a() {
     "cairo1_tiny_bootloader=$OUT_DIR/cairo1_tiny_bootloader.keccak.bincode" || status=$?
   grep "^FIGURE" "$OUT_DIR/vm_route_a_host.log" >> "$OUT_DIR/figures.txt" || true
   grep "^MISMATCH" "$OUT_DIR/vm_route_a_host.log" | head -20 || true
+  if [ "$status" -ne 0 ]; then return "$status"; fi
+
+  vm_harness_build
+  local label args=()
+  for label in cairo0_array_sum cairo1_tiny_bootloader; do
+    args+=("$label=$OUT_DIR/$label.keccak.bincode,$OUT_DIR/$label.route_a.bincode")
+  done
+  measured vm_route_a_vm "$VM_DIR/harness/target/release/m1-vm-harness" \
+    "$VM_DIR/program/target-$VM_BUILD/deploy/m1_vm_program.so" "$VM_CONFIG" "${args[@]}" || status=$?
+  grep "^FIGURE" "$OUT_DIR/vm_route_a_vm.log" >> "$OUT_DIR/figures.txt" || true
   return "$status"
 }

@@ -25,6 +25,8 @@ use num_traits::Zero;
 use solana_msg::msg;
 use stwo::core::channel::{Channel, MerkleChannel};
 use stwo::core::circle::CirclePoint;
+use stwo::core::constraints::coset_vanishing;
+use stwo::core::fields::FieldExpOps;
 use stwo::core::fields::qm31::{SECURE_EXTENSION_DEGREE, SecureField};
 use stwo::core::fri::{CirclePolyDegreeBound, FriVerifier};
 use stwo::core::pcs::quotients::{
@@ -43,7 +45,7 @@ use stwo_cairo_common::preprocessed_columns::preprocessed_trace::PreProcessedTra
 
 use crate::in_place::{InPlace, RawHash, placeholder};
 use crate::layout::Layout;
-use crate::{phase, public_logup, state};
+use crate::{phase, public_logup, route_a, state};
 
 /// The fields of `CairoProofForRustVerifier`, in its order: the claims on the heap, the stark
 /// proof's small fields decoded and its large ones read in place (`in_place`).
@@ -55,6 +57,8 @@ pub struct ProofParts<'a, H: stwo::core::vcs_lifted::merkle_hasher::MerkleHasher
     pub channel_salt: u32,
     pub preprocessed_trace_variant: PreProcessedTraceVariant,
     pub in_place: InPlace<'a>,
+    /// Route A's programs (account 2), when given: the constraint value is also computed here.
+    pub route_a: Option<&'a [u8]>,
 }
 
 pub fn verify<MC: MerkleChannel>(proof: ProofParts<'_, MC::H>, layout: Layout) -> Result<(), &'static str>
@@ -69,6 +73,7 @@ where
         channel_salt,
         preprocessed_trace_variant,
         in_place,
+        route_a,
     } = proof;
 
     // verify_cairo_ex
@@ -84,7 +89,7 @@ where
     let pcs_config = stark_proof.config;
     pcs_config.fri_params.mix_into(channel);
     let commitment_scheme_verifier = &mut CommitmentSchemeVerifier::<MC>::new(pcs_config);
-    commit_traces::<MC>(
+    let route_a_inputs = commit_traces::<MC>(
         &claim,
         interaction_pow,
         &interaction_claim,
@@ -96,7 +101,7 @@ where
     // Not read again: the heap is for the parts that follow.
     drop(claim);
     drop(interaction_claim);
-    oods_and_values::<MC>(stark_proof, in_place, layout, channel, commitment_scheme_verifier)
+    oods_and_values::<MC>(stark_proof, in_place, layout, route_a.map(|b| (b, route_a_inputs)), channel, commitment_scheme_verifier)
 }
 
 /// Upstream's `CommonLookupElements::draw`, called through an opaque function pointer so it is not
@@ -118,7 +123,7 @@ fn commit_traces<MC: MerkleChannel>(
     preprocessed_trace_variant: PreProcessedTraceVariant,
     channel: &mut MC::C,
     commitment_scheme_verifier: &mut CommitmentSchemeVerifier<MC>,
-) -> Result<(), &'static str> {
+) -> Result<Box<route_a::Inputs>, &'static str> {
     let preprocessed_trace = preprocessed_trace_variant.to_preprocessed_trace();
     let mut log_sizes = claim.log_sizes();
     log_sizes.insert(PREPROCESSED_TRACE_IDX, preprocessed_trace.log_sizes());
@@ -153,10 +158,11 @@ fn commit_traces<MC: MerkleChannel>(
         return Err("logup sum");
     }
     phase("logup_sum");
+    let route_a_inputs = route_a::inputs(interaction_claim, &interaction_elements);
     interaction_claim.mix_into(channel);
     commitment_scheme_verifier.commit(stark_proof.commitments[2], &log_sizes[2], channel);
     phase("commit_interaction");
-    Ok(())
+    Ok(route_a_inputs)
 }
 
 /// verify_ex, with the components' values from the layout.
@@ -165,6 +171,7 @@ fn oods_and_values<MC: MerkleChannel>(
     stark_proof: Box<StarkProof<MC::H>>,
     in_place: InPlace<'_>,
     layout: Layout,
+    route_a: Option<(&[u8], Box<route_a::Inputs>)>,
     channel: &mut MC::C,
     commitment_scheme_verifier: &mut CommitmentSchemeVerifier<MC>,
 ) -> Result<(), &'static str>
@@ -220,6 +227,14 @@ where
     // The constraint evaluation is not done here: its value is the host's.
     if composition_oods_eval != composition_eval {
         return Err("composition OODS value does not match the host's constraint value");
+    }
+    if let Some((programs, inputs)) = route_a {
+        let denom_inverse = coset_vanishing(CanonicCoset::new(max_log_degree_bound).coset, oods_point).inverse();
+        let value = route_a::evaluate(programs, &inputs, &stark_proof.sampled_values, random_coeff, denom_inverse)?;
+        if value != composition_oods_eval {
+            return Err("route A constraint value does not match the proof's composition value");
+        }
+        route_a::bench();
     }
     let StarkProof(commitment_scheme_proof) = *stark_proof;
     verify_values(commitment_scheme_verifier, sample_points, commitment_scheme_proof, &in_place, channel)
