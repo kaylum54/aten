@@ -422,3 +422,30 @@ Setup, before the run. The step now builds and gates the SBF program as `vm-meas
 - one multiplication and one addition, compiled (a loop with `black_box` on the operand) and interpreted (a program of the same op repeated), at 1,000 and 3,000 ops, so per op = (units at 3,000 - units at 1,000) / 2,000.
 
 The harness's self-check adds a case: the valid proof with a copy of the programs where the first component's first addition is a subtraction must be rejected.
+
+### Run 48060423508 (`41df79a`): route A in the VM
+
+Program 833,512 bytes (776,680 before route A, so the interpreter, the route A driver and the benchmark add 56,832), gate exit 0. Host test passed again (0 mismatches, real and random, both proofs). Both proofs `selftest ok`: valid 99, tampered 1, wrong host constraint value 1, and the wrong route A program rejected by the new check ("route A constraint value does not match the proof's composition value"). So in the VM the interpreter's value equals the proof's composition value on both proofs. Every figure from the artifact's `vm_route_a_vm.log`; each phase includes about 4,500 units of its own logging, two phases per component.
+
+| | array_sum | bootloader |
+|---|---|---|
+| components | 30 | 44 |
+| decoding the programs, all components | 501,126 | 1,348,978 |
+| running them | 914,173 | 2,648,331 |
+| route A total | 1,415,299 | 3,997,309 |
+| worst component, decode + run | `add_opcode_small` 50,461 + 124,555 | `mul_opcode` 187,473 + 425,200 = 612,673 |
+| live heap when route A starts | 106,288 | 274,680 |
+| highest peak in a route A part | 115,076 | 308,038 (`mul_opcode`'s run) |
+
+Bootloader's next worst: `blake_compress_opcode` 198,103 + 401,333, `blake_round` 186,877 + 364,327; every other component runs under 135,000. Decoding a program costs about 45% of running it, so a compact encoding read in place (as the proof now is) is the obvious next cut. The heap a component needs on its own is its decoded program and its registers: `mul_opcode` peaks 33,358 bytes above the live base (29,376 of them the decoded program, 253 registers x 16 = 4,048). The base itself (sampled values, mask points and the earlier state) is what sits over 256 KiB on the bootloader, as in run 48023799068.
+
+One operation, interpreted against compiled (units at 3,000 ops minus units at 1,000, over 2,000; identical on both proofs):
+
+| op | compiled | interpreted | interpreter overhead |
+|---|---|---|---|
+| secure field multiplication | (964,602 - 322,590) / 2,000 = 321 | (1,043,655 - 349,643) / 2,000 = 347 | 26 (8%) |
+| secure field addition | (136,625 - 46,625) / 2,000 = 45 | (182,661 - 62,661) / 2,000 = 60 | 15 (33%) |
+
+The compiled loop reads its operand through `black_box` each iteration, so the compiled figures include a load the generated code might not need. On those numbers the interpreter's dispatch is a small part of a component's cost: `mul_opcode`'s 796 multiplications alone are about 276,000 units of its 425,200 at the interpreted rate.
+
+Totals for the transaction: valid 42,511,681 and 150,440,021 units, of which route A 1.4 and 4.0 million and the benchmark about 3.2 million each.
