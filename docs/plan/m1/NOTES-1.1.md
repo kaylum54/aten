@@ -390,3 +390,25 @@ Setup, before the run.
 - Program (`program/src/interp.rs`, compiled into the SBF program and into the generator by `#[path]`): inputs (a sampled value by tree, column and offset index; a power of the lookup `alpha`; `z`; the component's claimed sum), constants, and ops over secure field values (add, sub, mul, neg, inverse, `from_partial_evals`), ending in one `Accumulate` per constraint, `acc = acc * random_coeff + denom_inverse * value`, which is `PointEvaluator::add_constraint` with `PointEvaluationAccumulator::accumulate`. Equal subexpressions are computed once; registers are reused after a value's last use, so "registers" is the number of values live at once and the heap is 16 bytes a register.
 - Mapping: `ExprEvaluator` numbers mask columns in call order across interactions, and the generator takes base trace columns first and lookup columns after; preprocessed columns are named and map to tree 0 by `PreProcessedTrace::ids`. `column_size` (the component's row count, from the claim) is a constant in the program, so a program is per claim; the run reports how many components' programs are identical across the two proofs.
 - Host test, per proof and per component: on the proof's real point, mask, random coefficient and lookup elements, the interpreter equals upstream's `evaluate_constraint_quotients_at_point` on a fresh accumulator; chained over all components it equals `Components::eval_composition_polynomial_at_point` and the composition value from the proof's own columns. Then 100 random runs, each with a random point, mask, random coefficient and lookup elements (the components rebuilt with them, the programs unchanged), every component equal. Any mismatch fails the step. The component list is checked against `CairoComponents::components()` element by element.
+
+### Run 48054495562 (`97627d5`): host test passes
+
+Every figure from the artifact's `vm_route_a_host.log` (generator build 2:00, exit 0).
+
+| | array_sum | bootloader |
+|---|---|---|
+| components | 30 | 44 |
+| mismatches on the real point, per component | 0 | 0 |
+| chained result = `Components`' composition value | true | true |
+| chained result = the proof's composition value | true | true |
+| random runs / mismatches | 100 / 0 | 100 / 0 |
+| constraints | 171 | 422 |
+| ops | 4,387 | 13,640 |
+| most registers in one component | 68 | 253 |
+| program bytes (bincode, all components) | 55,814 | 163,000 |
+
+The host test is the gate for the VM figures and it holds: the interpreter equals upstream's `PointEvaluator` on every component of both proofs, on the real points and on 100 random points, masks, coefficients and lookup elements each.
+
+Largest components (bootloader): `blake_compress_opcode` 52 constraints, 2,230 ops (643 mul, 1,084 add/sub/neg, 38 combine), 114 registers, 25,688 bytes; `mul_opcode` 58 constraints, 2,197 ops (796 mul, 1,054 add/sub/neg), 253 registers (4,048 bytes of heap), 24,008 bytes; `blake_round` 31 constraints, 2,093 ops, 23,942 bytes. The smallest (range checks, xor tables) are 33 to 54 ops. Every component has exactly one inverse (the lookup `cumsum_shift`'s `1 / column_size`, a constant the generator could fold).
+
+Programs are per proof: none of the 30 components the two proofs share has an identical program, because a mask input names the column's global index in its tree (which depends on which components are enabled) and `column_size` is a constant from the claim. The op counts of shared components match to within one or two ops. A proof-independent program would take column indices relative to the component's span and the log size as an input; not done here.
