@@ -1,6 +1,6 @@
 # Brief 1.1 steps, sourced by spikes/m1-keccak/ci.sh for `step=vm-*` (it defines figure, measured,
 # clone_upstream, keccak, UPSTREAM and OUT_DIR). Run with: m1-spike workflow, step=vm-compile,
-# vm-frames or vm-measure-core.
+# vm-frames, vm-measure-core or vm-route-a.
 
 VM_DIR="$SPIKE/../m1-vm"
 AGAVE_VERSION=v4.4.2
@@ -171,5 +171,27 @@ vm_measure_core() {
     "$VM_CONFIG" "cairo0_array_sum=$OUT_DIR/cairo0_array_sum.keccak.bincode" \
     "cairo1_tiny_bootloader=$OUT_DIR/cairo1_tiny_bootloader.keccak.bincode" || status=$?
   grep "^FIGURE" "$OUT_DIR/vm_measure_core.log" >> "$OUT_DIR/figures.txt" || true
+  return "$status"
+}
+
+# Brief 1.1b step 2 (route A), part 1: on the host, each component's constraints lowered to a
+# straight-line program (gen/src/main.rs, from upstream's ExprEvaluator) and the interpreter
+# (program/src/interp.rs) checked equal to upstream's PointEvaluator, per component, on both Keccak
+# proofs' real points and on 100 random inputs. The step fails on any mismatch. The generator
+# writes each proof's programs to $OUT_DIR/<label>.route_a.bincode.
+vm_route_a() {
+  vm_upstream
+  keccak
+  local gen="$VM_DIR/gen" status=0
+  cd "$gen"
+  test -f Cargo.lock || cp "$VM_DIR/upstream/Cargo.lock" Cargo.lock
+  # rust-toolchain.toml: upstream's nightly, which keccak's driver build has installed.
+  cargo --version
+  measured vm_route_a_gen_build cargo build --release
+  measured vm_route_a_host "$gen/target/release/m1-route-a" "$OUT_DIR" \
+    "cairo0_array_sum=$OUT_DIR/cairo0_array_sum.keccak.bincode" \
+    "cairo1_tiny_bootloader=$OUT_DIR/cairo1_tiny_bootloader.keccak.bincode" || status=$?
+  grep "^FIGURE" "$OUT_DIR/vm_route_a_host.log" >> "$OUT_DIR/figures.txt" || true
+  grep "^MISMATCH" "$OUT_DIR/vm_route_a_host.log" | head -20 || true
   return "$status"
 }

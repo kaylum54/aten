@@ -1,0 +1,25 @@
+[package]
+name = "m1-route-a"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Its own workspace (host tool), excluded from the root one with the rest of spikes/m1-vm. Nightly
+# (rust-toolchain.toml): upstream's expression evaluator is behind the framework's `prover` feature.
+[workspace]
+
+[dependencies]
+bincode = "1.3"
+num-traits = "0.2.19"
+serde = { version = "1.0.219", features = ["derive"] }
+cairo-air = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28" }
+stwo = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28" }
+stwo-constraint-framework = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28", features = ["prover"] }
+
+# The same patched clone as the program and the harness (steps.sh).
+[patch."https://github.com/starkware-libs/proving"]
+cairo-air = { path = "../upstream/crates/cairo-air" }
+stwo = { path = "../upstream/crates/stwo" }
+stwo-cairo-common = { path = "../upstream/crates/common" }
+stwo-constraint-framework = { path = "../upstream/crates/constraint-framework" }

@@ -1,0 +1,3 @@
+# Upstream's pinned nightly (its rust-toolchain.toml at the pinned commit): the SIMD prover needs portable_simd.
+[toolchain]
+channel = "nightly-2026-01-15"
