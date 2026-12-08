@@ -149,3 +149,7 @@ Program 706,504 bytes, 1,179 symbols, 46 flagged, 1 linked: `verify_core::draw_e
 ### Run 47771116882 (`03ea550`): upstream's `CommonLookupElements::draw` 128 bytes over
 
 Program 706,632 bytes, 1,180 symbols, 46 flagged, 1 linked: `cairo_air::relations::CommonLookupElements::draw` (monomorphized for the syscall channel), 128 bytes over. With `LookupElements::draw` inlined into it, the 2,048-byte powers array and the 2,080-byte result share its frame. The struct's field is private, so the spike cannot draw the elements without it. Fix: `patches/constraint-framework-draw-inline-never.patch`, `#[inline(never)]` on `LookupElements::draw` (a codegen hint; the same values in the same order). The first upstream patch for frame size.
+
+### Run 48010189971 (`6970da8`): the gate passes; the harness did not build
+
+With main's narrowed gate (an address base up to 8 bytes under the frame allowed; run 47772054851's two flags were a `[u32; 40]` loop's base one element below the array, never read): program 706,600 bytes, 1,181 symbols, 45 flagged, 0 linked, gate exit 0. The proofs were written. The host harness then failed to build: the spike's `RUSTFLAGS=-C target-cpu=native` on an avx512f runner makes `stwo` request `feature(stdarch_x86_avx512)`, which stable rustc refuses. Fix: the harness builds without `RUSTFLAGS`.

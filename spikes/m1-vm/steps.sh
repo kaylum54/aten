@@ -160,7 +160,9 @@ vm_measure_core() {
   cd "$harness"
   test -f Cargo.lock || cp "$VM_DIR/upstream/Cargo.lock" Cargo.lock
   cargo +stable --version
-  measured vm_harness_build cargo +stable build --release
+  # Without the spike's target-cpu=native: on an avx512f runner stwo then enables a nightly-only
+  # feature, which stable refuses (run 48010189971).
+  measured vm_harness_build env -u RUSTFLAGS cargo +stable build --release
   measured vm_measure_core "$harness/target/release/m1-vm-harness" "$VM_DIR/program/target-$VM_BUILD/deploy/m1_vm_program.so" \
     "$VM_CONFIG" "cairo0_array_sum=$OUT_DIR/cairo0_array_sum.keccak.bincode" \
     "cairo1_tiny_bootloader=$OUT_DIR/cairo1_tiny_bootloader.keccak.bincode" || status=$?
