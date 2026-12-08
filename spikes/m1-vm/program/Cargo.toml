@@ -25,6 +25,8 @@ num-traits = { version = "0.2.19", default-features = false }
 serde = { version = "1.0.219", default-features = false, features = ["alloc", "derive"] }
 stwo = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28", default-features = false }
 stwo-cairo-common = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28" }
+# The `Relation` trait, for item 3 (b)'s call of upstream's `combine` (public_logup.rs).
+stwo-constraint-framework = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cfaab57d1e4eb9e22bb76b605a6e28", default-features = false }
 solana-account-info = "3.1.1"
 solana-define-syscall = "4.0.1"
 solana-msg = "3.1.0"
@@ -46,6 +48,7 @@ foldhash = { path = "../../../crates/foldhash-patch" }
 cairo-air = { path = "../upstream/crates/cairo-air" }
 stwo = { path = "../upstream/crates/stwo" }
 stwo-cairo-common = { path = "../upstream/crates/common" }
+stwo-constraint-framework = { path = "../upstream/crates/constraint-framework" }
 
 # As aten-verifier: the syscall on SBF, sha3 on the host.
 [target.'cfg(target_os = "solana")'.dependencies]

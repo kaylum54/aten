@@ -306,3 +306,16 @@ No part other than decode moved by more than 50,000 units, and no peak other tha
 What the roughly 10 million units in the Merkle and FRI parts above run 48019774257 are: the one decode of each decommitment and layer proof, which run 48019774257 counted under decode (10,666,526 then). UNVERIFIED cause: serde decodes a hash as 32 separate `u8`s and a `SecureField` as four `M31`s, each a bounds-checked read; reading the hashes and witness values in place, as the queried values already are, would test it.
 
 Decode's peak on the bootloader is 264,096 (was 286,704), still 1,952 bytes over 256 KiB: the decoded claim and the column offsets (2,114 columns).
+
+Run 48031911965 (`c9c97f4`, same program, 740,496 bytes, gate exit 0) repeated run 48027668188 exactly: both `selftest ok`, transactions 46,273,733 and 118,259,273, and all 108 part lines (units, live, peak) identical.
+
+## Item 3 (b): the public-data lookup sum per entry (step `vm-measure-core`)
+
+From run 48027668188: `logup_public_data_only` is 478,575 units for 83 public memory entries and 18,097,478 for 3,197, so 17,618,903 / 3,114 = 5,657 units an entry and about 9,000 fixed.
+
+Setup, before the run (`program/src/public_logup.rs`). After upstream's `PublicData::logup_sum` (kept, and `logup_sum` still makes the check), the program computes the same sum twice more, each required equal to upstream's value or the proof is rejected:
+
+- by step, a phase each: the entries collected (`pl_entries`), the values split into 28 limbs (`pl_split`), the address-to-id terms (`pl_combine_address`), the id-to-value terms (`pl_combine_value`), the two state terms and the batch inverse (`pl_batch_inverse`), the sum (`pl_sum`);
+- in chunks of 128 entries (`pl_chunk{n}`), each chunk rebuilt from the claim and the index of its first entry, with its own batch inverse, added to a running sum. The state a chunk carries is the sum and the index, 24 bytes, logged as `state`. Each chunk's peak includes upstream's `get_entries`, which clones the program and output sections on every call; reading entries in place would remove that.
+
+Upstream's `combine` is called through its `Relation` trait, hence the new `stwo-constraint-framework` dependency (same commit, patched to the same clone).

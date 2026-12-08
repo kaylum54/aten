@@ -10,6 +10,7 @@ extern crate alloc;
 
 mod heap;
 mod in_place;
+mod public_logup;
 pub mod layout;
 mod syscall_keccak;
 mod verify_core;

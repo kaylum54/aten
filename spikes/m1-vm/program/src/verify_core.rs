@@ -45,7 +45,7 @@ use stwo_cairo_common::preprocessed_columns::preprocessed_trace::PreProcessedTra
 
 use crate::in_place::{InPlace, placeholder};
 use crate::layout::Layout;
-use crate::{phase, state};
+use crate::{phase, public_logup, state};
 
 /// The fields of `CairoProofForRustVerifier`, in its order: the claims on the heap, the stark
 /// proof's small fields decoded and its large ones read in place (`in_place`).
@@ -141,8 +141,11 @@ fn commit_traces<MC: MerkleChannel>(
 
     // The public data's part of the lookup sum on its own (logup_sum below computes it again).
     let public_data = &claim.public_data;
-    black_box(public_data.logup_sum(&interaction_elements));
+    let public_logup = black_box(public_data.logup_sum(&interaction_elements));
     phase("logup_public_data_only");
+    // Item 3 (b): the same sum by step and in chunks, each checked equal to upstream's.
+    public_logup::by_step(public_data, &interaction_elements, public_logup)?;
+    public_logup::chunked(public_data, &interaction_elements, public_logup)?;
     let n_entries = public_data
         .public_memory
         .get_entries(public_data.initial_state.pc.0, public_data.initial_state.ap.0, public_data.final_state.ap.0)
