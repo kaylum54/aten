@@ -287,3 +287,22 @@ The same holds for the trace trees: their cost is mostly leaf hashing (1,114 col
 ## Item 3 (a): the two cheap fixes to in-place reading (step `vm-measure-core` again)
 
 Setup, before the run. Every read now decodes from the slice (`bincode::DefaultOptions::deserialize` on `&bytes[offset..]`, the same reader `bincode::deserialize` uses) instead of the `io::Read` path; where the walk needs to move on, it moves by the value's `serialized_size`, which under fixint encoding is exactly the bytes read. The walk no longer decodes decommitments and FRI layer proofs: it skips them by their length prefixes, with the sizes of a hash and of a field element taken from the encoder (`serialized_size` of the first commitment and of a zero `SecureField`), and keeps each layer's commitment. So each is decoded once, by its own part; a malformed one is rejected there instead of at decode, with the same outcome. Baseline for comparison: run 48023799068, `verify_values` 42,974,845 and 72,379,724 units, decode 9,780,411 and 10,761,180.
+
+### Run 48027668188 (`c37d62b`): result
+
+Program 740,496 bytes, gate exit 0, both proofs `selftest ok` (valid 99, tampered 1). Every figure from the artifact's `vm_measure_core.log`, compared part by part with run 48023799068's.
+
+| | array_sum before | after | bootloader before | after |
+|---|---|---|---|---|
+| transaction | 55,771,697 | 46,273,733 | 128,116,201 | 118,259,273 |
+| decode | 9,780,411 | 258,078 | 10,761,180 | 900,801 |
+| `verify_values` | 42,974,845 | 43,011,659 | 72,379,724 | 72,417,751 |
+| of which Merkle trees | 7,528,504 | 7,543,968 | 11,818,379 | 11,834,179 |
+| of which FRI decommitment | 18,928,097 | 18,949,447 | 19,471,646 | 19,493,873 |
+| of which answers | 16,270,312 | 16,270,312 | 40,493,024 | 40,493,024 |
+
+No part other than decode moved by more than 50,000 units, and no peak other than decode's changed. So the gain is the second decode in the walk (about 9.5 million on array_sum and 9.9 million on the bootloader), and the slice reader made no measurable difference against `io::Read`: the readers were not the cost. The transaction is back to where it was before in-place reading (run 48015959143: 46.0 and 118.4 million), now with the heap figures of run 48023799068.
+
+What the roughly 10 million units in the Merkle and FRI parts above run 48019774257 are: the one decode of each decommitment and layer proof, which run 48019774257 counted under decode (10,666,526 then). UNVERIFIED cause: serde decodes a hash as 32 separate `u8`s and a `SecureField` as four `M31`s, each a bounds-checked read; reading the hashes and witness values in place, as the queried values already are, would test it.
+
+Decode's peak on the bootloader is 264,096 (was 286,704), still 1,952 bytes over 256 KiB: the decoded claim and the column offsets (2,114 columns).
