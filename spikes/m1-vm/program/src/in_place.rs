@@ -10,9 +10,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use bincode::Options;
+use num_traits::Zero;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use solana_program_error::ProgramError;
 use stwo::core::fields::m31::{BaseField, M31};
+use stwo::core::fields::qm31::SecureField;
 use stwo::core::fri::{FriLayerProof, FriProof};
 use stwo::core::pcs::TreeVec;
 use stwo::core::pcs::quotients::CommitmentSchemeProof;
@@ -22,16 +25,37 @@ use stwo::core::vcs_lifted::verifier::MerkleDecommitmentLifted;
 
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
 
-/// The next value from the reader, as `bincode::deserialize` reads it (fixint, trailing bytes
+fn options() -> impl Options {
+    bincode::DefaultOptions::new().with_fixint_encoding().allow_trailing_bytes()
+}
+
+/// The value at the start of `bytes`, as `bincode::deserialize` reads it (fixint, trailing bytes
 /// allowed), on the heap; not inlined, so each type decodes in its own frame.
 #[inline(never)]
-pub fn next<T: DeserializeOwned>(r: &mut &[u8]) -> Result<Box<T>, ProgramError> {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .allow_trailing_bytes()
-        .deserialize_from(r)
-        .map(Box::new)
-        .map_err(|_| BAD)
+fn at<T: DeserializeOwned>(bytes: &[u8]) -> Result<Box<T>, ProgramError> {
+    options().deserialize(bytes).map(Box::new).map_err(|_| BAD)
+}
+
+/// The next value from the reader, which then moves past it. Decoded from the slice (run
+/// 48023799068's `io::Read` path cost about twice as much); with fixint encoding a value's
+/// serialized size is exactly the bytes it was read from.
+pub fn next<T: DeserializeOwned + Serialize>(r: &mut &[u8]) -> Result<Box<T>, ProgramError> {
+    let value = at::<T>(*r)?;
+    let used = usize::try_from(options().serialized_size(&*value).map_err(|_| BAD)?).map_err(|_| BAD)?;
+    skip(r, used)?;
+    Ok(value)
+}
+
+fn skip(r: &mut &[u8], n: usize) -> Result<(), ProgramError> {
+    *r = r.get(n..).ok_or(BAD)?;
+    Ok(())
+}
+
+/// Moves `r` past a `Vec` of `n_bytes`-sized items, returning its length.
+fn skip_vec(r: &mut &[u8], item_bytes: usize) -> Result<usize, ProgramError> {
+    let n = usize::try_from(*next::<u64>(r)?).map_err(|_| BAD)?;
+    skip(r, n.checked_mul(item_bytes).ok_or(BAD)?)?;
+    Ok(n)
 }
 
 pub struct InPlace<'a> {
@@ -52,7 +76,7 @@ impl InPlace<'_> {
     where
         MerkleDecommitmentLifted<H>: DeserializeOwned,
     {
-        Ok(*next(&mut &self.bytes[self.decommitments[tree]..])?)
+        Ok(*at(&self.bytes[self.decommitments[tree]..])?)
     }
 
     /// One tree's queried values, as `ColumnVec<Vec<BaseField>>`.
@@ -76,7 +100,7 @@ impl InPlace<'_> {
         FriLayerProof<H>: DeserializeOwned,
     {
         let offset = j.map_or(self.first_layer, |j| self.inner_layers[j]);
-        Ok(*next(&mut &self.bytes[offset..])?)
+        Ok(*at(&self.bytes[offset..])?)
     }
 }
 
@@ -87,9 +111,9 @@ pub fn placeholder<H: MerkleHasherLifted>(commitment: H::Hash) -> FriLayerProof<
 }
 
 /// Reads `StarkProof` from `r` (which starts at it, inside `bytes`): the small fields decoded, the
-/// large ones located. Every decommitment and layer proof is decoded once here and dropped, so a
-/// malformed one fails here as it would in a full decode; queried columns are length-checked and
-/// skipped, their values read later.
+/// large ones located. Decommitments, queried columns and FRI layer proofs are skipped by their
+/// length prefixes and decoded once, by the part that uses them; a malformed one fails there
+/// instead of here, with the same rejection.
 #[inline(never)]
 pub fn walk<'a, H: MerkleHasherLifted>(
     bytes: &'a [u8],
@@ -98,35 +122,44 @@ pub fn walk<'a, H: MerkleHasherLifted>(
 where
     MerkleDecommitmentLifted<H>: DeserializeOwned,
     FriLayerProof<H>: DeserializeOwned,
-    TreeVec<H::Hash>: DeserializeOwned,
+    TreeVec<H::Hash>: DeserializeOwned + Serialize,
+    H::Hash: DeserializeOwned + Serialize,
 {
     let pos = |r: &&[u8]| bytes.len() - r.len();
     let config = *next(r)?;
     let commitments = *next::<TreeVec<H::Hash>>(r)?;
     let oods_proof_of_work = *next::<u64>(r)?;
     let sampled_values = *next(r)?;
+    // Sizes of a hash and of a field element as the encoder writes them.
+    let hash = usize::try_from(options().serialized_size(commitments.first().ok_or(BAD)?).map_err(|_| BAD)?).map_err(|_| BAD)?;
+    let felt = usize::try_from(options().serialized_size(&SecureField::zero()).map_err(|_| BAD)?).map_err(|_| BAD)?;
+    // `FriLayerProof` is `fri_witness: Vec<SecureField>`, `decommitment` (`hash_witness: Vec<Hash>`), `commitment`.
+    let layer = |r: &mut &[u8]| -> Result<H::Hash, ProgramError> {
+        skip_vec(r, felt)?;
+        skip_vec(r, hash)?;
+        Ok(*next::<H::Hash>(r)?)
+    };
     let mut decommitments = vec![];
     for _ in 0..*next::<u64>(r)? {
         decommitments.push(pos(r));
-        next::<MerkleDecommitmentLifted<H>>(r)?;
+        skip_vec(r, hash)?;
     }
     let mut columns = vec![];
     for _ in 0..*next::<u64>(r)? {
         let mut tree = vec![];
         for _ in 0..*next::<u64>(r)? {
-            let n = usize::try_from(*next::<u64>(r)?).map_err(|_| BAD)?;
-            tree.push((pos(r), n));
-            *r = r.get(n.checked_mul(4).ok_or(BAD)?..).ok_or(BAD)?;
+            let start = pos(r) + 8;
+            tree.push((start, skip_vec(r, 4)?));
         }
         columns.push(tree);
     }
     let first_layer = pos(r);
-    let first = next::<FriLayerProof<H>>(r)?.commitment;
+    let first = layer(r)?;
     let mut inner_layers = vec![];
     let mut inner = vec![];
     for _ in 0..*next::<u64>(r)? {
         inner_layers.push(pos(r));
-        inner.push(placeholder(next::<FriLayerProof<H>>(r)?.commitment));
+        inner.push(placeholder(layer(r)?));
     }
     let last_layer_poly = *next(r)?;
     let proof_of_work = *next::<u64>(r)?;
