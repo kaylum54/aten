@@ -50,9 +50,9 @@ The gate is the same for both. On the host, for every component, on random input
 
 Route A is preferred if its compute cost per constraint, measured in the VM, is within twice that of compiled code. The parts of verification that do not evaluate constraints (channel, proofs of work, FRI, Merkle decommitment) do not have this problem and are measured now, with the composition value supplied from the host.
 
-## D6. How Cairo verification is split (8 December 2026, draft until route A reports)
+## D6. How Cairo verification is split (8 December 2026)
 
-From spike 1.1b (`NOTES-1.1.md` on `t3/m1-vm`, runs 48015959143 to 48046757453, the two Keccak proofs `cairo0_array_sum` and `cairo1_tiny_bootloader`). Without constraint evaluation, verification costs about 36 and 90 million compute units: the parts of run 48015959143 other than decoding and the measuring-only public sum, with `verify_values` and decoding as run 48046757453 measured them. At D9's 1,000,000 a step that is at least 37 and 91 transactions, before route A's figure. The compute is not the hard limit. The heap is: four upstream steps hold work for every column or every public memory entry at once and peak at up to 1.6 MB against 256 KiB.
+From spike 1.1b (`NOTES-1.1.md` on `t3/m1-vm`, runs 48015959143 to 48046757453, the two Keccak proofs `cairo0_array_sum` and `cairo1_tiny_bootloader`). Without constraint evaluation, verification costs about 36 and 90 million compute units: the parts of run 48015959143 other than decoding and the measuring-only public sum, with `verify_values` and decoding as run 48046757453 measured them. Route A adds 1,415,299 and 3,997,309 (run 48060423508), so about 37.6 and 94.0 million in all: at least 38 and 95 transactions at D9's 1,000,000 a step. The compute is not the hard limit. The heap is: four upstream steps hold work for every column or every public memory entry at once and peak at up to 1.6 MB against 256 KiB.
 
 - **The proof is never decoded whole.** It stays in the sealed buffer and every step reads the fields it needs in place, as spike items 2 and 3 (d) do. The claim is read the same way, which also removes decoding's bootloader peak (264,096 bytes).
 - **Aten has its own resumable versions of five steps**, each checked against upstream's function on both proofs before it is used:
@@ -63,7 +63,14 @@ From spike 1.1b (`NOTES-1.1.md` on `t3/m1-vm`, runs 48015959143 to 48046757453, 
   - The claim's `mix_into`: its three preimages are written into a scratch region by range, then each is hashed with one `sol_keccak256` call. About 370,000 bytes for the bootloader, so the region's size is set from the claim when verification begins.
 - **One state account per verification** holds the shared context (channel, out-of-domain point, random coefficient, folding challenges, query positions: about 964 bytes), the step cursor, the largest per-step state above, and the scratch region. The client creates it at the size BeginVerify computes from the claim.
 - **The program plans the steps**, from the validated claim and the measured cost per column, per query and per entry, as milestone 0's plan does. A step instruction carries only its index. Every planned step must measure at or under D9's ceiling of 1,200,000 on both fixtures, and a test fails if one does not.
-- **Constraint evaluation** goes where route A or B puts it. Route A can stop between any two operations, so it splits by operation count.
+- **Constraint evaluation** is route A (D7). It runs one component at a time and can stop between any two operations, so it splits by operation count. The worst component, the bootloader's `mul_opcode`, costs 612,673 units and peaks at 308,038 bytes of live heap on a base of 274,680, so its own work is about 33 KB.
 - **The gate is the roadmap's:** the split path gives the same verdict and the same error as step 1.2's verifier on every altered proof in the testkit.
 
-Left open until route A reports: the cost and heap of constraint evaluation, and so the total transaction count.
+## D7. Route A for constraint evaluation (8 December 2026)
+
+Spike 1.1b measured route A (run 48060423508, `NOTES-1.1.md` on `t3/m1-vm`). On the host, each component's interpreted result equals upstream's `PointEvaluator` on both proofs' real points and on 100 random inputs, with no mismatch, and the chained result equals the proof's composition value. In the VM, an interpreted secure-field multiplication costs 347 units against 321 compiled (8% more) and an addition 60 against 45 (33% more). D5's rule was "within twice compiled", so route A is chosen and route B's sample is not built.
+
+Two things the spike does not yet do, which the build must:
+
+- **The programs are pinned, never supplied.** In the spike a third account carries them. In Aten they are generated from the pinned upstream by a script in the repository, and the program accepts only programs whose hash it holds (or carries them in its own binary). CI regenerates them and fails if they differ.
+- **One program per component.** The spike's programs differ per proof, because they name each column by its global index and bake in the row count. They are rewritten with indices relative to the component and the size as an input, so each component has one fixed program to pin.
