@@ -252,3 +252,34 @@ Setup, before the run. `in_place.rs`: the decode walks the proof's bincode bytes
 Each part then reads only its own bytes: a tree's decommitment and columns when the tree is verified, each query's row of values when the query is answered, each FRI layer's proof when the layer is verified (the `FriVerifier` is committed with layer proofs that hold only their commitments, which is all `commit` reads, and each is swapped for the real proof for its own verification and back after). The claims are dropped after the interaction commitment and the layout after the mask points. The checks and their order are unchanged.
 
 Expected limit, to confirm in the run: upstream's `MerkleVerifierLifted::verify` and `fri_answers` take a tree's queried values as owned `Vec<Vec<BaseField>>` for all queries at once, so a tree with many columns needs them all on the heap during its part (the bootloader's trace tree: 1,114 columns of 70 values, about 339 KB with the vector headers).
+
+### Run 48023799068 (`c3908a5`): proof fields read in place
+
+Program 727,848 bytes, gate exit 0, both proofs `selftest ok` (valid 99; tampered and wrong constraint value 1). Keccak proofs, `cairo-air` opt-level `s`, every figure from the artifact's `vm_measure_core.log`. Heap figures are bump-allocator live bytes; the chain's limit is 262,144 (256 KiB).
+
+Goal of item 2 (every part's peak live heap under 256 KiB on both proofs): **not met.** Parts under the limit: 43 of 54 for array_sum, 23 of 54 for the bootloader. In-place reading removed the decoded proof from the base (live after decode 60,984 bytes, was 624,280; bootloader 259,680, was 1,201,424), and every FRI part now fits on both proofs. What stays over, and why (each from upstream code the program calls as is):
+
+| part | array_sum peak | bootloader peak | what holds the heap |
+|---|---|---|---|
+| merkle_tree1 / merkle_tree2 | 333,520 / 338,272 | 980,056 / 814,360 | `MerkleVerifierLifted::verify` takes the tree's queried values as owned columns, then builds a sorted copy and a `HashMap<position, Vec<BaseField>>` row copy: about three copies of columns x queries |
+| merkle_tree0 / merkle_tree3 | 240,544 / 163,808 (fit) | 409,096 / 332,360 | the same, on a base of 277,710 |
+| fri_answers_setup and each batch | 407,758 to 412,656 | 1,079,286 to 1,089,536 | `build_samples_with_randomness_and_periodicity`, `ColumnSampleBatch::new_vec` and `quotient_constants` build per-column state for all columns (about 298,000 and 801,000 bytes above the base), held for every query |
+| fri_first_layer | 412,188 | 1,088,988 | measurement boundary: its part starts while the answers' state is still live; its own work fits (live 41,536 and 79,576 after it) |
+| claim_mix_into (bootloader) | 129,074 (fit) | 1,640,698 | upstream `CairoClaim::mix_into` flattens the claim and its public memory, about 1.28 MB transient |
+| logup_sum (bootloader) | 116,566 (fit) | 674,658 | the public data's lookup sum, about 311,000 transient |
+| every bootloader part from decode to fri_pow_and_queries | | 273,128 to 393,832 | the base: the decoded claim (dropped after the interaction commitment), the sampled values, the column offsets (2,114 columns) and the mask points |
+
+FRI parts on the bootloader: fold_first peak 81,736, inner layer 0 166,416 falling to 72,128 at layer 18, last layer 71,198. On array_sum: 43,696, 127,032 to 34,088, 33,158.
+
+Cost of reading in place, against run 48019774257: `verify_values` 42,974,845 units (was 32,531,676) and 72,379,724 (was 60,179,789). Merkle 7,528,504 (was 3,212,627) and 11,818,379 (6,229,834); FRI decommitment 18,928,097 (12,982,549) and 19,471,646 (13,339,135); answers about the same (16,270,312 and 40,493,024). The decode itself fell to 9,780,411 and 10,761,180 (was 10,666,526 and 13,612,709). The extra cost is the readers: each queried value is read on its own, and each decommitment and layer proof is decoded twice (once in the walk, once in its part) through bincode's `io::Read` path (`deserialize_from`), which reads element by element; decoding from a slice at the recorded offset, and not decoding in the walk, are the obvious cuts, not made yet.
+
+What stands in the way of 256 KiB, then, is not the proof storage but three upstream functions that hold work proportional to all columns at once: the Merkle verify (three copies of a tree's rows), the answers setup (per-column sample batches and constants for every query), and for large public memory the claim's `mix_into` and the public logup. Meeting the limit means calling them on part of the data at a time, which their signatures do not allow, so it means Aten's own resumable versions of those steps (verifier logic, so a decision), with state carried between transactions in an account.
+
+### Item 4: does FRI inner layer 0 split by query range? (from upstream's code, no run)
+
+Yes for the per-query work, and by tree level for the rest. `FriInnerLayerVerifier::verify_and_fold` does three things: `compute_decommitment_positions_and_rebuild_evals` (independent per folding coset), `MerkleVerifierLifted::verify` on the layer's decommitment, and `fold_line` (independent per coset). The Merkle verify (`vcs_lifted/verifier.rs`) hashes each queried leaf independently, then walks up one level at a time, pairing sibling hashes from the previous level or taking the next hash from the witness. So:
+
+- leaf hashing, rebuilding evaluations and folding split by query range, carrying the leaf hashes (40 bytes a position: index and hash) and the folded values (16 bytes a query);
+- the walk up the tree splits by level, carrying the current level's `(position, hash)` pairs (at most 140, 5,600 bytes) and the index into the witness, since the witness is one shared multi-proof consumed in level order, not a set of per-query paths.
+
+The same holds for the trace trees: their cost is mostly leaf hashing (1,114 columns a leaf for the bootloader's trace tree), which splits by query and can read each row in place, with no copy of the columns on the heap. This needs the resumable Merkle verify of the paragraph above; layer 0's 1.01 to 1.81 million units then divide across transactions with under 6 KB carried.
