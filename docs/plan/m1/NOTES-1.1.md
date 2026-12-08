@@ -319,3 +319,27 @@ Setup, before the run (`program/src/public_logup.rs`). After upstream's `PublicD
 - in chunks of 128 entries (`pl_chunk{n}`), each chunk rebuilt from the claim and the index of its first entry, with its own batch inverse, added to a running sum. The state a chunk carries is the sum and the index, 24 bytes, logged as `state`. Each chunk's peak includes upstream's `get_entries`, which clones the program and output sections on every call; reading entries in place would remove that.
 
 Upstream's `combine` is called through its `Relation` trait, hence the new `stwo-constraint-framework` dependency (same commit, patched to the same clone).
+
+### Run 48036212107 (`aabbf9b`): result
+
+Program 776,952 bytes, gate exit 0, both proofs `selftest ok`; both new sums equal upstream's on both proofs (a mismatch rejects the valid proof). Valid transactions 47,182,355 and 152,817,094 units, the extra over run 48027668188 being the two added computations. Every figure from the artifact's `vm_measure_core.log`.
+
+Where the units go, bootloader (3,197 entries, 6,396 terms with the two state terms), each phase including about 4,500 units of logging:
+
+| step | units | per entry |
+|---|---|---|
+| `pl_entries` (`get_entries` collected) | 83,223 | 26 |
+| `pl_split` (`split_f252`, 28 limbs) | 1,961,035 | 613 |
+| `pl_combine_address` (3 values a term) | 1,043,965 | 327 |
+| `pl_combine_value` (30 values a term, with the `concat`) | 7,987,560 | 2,498 |
+| `pl_batch_inverse` | 6,290,145 | 1,967 (983 a term) |
+| `pl_sum` | 215,711 | 67 |
+| total | 17,581,639 | 5,499 |
+
+Upstream's single call is 18,097,478. On array_sum (83 entries) the same steps total 468,586. So the combine of the value (about 83 units for each of its 30 values) and the batch inverse are 82% of the cost, the limb split 11%.
+
+In chunks of 128 entries with the running sum carried (24 bytes of state, logged per chunk): the bootloader takes 25 chunks, 671,836 to 686,437 units each, 16,976,119 in all (5,310 an entry); array_sum one chunk of 439,967. Chunks cost slightly more as they go, about 635 units a chunk, from `skip` walking the iterator past the earlier entries; reading entries by index removes that. The chunked total is under the single call's, so cutting costs nothing measurable.
+
+Entries per transaction (brief's 1,000,000 units): the two first chunks, 83 entries for 439,967 and 128 for 671,836, give about 5,153 units an entry plus 12,268 a chunk (UNVERIFIED as a fit: two proofs, whose cloned sections differ in size), so about 191 entries a transaction for this step alone, 17 transactions for the bootloader's 3,197.
+
+Heap: each bootloader chunk peaks at 482,526 on a live base of 367,710 (the decoded claim and earlier state); the chunk's own 114,816 is upstream's `get_entries` cloning the program and output sections, since a chunk's terms are 258 x 16 bytes. With the claim and entries read in place from the account, a chunk needs a few KB.
