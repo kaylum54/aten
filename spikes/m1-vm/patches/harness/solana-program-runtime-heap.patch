@@ -1,0 +1,17 @@
+solana-program-runtime 4.3.2, host harness only (brief 1.1b step 1): give a heap larger than the
+chain's 256 KiB when the harness asks for one. The pool's buffers are 256 KiB, so a raised
+ComputeBudget::heap_size panicked with "invalid heap size" (run 48012792034). Not linked into the
+program and not part of verification: it only lets LiteSVM run with the heap limit raised.
+
+--- a/src/mem_pool.rs	2026-12-08 08:02:18.770742076 +0000
++++ b/src/mem_pool.rs	2026-12-08 08:02:18.782742074 +0000
+@@ -134,6 +134,9 @@
+     }
+ 
+     pub fn get_heap(&mut self, heap_size: u32) -> AlignedMemory<{ HOST_ALIGN }> {
++        if heap_size > MAX_HEAP_FRAME_BYTES {
++            return AlignedMemory::zero_filled(heap_size as usize);
++        }
+         debug_assert!((MIN_HEAP_FRAME_BYTES..=MAX_HEAP_FRAME_BYTES).contains(&heap_size));
+         self.heap
+             .get()

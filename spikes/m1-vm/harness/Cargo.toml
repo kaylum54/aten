@@ -32,3 +32,8 @@ solana-transaction-error = "~3.4.0"
 cairo-air = { path = "../upstream/crates/cairo-air" }
 stwo = { path = "../upstream/crates/stwo" }
 stwo-cairo-common = { path = "../upstream/crates/common" }
+
+# LiteSVM's runtime with a heap above 256 KiB allowed (patches/harness/solana-program-runtime-heap.patch);
+# steps.sh downloads the crate and applies the patch before building. Host tool only.
+[patch.crates-io]
+solana-program-runtime = { path = "solana-program-runtime-4.3.2" }

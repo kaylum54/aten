@@ -153,3 +153,11 @@ Program 706,632 bytes, 1,180 symbols, 46 flagged, 1 linked: `cairo_air::relation
 ### Run 48010189971 (`6970da8`): the gate passes; the harness did not build
 
 With main's narrowed gate (an address base up to 8 bytes under the frame allowed; run 47772054851's two flags were a `[u32; 40]` loop's base one element below the array, never read): program 706,600 bytes, 1,181 symbols, 45 flagged, 0 linked, gate exit 0. The proofs were written. The host harness then failed to build: the spike's `RUSTFLAGS=-C target-cpu=native` on an avx512f runner makes `stwo` request `feature(stdarch_x86_avx512)`, which stable rustc refuses. Fix: the harness builds without `RUSTFLAGS`.
+
+### Run 48012792034 (`faa1533`): the VM refused the raised heap
+
+The gate passed again (706,600 bytes, 0 flagged linked, exit 0), the harness built, and the native checks passed for `cairo0_array_sum`: valid accepted, tampered rejected, the host's constraint value equal to the proof's composition value. Native peak live heap 1,047,414 bytes over 18,181 allocations (upstream `verify_cairo`, host). Layout 11,452 bytes: 312 trace columns with 312 mask points, 320 interaction columns with 440, 41 preprocessed columns read, composition log degree bound 21.
+
+The first VM run then panicked in `solana-program-runtime` 4.3.2 (`vm.rs`, "invalid heap size"): its memory pool hands out buffers of `MAX_HEAP_FRAME_BYTES`, 256 KiB, and slices them to the requested size, so a `heap_size` above 256 KiB cannot be given whatever the `ComputeBudget` says. The chain's limit is the same 256 KiB, and the native run alone peaks at about 4 times that: verification as written does not fit one invocation's heap, which the split design must account for.
+
+To measure anyway, the harness's runtime is patched (`patches/harness/solana-program-runtime-heap.patch`, applied by `steps.sh` to the published 4.3.2 crate): a heap request above 256 KiB gets a fresh buffer of that size. Host tool only; the program and the verifier are unchanged.

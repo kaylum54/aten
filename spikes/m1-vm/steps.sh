@@ -159,6 +159,10 @@ vm_measure_core() {
   local harness="$VM_DIR/harness" status=0
   cd "$harness"
   test -f Cargo.lock || cp "$VM_DIR/upstream/Cargo.lock" Cargo.lock
+  # The runtime pool hands out 256 KiB heaps at most (run 48012792034); see the patch's header.
+  rm -rf solana-program-runtime-4.3.2
+  curl -sSfL https://static.crates.io/crates/solana-program-runtime/solana-program-runtime-4.3.2.crate | tar xz
+  patch -p1 -d solana-program-runtime-4.3.2 < "$VM_DIR/patches/harness/solana-program-runtime-heap.patch"
   cargo +stable --version
   # Without the spike's target-cpu=native: on an avx512f runner stwo then enables a nightly-only
   # feature, which stable refuses (run 48010189971).
