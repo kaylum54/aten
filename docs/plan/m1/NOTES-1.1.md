@@ -204,3 +204,9 @@ What this says for the split, before any constraint is evaluated:
 - The public data's lookup sum grows with public memory (83 entries: 0.48 million; 3,197 entries: 18.1 million) and is computed twice by upstream's `logup_sum`, once alone here for the figure; for the bootloader proof it is the second largest part.
 - `claim_mix_into` is 4.6 million for the bootloader proof (its claim is 114,629 bytes in bincode against 2,485).
 - No single call fits the chain's 256 KiB heap, even without the constraints.
+
+## `verify_values` broken down (step `vm-measure-core` again)
+
+Setup, before the run. `verify_core::verify_values` is `CommitmentSchemeVerifier::verify_values` with `FriVerifier::decommit` and `fri_answers` written out as upstream has them (the visibility patch makes the FRI pieces callable), with a phase after each part the split would cut along: `values_mix` (sampled values into the channel, random coefficient), `fri_commit`, `fri_pow_and_queries`, `merkle_tree0` to `merkle_tree3`, `fri_answers_setup` and `fri_answers_q<first>` per 10 queries, `fri_first_layer`, `fri_fold_first`, `fri_inner_<j>` per inner layer, `fri_last_layer`. Upstream's `zip_eq` over the trees becomes an equal-length assert, which is what `zip_eq` does on a mismatch.
+
+Each part is one figure: `<proof>.part.<phase> cu=<units> live=<heap bytes at its end> peak=<peak live bytes during it> state=<bytes>`. `state` is the derived values (not in the proof) that later parts still need, computed in the program from the real lengths: the channel and random coefficient until the queries are drawn, then the random coefficient, the FRI folding coefficients, the query positions, the answers so far, and in FRI the current layer's evaluations and positions. The proof bytes each part reads are `<proof>.proof_bytes.<part>`, computed on the host with bincode from the same proof.

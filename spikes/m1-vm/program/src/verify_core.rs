@@ -11,8 +11,10 @@
 //! frame, and the two halves of the verification are separate non-inlined functions.
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::iter::zip;
 
 use cairo_air::claims::{CairoClaim, CairoInteractionClaim, logup_sum};
 use cairo_air::components::memory_address_to_id::MEMORY_ADDRESS_TO_ID_SPLIT;
@@ -23,17 +25,25 @@ use num_traits::Zero;
 use solana_msg::msg;
 use stwo::core::channel::{Channel, MerkleChannel};
 use stwo::core::circle::CirclePoint;
+use stwo::core::fields::m31::BaseField;
 use stwo::core::fields::qm31::{SECURE_EXTENSION_DEGREE, SecureField};
+use stwo::core::fri::{CirclePolyDegreeBound, FriVerifier};
+use stwo::core::pcs::quotients::{
+    ColumnSampleBatch, CommitmentSchemeProof, PointSample, accumulate_row_quotients,
+    build_samples_with_randomness_and_periodicity, quotient_constants,
+};
+use stwo::core::pcs::utils::prepare_preprocessed_query_positions;
 use stwo::core::pcs::{CommitmentSchemeVerifier, TreeVec};
 use stwo::core::poly::circle::CanonicCoset;
 use stwo::core::proof::StarkProof;
 use stwo::core::proof_of_work::OODS_POW_BITS;
+use stwo::core::utils::bit_reverse_index;
 use stwo::core::verifier::{COMPOSITION_LOG_SPLIT, PREPROCESSED_TRACE_IDX};
 use stwo_cairo_common::memory::LOG_MEMORY_ADDRESS_BOUND;
 use stwo_cairo_common::preprocessed_columns::preprocessed_trace::PreProcessedTraceVariant;
 
 use crate::layout::Layout;
-use crate::phase;
+use crate::{phase, state};
 
 /// The fields of `CairoProofForRustVerifier`, in its order, the large ones on the heap.
 pub struct ProofParts<H: stwo::core::vcs_lifted::merkle_hasher::MerkleHasherLifted> {
@@ -194,9 +204,134 @@ fn oods_and_values<MC: MerkleChannel>(
         return Err("composition OODS value does not match the host's constraint value");
     }
     let StarkProof(commitment_scheme_proof) = *stark_proof;
-    commitment_scheme_verifier
-        .verify_values(sample_points, commitment_scheme_proof, channel)
-        .map_err(|_| "verify_values (Merkle and FRI)")?;
-    phase("verify_values");
+    verify_values(commitment_scheme_verifier, sample_points, commitment_scheme_proof, channel)
+}
+
+/// Bytes of a `SecureField` and of a query position, for the carried-state figures.
+const FELT: usize = 16;
+const POSITION: usize = 8;
+/// Queries answered between two phase logs.
+const ANSWER_BATCH: usize = 10;
+
+/// `CommitmentSchemeVerifier::verify_values` with `FriVerifier::decommit` and `fri_answers` inlined
+/// as written upstream, with a phase log after each part the split would cut along: the
+/// commitment phase, each tree's decommitment, the answers per batch of queries, the first FRI
+/// layer, each inner layer and the last layer. Before each phase, `state` logs the derived values
+/// (not in the proof) that later parts still need.
+#[inline(never)]
+fn verify_values<MC: MerkleChannel>(
+    cs: &CommitmentSchemeVerifier<MC>,
+    sampled_points: TreeVec<Vec<Vec<CirclePoint<SecureField>>>>,
+    proof: CommitmentSchemeProof<MC::H>,
+    channel: &mut MC::C,
+) -> Result<(), &'static str> {
+    channel.mix_felts(&proof.sampled_values.clone().flatten_cols());
+    let random_coeff = channel.draw_secure_felt();
+    let lifting_log_size = cs.trees.last().unwrap().height;
+    let bound = CirclePolyDegreeBound::new(lifting_log_size - cs.config.fri_params.log_blowup_factor);
+    state(size_of_val(channel) + FELT);
+    phase("values_mix");
+
+    // FRI commitment phase on OODS quotients.
+    let mut fri_verifier = FriVerifier::<MC>::commit(channel, cs.config.fri_params, proof.fri_proof, bound)
+        .map_err(|_| "FRI commit")?;
+    let alphas = FELT * (1 + fri_verifier.inner_layers.len());
+    state(size_of_val(channel) + FELT + alphas);
+    phase("fri_commit");
+
+    // Get FRI query positions. Gated by the query proof of work.
+    fri_verifier.verify_proof_of_work(channel).map_err(|_| "FRI proof of work")?;
+    let query_positions = fri_verifier.sample_query_positions(channel);
+    let preprocessed_query_positions =
+        prepare_preprocessed_query_positions(&query_positions, lifting_log_size, cs.trees[0].height);
+    let carried = FELT + alphas + POSITION * (query_positions.len() + preprocessed_query_positions.len());
+    state(carried);
+    phase("fri_pow_and_queries");
+
+    // Verify decommitments, one tree at a time (upstream zips with zip_eq, which panics on a length mismatch).
+    let queried_values = proof.queried_values.clone();
+    assert_eq!(cs.trees.len(), proof.decommitments.len());
+    assert_eq!(cs.trees.len(), queried_values.len());
+    for (i, ((tree, decommitment), values)) in
+        cs.trees.iter().zip(proof.decommitments.0).zip(queried_values.0).enumerate()
+    {
+        let positions = if i == 0 { &preprocessed_query_positions } else { &query_positions };
+        tree.verify(positions, values, decommitment).map_err(|_| "Merkle decommitment")?;
+        state(carried);
+        phase(&format!("merkle_tree{i}"));
+    }
+
+    // Answer FRI queries.
+    let samples = sampled_points.zip_cols(proof.sampled_values).map_cols(|(sampled_points, sampled_values)| {
+        zip(sampled_points, sampled_values).map(|(point, value)| PointSample { point, value }).collect::<Vec<_>>()
+    });
+    let fri_answers = answers(cs, samples, random_coeff, &query_positions, proof.queried_values, lifting_log_size, carried)?;
+
+    // FriVerifier::decommit.
+    let queries = fri_verifier.queries.take().expect("queries not sampled");
+    let first_layer_sparse_eval = fri_verifier
+        .first_layer
+        .verify(&queries, fri_answers)
+        .map_err(|_| "FRI first layer")?;
+    let sparse: usize = first_layer_sparse_eval.subset_evals.iter().map(Vec::len).sum();
+    state(alphas + FELT * sparse + POSITION * (queries.positions.len() + first_layer_sparse_eval.subset_domain_initial_indexes.len()));
+    phase("fri_first_layer");
+    let mut layer_queries = queries.fold(fri_verifier.params.fold_step);
+    let mut layer_query_evals = first_layer_sparse_eval.fold_circle(
+        fri_verifier.first_layer.folding_alpha,
+        fri_verifier.first_layer.column_commitment_domain,
+        fri_verifier.params.fold_step,
+    );
+    let n_inner = fri_verifier.inner_layers.len();
+    state(FELT * n_inner + FELT * layer_query_evals.len() + POSITION * layer_queries.positions.len());
+    phase("fri_fold_first");
+    for (j, layer) in fri_verifier.inner_layers.iter().enumerate() {
+        (layer_queries, layer_query_evals) =
+            layer.verify_and_fold(layer_queries, layer_query_evals).map_err(|_| "FRI inner layer")?;
+        state(FELT * (n_inner - j - 1) + FELT * layer_query_evals.len() + POSITION * layer_queries.positions.len());
+        phase(&format!("fri_inner_{j}"));
+    }
+    fri_verifier.decommit_last_layer(layer_queries, layer_query_evals).map_err(|_| "FRI last layer")?;
+    state(0);
+    phase("fri_last_layer");
     Ok(())
+}
+
+/// `fri_answers` as upstream, with a phase log per batch of `ANSWER_BATCH` queries.
+#[inline(never)]
+fn answers<MC: MerkleChannel>(
+    cs: &CommitmentSchemeVerifier<MC>,
+    samples: TreeVec<Vec<Vec<PointSample>>>,
+    random_coeff: SecureField,
+    query_positions: &[usize],
+    queried_values: TreeVec<Vec<Vec<BaseField>>>,
+    lifting_log_size: u32,
+    carried: usize,
+) -> Result<Vec<SecureField>, &'static str> {
+    let column_log_sizes = cs.trees.as_ref().map(|tree| tree.column_log_sizes.clone());
+    let queried_values = queried_values.flatten();
+    assert!(queried_values.iter().all(|queries_per_col| queries_per_col.len() == query_positions.len()));
+    let samples_with_randomness = build_samples_with_randomness_and_periodicity(
+        &samples,
+        column_log_sizes.0.into_iter().map(|x| x.into_iter()).collect(),
+        lifting_log_size,
+        random_coeff,
+    );
+    let sample_batches =
+        ColumnSampleBatch::new_vec(&samples_with_randomness.iter().flatten().collect::<Vec<_>>());
+    let lifting_domain = CanonicCoset::new(lifting_log_size).circle_domain();
+    let quotient_constants = quotient_constants(&sample_batches);
+    state(carried);
+    phase("fri_answers_setup");
+    let mut res = Vec::with_capacity(query_positions.len());
+    for (idx, position) in query_positions.iter().enumerate() {
+        let queried_values_at_row = queried_values.iter().map(|col| col[idx]).collect::<Vec<_>>();
+        let domain_point = lifting_domain.at(bit_reverse_index(*position, lifting_log_size));
+        res.push(accumulate_row_quotients(&sample_batches, &queried_values_at_row, &quotient_constants, domain_point));
+        if (idx + 1) % ANSWER_BATCH == 0 || idx + 1 == query_positions.len() {
+            state(carried + FELT * res.len());
+            phase(&format!("fri_answers_q{}", idx / ANSWER_BATCH * ANSWER_BATCH));
+        }
+    }
+    Ok(res)
 }

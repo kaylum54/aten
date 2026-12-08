@@ -18,6 +18,8 @@ mod sbf {
         pub live: usize,
         pub peak_live: usize,
         pub count: usize,
+        /// Peak of live bytes since the last `mark`.
+        pub part_peak: usize,
     }
 
     pub fn header() -> &'static mut Header {
@@ -42,6 +44,7 @@ mod sbf {
             hdr.next = end;
             hdr.live += layout.size();
             hdr.peak_live = hdr.peak_live.max(hdr.live);
+            hdr.part_peak = hdr.part_peak.max(hdr.live);
             hdr.count += 1;
             start as *mut u8
         }
@@ -70,4 +73,17 @@ pub fn log_stats() {
             hdr.count
         );
     }
+}
+
+/// Live bytes now and the peak of live bytes since the previous call, for the part that just ended.
+pub fn mark() -> (usize, usize) {
+    #[cfg(target_os = "solana")]
+    {
+        let hdr = sbf::header();
+        let peak = hdr.part_peak.max(hdr.live);
+        hdr.part_peak = hdr.live;
+        (hdr.live, peak)
+    }
+    #[cfg(not(target_os = "solana"))]
+    (0, 0)
 }

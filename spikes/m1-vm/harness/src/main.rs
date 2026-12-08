@@ -211,21 +211,65 @@ fn run(program: &[u8], proof: &[u8], layout: &Layout) -> Outcome {
     }
 }
 
-/// `Program log: phase: <name>` then `Program consumption: <N> units remaining`, as
-/// tests/vm-tests parses them; returns each phase with the units spent since the previous one.
-fn phase_cus(logs: &[String]) -> Vec<(String, u64)> {
-    let mut points: Vec<(String, u64)> = Vec::new();
-    let mut pending = None;
+/// `Program log: phase: <name> live=<bytes> peak=<bytes>` then `Program consumption: <N> units
+/// remaining`, as tests/vm-tests parses them, with an optional `Program log: state: <bytes>` before
+/// the phase line. Returns each phase's name and its figure line: the units spent since the
+/// previous phase, the heap's live bytes at its end, the peak of live bytes during it, and the
+/// derived state it hands on.
+fn phase_parts(logs: &[String]) -> Vec<(String, String)> {
+    let mut points: Vec<(String, String, u64)> = Vec::new();
+    let (mut pending, mut state) = (None, None);
     for line in logs {
-        if let Some(rest) = line.strip_prefix("Program log: phase: ") {
+        if let Some(rest) = line.strip_prefix("Program log: state: ") {
+            state = Some(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("Program log: phase: ") {
             pending = Some(rest.to_string());
         } else if let Some(rest) = line.strip_prefix("Program consumption: ") {
-            if let (Some(label), Some(Ok(left))) = (pending.take(), rest.split_whitespace().next().map(str::parse::<u64>)) {
-                points.push((label, left));
+            if let (Some(phase), Some(Ok(left))) = (pending.take(), rest.split_whitespace().next().map(str::parse::<u64>)) {
+                let (name, heap) = phase.split_once(' ').unwrap_or((&phase, ""));
+                let detail = match state.take() {
+                    Some(bytes) => format!("{heap} state={bytes}"),
+                    None => heap.to_string(),
+                };
+                points.push((name.to_string(), detail, left));
             }
         }
     }
-    points.windows(2).map(|w| (w[1].0.clone(), w[0].1.saturating_sub(w[1].1))).collect()
+    points.windows(2).map(|w| (w[1].0.clone(), format!("cu={} {}", w[0].2.saturating_sub(w[1].2), w[1].1))).collect()
+}
+
+fn serialized<T: serde::Serialize>(value: &T) -> u64 {
+    bincode::serialized_size(value).expect("size")
+}
+
+/// The bytes of proof (bincode) each part of `verify_values` reads, named as the program's phases.
+fn part_proof_bytes(bytes: &[u8]) -> Vec<(String, u64)> {
+    let proof: Proof = bincode::deserialize(bytes).expect("decode");
+    let p = &proof.stark_proof;
+    let fri = &p.fri_proof;
+    let mut parts = vec![
+        ("values_mix".to_string(), serialized(&p.sampled_values)),
+        (
+            "fri_commit".to_string(),
+            serialized(&fri.first_layer.commitment)
+                + fri.inner_layers.iter().map(|layer| serialized(&layer.commitment)).sum::<u64>()
+                + serialized(&fri.last_layer_poly),
+        ),
+        ("fri_pow_and_queries".to_string(), serialized(&fri.proof_of_work)),
+    ];
+    for i in 0..p.decommitments.len() {
+        parts.push((format!("merkle_tree{i}"), serialized(&p.decommitments[i]) + serialized(&p.queried_values[i])));
+    }
+    parts.push(("fri_answers".to_string(), serialized(&p.sampled_values) + serialized(&p.queried_values)));
+    parts.push((
+        "fri_first_layer".to_string(),
+        serialized(&fri.first_layer.fri_witness) + serialized(&fri.first_layer.decommitment),
+    ));
+    for (j, layer) in fri.inner_layers.iter().enumerate() {
+        parts.push((format!("fri_inner_{j}"), serialized(&layer.fri_witness) + serialized(&layer.decommitment)));
+    }
+    parts.push(("fri_last_layer".to_string(), serialized(&fri.last_layer_poly)));
+    parts
 }
 
 fn print_logs(label: &str, outcome: &Outcome) {
@@ -299,8 +343,11 @@ fn main() {
             continue;
         }
         print_logs(&format!("{label}.vm.valid"), &valid);
-        for (phase, cu) in phase_cus(&valid.logs) {
-            figure(format!("{label}.cu.{phase}"), &cu);
+        for (phase, detail) in phase_parts(&valid.logs) {
+            figure(format!("{label}.part.{phase}"), &detail);
+        }
+        for (part, bytes) in part_proof_bytes(&bytes) {
+            figure(format!("{label}.proof_bytes.{part}"), &bytes);
         }
     }
     std::process::exit(i32::from(failed));

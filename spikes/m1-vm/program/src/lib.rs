@@ -33,13 +33,21 @@ pub const ERR_REJECTED: u32 = 1;
 #[cfg(not(feature = "no-entrypoint"))]
 solana_program_entrypoint::entrypoint!(process_instruction);
 
-/// Logs a phase label and the compute units left, so the harness can take differences.
+/// Logs a phase label, the heap's live bytes and the peak since the last phase, and the compute
+/// units left, so the harness can take differences.
 pub fn phase(label: &str) {
-    msg!("phase: {}", label);
+    let (live, peak) = heap::mark();
+    msg!("phase: {} live={} peak={}", label, live, peak);
     #[cfg(target_os = "solana")]
     unsafe {
         solana_define_syscall::definitions::sol_log_compute_units_();
     }
+}
+
+/// Logs the bytes of derived state (values not in the proof) the next part needs; the harness
+/// attaches it to the phase logged next.
+pub fn state(bytes: usize) {
+    msg!("state: {}", bytes);
 }
 
 /// The next value from the proof bytes, on the heap; not inlined, so each type decodes in its own frame.
