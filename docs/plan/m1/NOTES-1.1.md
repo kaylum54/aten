@@ -365,3 +365,19 @@ UNVERIFIED in the FRI answers row: that `build_samples_with_randomness_and_perio
 ## Item 3 (d): hashes and FRI witness values read as bytes (step `vm-measure-core`)
 
 Tests the guess of item 3 (a) that serde's element-by-element decode is what the Merkle and FRI parts pay for their decommitments and layer proofs. Setup, before the run: `InPlace::decommitment` and `InPlace::layer` no longer call bincode. A hash witness is copied 32 bytes at a time (`Keccak256Hash(pub [u8; 32])`, derived serde, which bincode writes as the 32 bytes), a FRI witness value is four little-endian `u32`s into `QM31(CM31, CM31)` (derived serde, no range check, as for queried values), and each `Vec` is its little-endian `u64` length then its items; every read is bounds-checked and a length that does not fit rejects. Upstream's verifiers still get the same owned `MerkleDecommitmentLifted` and `FriLayerProof`, so nothing they check changes; a wrong read would fail the valid proof's Merkle roots. Baseline: run 48027668188, Merkle 7,543,968 and 11,834,179, FRI decommitment 18,949,447 and 19,493,873. Decode's bootloader peak (264,096) is not touched by this change.
+
+### Run 48046757453 (`c2ffc84`): result
+
+Program 776,680 bytes, gate exit 0, both proofs `selftest ok` (valid 99, tampered 1), so every hash and witness value read as bytes gave the Merkle roots and FRI checks upstream's decode gives. Every figure from the artifact's `vm_measure_core.log`; "before" is run 48036212107 (same program apart from this change; its Merkle and FRI parts equal run 48027668188's).
+
+| | array_sum before | after | bootloader before | after |
+|---|---|---|---|---|
+| transaction | 47,182,355 | 37,907,944 | 152,817,094 | 143,253,619 |
+| `verify_values` | 43,011,659 | 33,737,236 | 72,417,751 | 62,854,264 |
+| Merkle trees | 7,543,968 | 4,046,867 | 11,834,179 | 8,261,117 |
+| FRI decommitment | 18,949,447 | 13,172,125 | 19,493,873 | 13,503,448 |
+| answers | 16,270,312 | 16,270,312 | 40,493,024 | 40,493,024 |
+
+The guess of item 3 (a) holds: serde's per-element decode of hashes and witness values cost 9.3 and 9.6 million units. FRI is now back to run 48019774257's figures (12,982,549 and 13,339,135, when the whole proof was decoded up front), within 190,000 and 165,000. Merkle is still 834,000 and 2,031,000 over that run's (3,212,627 and 6,229,834): what remains is `tree_values` reading each queried value on its own (2,114 columns x 70 on the bootloader), which a resumable Merkle verify that hashes each row straight from the account would not do. Transactions are not comparable with run 48027668188's: both runs since include item 3 (b)'s two extra public logup computations.
+
+Heap peaks are unchanged (largest Merkle or FRI part peak: `fri_first_layer` 412,188 and 1,088,988, the answers' state, as before). Decode's bootloader peak stays 264,096, 7,952 bytes over 256 KiB; it did not fall out of this change.
