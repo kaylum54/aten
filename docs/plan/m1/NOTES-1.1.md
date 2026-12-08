@@ -210,3 +210,37 @@ What this says for the split, before any constraint is evaluated:
 Setup, before the run. `verify_core::verify_values` is `CommitmentSchemeVerifier::verify_values` with `FriVerifier::decommit` and `fri_answers` written out as upstream has them (the visibility patch makes the FRI pieces callable), with a phase after each part the split would cut along: `values_mix` (sampled values into the channel, random coefficient), `fri_commit`, `fri_pow_and_queries`, `merkle_tree0` to `merkle_tree3`, `fri_answers_setup` and `fri_answers_q<first>` per 10 queries, `fri_first_layer`, `fri_fold_first`, `fri_inner_<j>` per inner layer, `fri_last_layer`. Upstream's `zip_eq` over the trees becomes an equal-length assert, which is what `zip_eq` does on a mismatch.
 
 Each part is one figure: `<proof>.part.<phase> cu=<units> live=<heap bytes at its end> peak=<peak live bytes during it> state=<bytes>`. `state` is the derived values (not in the proof) that later parts still need, computed in the program from the real lengths: the channel and random coefficient until the queries are drawn, then the random coefficient, the FRI folding coefficients, the query positions, the answers so far, and in FRI the current layer's evaluations and positions. The proof bytes each part reads are `<proof>.proof_bytes.<part>`, computed on the host with bincode from the same proof.
+
+### Run 48019774257 (`9ef473e`): `verify_values` in parts
+
+Program 721,496 bytes, gate exit 0 (0 flagged functions linked), both proofs `selftest ok` as before (valid 99; tampered and wrong constraint value 1). Keccak proofs, `cairo-air` at opt-level `s`, every figure from the artifact's `vm_measure_core.log`. Units per part; heap `live` at the part's end and `peak` live bytes during it (bump allocator); `state` the derived bytes later parts need; `read` the proof bytes the part reads (bincode, host).
+
+| part | array_sum units | peak | state | read | bootloader units | peak | state | read |
+|---|---|---|---|---|---|---|---|---|
+| values_mix | 200,210 | 731,280 | 80 | 19,224 | 549,951 | 1,516,168 | 80 | 51,960 |
+| fri_commit | 24,012 | 703,328 | 400 | 668 | 24,040 | 1,404,488 | 400 | 668 |
+| fri_pow_and_queries | 23,361 | 700,840 | 1,456 | 8 | 22,744 | 1,402,000 | 1,456 | 8 |
+| merkle_tree0 | 757,548 | 994,464 | 1,456 | 75,984 | 870,102 | 2,096,296 | 1,456 | 76,656 |
+| merkle_tree1 | 1,019,251 | 961,552 | 1,456 | 120,912 | 2,776,027 | 2,296,888 | 1,456 | 352,560 |
+| merkle_tree2 | 1,044,165 | 837,984 | 1,456 | 123,216 | 2,185,698 | 1,845,336 | 1,456 | 272,496 |
+| merkle_tree3 | 391,663 | 630,048 | 1,456 | 33,360 | 398,007 | 1,329,192 | 1,456 | 34,032 |
+| fri_answers_setup | 2,767,059 | 869,582 | 1,456 | (all answers: 248,512) | 6,893,598 | 2,065,734 | 1,456 | (all answers: 660,832) |
+| fri_answers per 10 queries (7 batches) | 1,902,707 to 1,903,577 | 874,480 | 1,616 to 2,576 | | 4,731,051 to 4,732,406 | 2,075,984 | 1,616 to 2,576 | |
+| fri_first_layer | 555,427 | 874,012 | 3,680 | 29,936 | 641,118 | 2,075,436 | 3,680 | 30,608 |
+| fri_fold_first | 514,824 | 267,664 | 1,984 | 0 | 510,721 | 435,624 | 1,984 | 0 |
+| fri_inner_0 | 1,009,712 | 323,320 | 1,968 | 27,696 | 1,014,006 | 491,952 | 1,968 | 28,368 |
+| fri_inner_9 | 775,615 | 302,904 | 1,776 | 7,648 | 801,791 | 471,792 | 1,824 | 8,208 |
+| fri_inner_18 | 23,753 | 258,056 | 48 | 16 | 23,759 | 426,016 | 48 | 16 |
+| fri_last_layer | 6,054 | 257,126 | 0 | 28 | 6,064 | 425,086 | 0 | 28 |
+
+All 19 inner layers are in the log; their units fall steadily from layer 0 to 18 (array_sum 1,009,712, 986,874, 964,876, 938,853, 916,333, 890,932, 861,422, 839,434, 808,526, 775,615, 712,484, 644,067, 538,428, 418,842, 277,965, 168,052, 85,632, 44,444, 23,753), as the queries merge and the layer's proof shrinks (27,696 bytes at layer 0 to 16 at layer 16 and after).
+
+Sums by group (computed from the log): array_sum `verify_values` 32,531,676 (commitment phase 247,583, Merkle 3,212,627, answers 16,088,917, FRI decommitment 12,982,549); bootloader 60,179,789 (596,735, 6,229,834, 40,014,085, 13,339,135). Against run 48015959143's single `verify_values` (32,370,060 and 59,963,592), the added phase logs cost about 4,500 units each over 36 new phases; every per-part figure includes one such log.
+
+What it says for the split, at the brief's 1,000,000 units per transaction:
+
+- The answers dominate: 16.1 and 40.0 million, about 190,300 and 473,100 units per query after a setup of 2.8 and 6.9 million. Per query cost grows with the number of columns (632 and 1,950 trace and interaction columns plus preprocessed). A transaction answers about 5 queries for array_sum and 2 for the bootloader, and the setup itself (building the sample batches and quotient constants) is over the limit and must be split or carried as state. The per-query rows need the queried values of all trees at that position, so the answers part reads the 248,512 and 660,832 bytes of queried values and sampled values once in total, spread across transactions by query.
+- Merkle: trees 1 and 2 exceed 1,000,000 on both proofs (up to 2.78 million for the bootloader's trace tree) and must be split by query range, as milestone 0 split its trees.
+- FRI: layer 0 is just over 1,000,000 (1,009,712 and 1,014,006); every other layer fits alone, and layers 14 to 18 with the last layer fit together (array_sum 605,900). The state handed between FRI layers is under 2 KB.
+- Heap: live bytes stay above 256 KiB for every part, because the decoded proof (624,280 and 1,201,424 bytes after decode) stays live throughout. Without it, the FRI layers' own peaks (under 70 KB above the base) fit. Reading parts in place from the proof account, item 2 of the advisor's list, is what removes that base.
+- State handed between parts is small: at most 3,680 bytes (after the first FRI layer), and 1,456 through the Merkle parts (random coefficient, 20 folding coefficients, 140 query positions).
