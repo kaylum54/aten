@@ -7,6 +7,7 @@ Pinned commit: `303c0167b2cfaab57d1e4eb9e22bb76b605a6e28` (workspace version `2.
 - `stwo-constraint-framework`: **none (0 lines changed)**, consumed directly from Git at the pinned commit.
 - `stwo`: vendored copy at `vendor/stwo/`, wired via `[patch."https://github.com/starkware-libs/proving"]` in root `Cargo.toml`, `tests/vm-tests/Cargo.toml`, `tools/gen-fixture/Cargo.toml`, `testkit/Cargo.toml`, and `testkit/fuzz/Cargo.toml` so `stwo-constraint-framework` and all workspace crates resolve to the same copy. The full diff is recorded in `patches/stwo-visibility.patch` and enforced in CI by `scripts/check-upstream-patch.sh` (DECISIONS.md D6).
 - Patch SHA-256 (`patches/stwo-visibility.patch`): `c89c4c1e35739f451b2bf3de6ce1a4f235ef2258d49119e5f544659721c5c05d`
+- `stwo-constraint-framework` in the milestone 1 VM spike: `spikes/m1-vm/patches/constraint-framework-draw-inline-never.patch` adds `#[inline(never)]` to `LookupElements::draw` in `crates/constraint-framework/src/logup.rs`, because inlined into `CommonLookupElements::draw` its 2,048-byte powers array and 2,080-byte result overran SBPF v3's 4,096-byte frame by 128 bytes (run 47771116882); a codegen hint only, the same values in the same order.
 
 ### Reason
 
