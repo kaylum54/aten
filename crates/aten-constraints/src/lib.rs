@@ -59,6 +59,10 @@ pub enum Input {
     Z,
     /// kind 6: the component's claimed lookup sum.
     ClaimedSum,
+    /// kind 7: the component's offset from the claim, as a field element (`M31::from(u32)`): a
+    /// builtin's segment start (`start_ptr.value` of its public segment), or a `memory_id_to_big`
+    /// component's first id (the sum of 2^log size of the ones before it). Zero for the others.
+    Offset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +166,7 @@ fn input_at(b: &[u8], h: &Header, i: usize) -> Result<Input, Error> {
         4 if plain => Input::AlphaPower(value),
         5 if plain && value == 0 => Input::Z,
         6 if plain && value == 0 => Input::ClaimedSum,
+        7 if plain && value == 0 => Input::Offset,
         _ => return Err(Error::Malformed),
     })
 }
@@ -277,7 +282,7 @@ mod tests {
             program(1, &[], &[], &[(0, [0, 0, 0, 0, 0])]),
             program(1, &[], &[], &[(1, [0, 0, 0, 0, 0])]),
             program(1, &[], &[], &[(9, [0, 0, 0, 0, 0])]),
-            program(1, &[[7, 0, 0, 0, 0, 0, 0, 0]], &[], &[(0, [0, 0, 0, 0, 0])]),
+            program(1, &[[8, 0, 0, 0, 0, 0, 0, 0]], &[], &[(0, [0, 0, 0, 0, 0])]),
             program(1, &[], &[], &[(5, [0, 0, 0, 1, 0])]),
             program(1, &[], &[[P, 0, 0, 0]], &[(1, [0, 0, 0, 0, 0])]),
         ];

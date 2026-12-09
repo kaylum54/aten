@@ -8,7 +8,11 @@
 //! Commands:
 //! - `generate <out dir> <label>=<proof.bincode>...`: one program for every component either proof
 //!   uses, written as `<out dir>/programs/<component>.bin` and `<out dir>/generated.rs` (the
-//!   crate's `src/generated.rs`). Fails if two proofs give one component different programs.
+//!   crate's `src/generated.rs`). Each component is also lowered under two altered claims (every
+//!   log size and public segment start changed); a constant that changes must be the component's
+//!   offset or a fixed multiple of its row count, which become inputs, and the three programs must
+//!   then be byte-identical. Fails on anything else, or if two proofs give one component different
+//!   programs.
 //! - `test <label>=<proof.bincode>...`: for every component of every proof, the crate's
 //!   `evaluate` (the committed, pinned programs) equals upstream's `PointEvaluator` on the proof's
 //!   real out-of-domain point and on 100 random points, masks, coefficients and lookup elements; the
@@ -24,7 +28,7 @@ use std::path::Path;
 use aten_constraints::{Component as Pinned, Input, MAX_REGISTERS, QM31};
 use cairo_air::CairoProofForRustVerifier;
 use cairo_air::cairo_components::CairoComponents;
-use cairo_air::claims::CairoInteractionClaim;
+use cairo_air::claims::{CairoClaim, CairoInteractionClaim};
 use cairo_air::relations::CommonLookupElements;
 use cairo_air::verifier::verify_cairo;
 use num_traits::{One, Zero};
@@ -75,14 +79,27 @@ impl<E: FrameworkEval> Lower for FrameworkComponent<E> {
     }
 }
 
-/// Each component with its name and claimed sum, in `CairoComponents::components()` order (checked
-/// against it by address). `memory_id_to_big` has one component per id range, named by its index.
-fn components<'a>(c: &'a CairoComponents, ic: &CairoInteractionClaim) -> Vec<(String, &'a dyn Lower, SecureField)> {
-    let mut v: Vec<(String, &'a dyn Lower, SecureField)> = vec![];
+/// The components that read their public segment's start (`CairoComponents::new`).
+const BUILTINS: &[&str] = &[
+    "add_mod_builtin", "bitwise_builtin", "mul_mod_builtin", "pedersen_builtin", "pedersen_builtin_narrow_windows",
+    "poseidon_builtin", "range_check96_builtin", "range_check_builtin", "ec_op_builtin",
+];
+
+/// Each component with its name, claimed sum and offset (`Input::Offset`), in
+/// `CairoComponents::components()` order (checked against it by address). The `memory_id_to_big`
+/// components, one per id range, share a name and differ by offset.
+fn components<'a>(c: &'a CairoComponents, claim: &CairoClaim, ic: &CairoInteractionClaim) -> Vec<(String, &'a dyn Lower, SecureField, M31)> {
+    let segments = &claim.public_data.public_memory.public_segments;
+    let offset = |name: &str| match BUILTINS.contains(&name) {
+        true => segments.get_segment_range_by_name(name).expect(name).start_ptr.value,
+        false => 0,
+    };
+    let mut v: Vec<(String, &'a dyn Lower, SecureField, M31)> = vec![];
     macro_rules! each {
         ($($f:ident),* $(,)?) => {$(
             if let Some(x) = &c.$f {
-                v.push((stringify!($f).to_string(), x as &dyn Lower, ic.$f.as_ref().expect(stringify!($f)).claimed_sum));
+                let name = stringify!($f);
+                v.push((name.to_string(), x as &dyn Lower, ic.$f.as_ref().expect(name).claimed_sum, M31::from(offset(name))));
             }
         )*};
     }
@@ -101,8 +118,11 @@ fn components<'a>(c: &'a CairoComponents, ic: &CairoInteractionClaim) -> Vec<(St
     );
     let big = &ic.memory_id_to_big.as_ref().expect("memory_id_to_big").big_claimed_sums;
     assert_eq!(big.len(), c.memory_id_to_big.len(), "memory_id_to_big claimed sums");
-    for (i, (x, sum)) in zip(&c.memory_id_to_big, big).enumerate() {
-        v.push((format!("memory_id_to_big_{i}"), x as &dyn Lower, *sum));
+    // Each range starts where the one before ends (`big_components_from_claim`).
+    let mut first = 0u32;
+    for (x, sum) in zip(&c.memory_id_to_big, big) {
+        v.push(("memory_id_to_big".to_string(), x as &dyn Lower, *sum, M31::from(first)));
+        first += 1 << x.eval_log_size();
     }
     each!(
         memory_id_to_small, range_check_6, range_check_8, range_check_11, range_check_12, range_check_18,
@@ -112,7 +132,7 @@ fn components<'a>(c: &'a CairoComponents, ic: &CairoInteractionClaim) -> Vec<(St
     );
     let upstream = c.components();
     assert_eq!(v.len(), upstream.len(), "component count");
-    for ((name, x, _), u) in zip(&v, &upstream) {
+    for ((name, x, _, _), u) in zip(&v, &upstream) {
         assert!(std::ptr::addr_eq(x.component(), *u), "order at {name}");
     }
     v
@@ -131,8 +151,17 @@ enum Node {
     Combine([usize; 4]),
 }
 
+/// What a claim-dependent constant is read as instead.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claimed {
+    Offset,
+    /// This multiple of the row count.
+    Size(SecureField),
+}
+
 struct Lowering<'a> {
     ev: &'a ExprEvaluator,
+    claimed: HashMap<SecureField, Claimed>,
     columns: HashMap<ColumnExpr, Input>,
     preprocessed: &'a HashMap<String, usize>,
     seq: String,
@@ -145,6 +174,20 @@ struct Lowering<'a> {
 
 impl Lowering<'_> {
     fn node(&mut self, node: Node) -> usize {
+        match node {
+            Node::Const(v) => match self.claimed.get(&v).copied() {
+                Some(Claimed::Offset) => self.raw(Node::Input(Input::Offset)),
+                Some(Claimed::Size(k)) => {
+                    let (k, size) = (self.raw(Node::Const(k)), self.raw(Node::Input(Input::ColumnSize)));
+                    self.raw(Node::Mul(k, size))
+                }
+                None => self.raw(node),
+            },
+            _ => self.raw(node),
+        }
+    }
+
+    fn raw(&mut self, node: Node) -> usize {
         if let Some(&id) = self.memo.get(&node) {
             return id;
         }
@@ -348,6 +391,7 @@ impl Program {
                 Input::AlphaPower(n) => (4, 0, 0, n),
                 Input::Z => (5, 0, 0, 0),
                 Input::ClaimedSum => (6, 0, 0, 0),
+                Input::Offset => (7, 0, 0, 0),
             };
             b.extend_from_slice(&[kind, tree, index, 0]);
             b.extend_from_slice(&value.to_le_bytes());
@@ -365,14 +409,17 @@ impl Program {
     }
 }
 
+type Points = TreeVec<Vec<Vec<CirclePoint<SecureField>>>>;
+
 /// Lowers one component. `points` is its mask from `Component::mask_points`.
-fn lower(
+fn lower<'a>(
     x: &dyn Lower,
-    points: &TreeVec<Vec<Vec<CirclePoint<SecureField>>>>,
+    ev: &'a ExprEvaluator,
+    points: &Points,
     offset: &dyn Fn(&CirclePoint<SecureField>) -> isize,
-    preprocessed: &HashMap<String, usize>,
-) -> Program {
-    let ev = x.exprs();
+    preprocessed: &'a HashMap<String, usize>,
+    claimed: HashMap<SecureField, Claimed>,
+) -> Lowering<'a> {
     // ExprEvaluator numbers mask columns in call order across interactions; the components read
     // all base trace columns before their lookup columns, so interaction 2's numbers follow
     // interaction 1's. A wrong guess leaves a column out of the map (a panic) or fails the gate.
@@ -389,7 +436,8 @@ fn lower(
         }
     }
     let mut l = Lowering {
-        ev: &ev,
+        ev,
+        claimed,
         columns,
         preprocessed,
         seq: format!("seq_{}", x.eval_log_size()),
@@ -402,7 +450,84 @@ fn lower(
         let id = l.ext(c);
         l.events.push(Err(id));
     }
-    l.encode()
+    l
+}
+
+/// One component's program from its versions under the real claim (first) and the altered ones,
+/// each with its offset. The versions' constants that differ are read from the claim instead: the
+/// offset if every version's value is its offset, else a multiple of the row count if every value
+/// is the same multiple of its version's. After that every version's program must be the same.
+/// The mask points are the real version's; the altered ones' columns are mapped through them.
+fn pinned_program(
+    versions: &[(&dyn Lower, M31)],
+    points: &Points,
+    offset: &dyn Fn(&CirclePoint<SecureField>) -> isize,
+    preprocessed: &HashMap<String, usize>,
+) -> Result<Program, String> {
+    let evs: Vec<ExprEvaluator> = versions.iter().map(|(x, _)| x.exprs()).collect();
+    let naive: Vec<Lowering> = zip(versions, &evs).map(|((x, _), ev)| lower(*x, ev, points, offset, preprocessed, HashMap::new())).collect();
+    if naive.iter().any(|l| l.events != naive[0].events || l.nodes.len() != naive[0].nodes.len()) {
+        return Err("its constraints' shape depends on the claim".into());
+    }
+    let mut claimed = vec![HashMap::new(); versions.len()];
+    for i in 0..naive[0].nodes.len() {
+        let nodes: Vec<Node> = naive.iter().map(|l| l.nodes[i]).collect();
+        if nodes.iter().all(|n| *n == nodes[0]) {
+            continue;
+        }
+        let values: Vec<SecureField> = nodes
+            .iter()
+            .map(|n| if let Node::Const(v) = n { Ok(*v) } else { Err(format!("node {i} depends on the claim")) })
+            .collect::<Result<_, _>>()?;
+        let multiples: Vec<SecureField> = zip(&values, versions)
+            .map(|(v, (x, _))| *v * M31::from(1u32 << x.eval_log_size()).inverse())
+            .collect();
+        let how = if zip(&values, versions).all(|(v, (_, o))| *v == SecureField::from(*o)) {
+            Claimed::Offset
+        } else if multiples.iter().all(|m| *m == multiples[0]) {
+            Claimed::Size(multiples[0])
+        } else {
+            return Err(format!("constant {:?} depends on the claim but is neither the offset nor a multiple of the row count", values[0]));
+        };
+        for (c, v) in zip(&mut claimed, &values) {
+            if c.insert(*v, how).is_some_and(|before| before != how) {
+                return Err(format!("constant {v:?} is read two ways"));
+            }
+        }
+    }
+    let mut programs = zip(zip(versions, &evs), claimed).map(|(((x, _), ev), c)| lower(*x, ev, points, offset, preprocessed, c).encode());
+    let program = programs.next().expect("the real version");
+    match programs.all(|p| p.bytes() == program.bytes()) {
+        true => Ok(program),
+        false => Err("its programs differ under the altered claims after reading the claim".into()),
+    }
+}
+
+/// The claim with every component's log size moved by 1 to 3 (`step` and its position pick the
+/// amount; down where up would pass the largest `seq` column) and every public segment's start
+/// moved by `1000 * step`.
+fn altered(claim: &CairoClaim, step: u64, max_seq: u64) -> CairoClaim {
+    let mut position = 0;
+    let mut resize = |v: &mut serde_json::Value| {
+        position += 1;
+        let (size, by) = (v.as_u64().expect("log size"), 1 + (position + step) % 3);
+        *v = (if size + by <= max_seq { size + by } else { size - by }).into();
+    };
+    let mut json = serde_json::to_value(claim).expect("claim to json");
+    for (key, c) in json.as_object_mut().expect("claim object") {
+        if key == "public_data" {
+            for segment in c["public_memory"]["public_segments"].as_object_mut().expect("segments").values_mut() {
+                if let Some(v) = segment.pointer_mut("/start_ptr/value") {
+                    *v = (v.as_u64().expect("start") + 1000 * step).into();
+                }
+            }
+        } else if let Some(v) = c.get_mut("log_size") {
+            resize(v);
+        } else if let Some(sizes) = c.get_mut("big_log_sizes") {
+            sizes.as_array_mut().expect("big_log_sizes").iter_mut().for_each(&mut resize);
+        }
+    }
+    serde_json::from_value(json).expect("claim from json")
 }
 
 /// `z` and `alpha` through `Relation::combine`, the elements' only public reader:
@@ -484,13 +609,27 @@ fn generate(out: &Path, proofs: &[(&str, &str)]) -> bool {
         // shortcut: offsets searched in -16..=16 (the AIR's are -1..=1); a larger one stops the run.
         let offset = |q: &CirclePoint<SecureField>| (-16isize..=16).find(|&k| point + step.mul_signed(k).into_ef() == *q).expect("mask offset");
         let preprocessed: HashMap<String, usize> = r.ids.iter().enumerate().map(|(i, id)| (id.id.clone(), i)).collect();
+        let max_seq = preprocessed.keys().filter_map(|k| k.strip_prefix("seq_")?.parse().ok()).max().expect("seq columns");
         let generator = CairoComponents::new(&p.claim, &r.elements, &p.interaction_claim, &r.ids);
-        for (name, x, _) in components(&generator, &p.interaction_claim) {
-            let program = lower(x, &x.component().mask_points(point, bound), &offset, &preprocessed);
+        let claims = [altered(&p.claim, 1, max_seq), altered(&p.claim, 2, max_seq)];
+        let generators = claims.each_ref().map(|c| CairoComponents::new(c, &r.elements, &p.interaction_claim, &r.ids));
+        let others: Vec<_> = zip(&generators, &claims).map(|(g, c)| components(g, c, &p.interaction_claim)).collect();
+        for (i, (name, x, _, o)) in components(&generator, &p.claim, &p.interaction_claim).into_iter().enumerate() {
+            let versions: Vec<(&dyn Lower, M31)> = std::iter::once((x, o)).chain(others.iter().map(|v| (v[i].1, v[i].3))).collect();
+            let program = match pinned_program(&versions, &x.component().mask_points(point, bound), &offset, &preprocessed) {
+                Ok(program) => program,
+                Err(e) => {
+                    println!("CLAIM-DEPENDENT {name} ({label}): {e}");
+                    ok = false;
+                    continue;
+                }
+            };
             let bytes = program.bytes();
             if let Some((existing, _, labels)) = programs.get_mut(&name) {
                 if *existing == bytes {
-                    labels.push(label);
+                    if !labels.contains(&label) {
+                        labels.push(label);
+                    }
                 } else {
                     println!("DIFFERENT {name}: {label}'s program differs from {labels:?}'s");
                     ok = false;
@@ -573,7 +712,7 @@ fn test(proofs: &[(&str, &str)]) -> bool {
         failed |= !accepted;
 
         // One component through the crate: its pinned program on these inputs.
-        let ours = |name: &str, x: &dyn Lower, sum: SecureField, elements: &CommonLookupElements, mask: &Mask, random_coeff: SecureField, point: CirclePoint<SecureField>, acc: QM31| -> Result<QM31, String> {
+        let ours = |name: &str, x: &dyn Lower, sum: SecureField, offset: M31, elements: &CommonLookupElements, mask: &Mask, random_coeff: SecureField, point: CirclePoint<SecureField>, acc: QM31| -> Result<QM31, String> {
             let pinned = Pinned::from_name(name).ok_or_else(|| format!("no pinned program for {name}"))?;
             let (z, alpha) = z_and_alpha(elements);
             let log_size = x.eval_log_size();
@@ -592,6 +731,7 @@ fn test(proofs: &[(&str, &str)]) -> bool {
                     Input::AlphaPower(n) => alpha.pow(u128::from(n)),
                     Input::Z => z,
                     Input::ClaimedSum => sum,
+                    Input::Offset => offset.into(),
                 };
                 Some(to_qm31(v))
             };
@@ -609,13 +749,13 @@ fn test(proofs: &[(&str, &str)]) -> bool {
         let generator = CairoComponents::new(&p.claim, &r.elements, &p.interaction_claim, &r.ids);
         let mut chained = QM31::ZERO;
         let mut mismatches = 0;
-        for (name, x, sum) in components(&generator, &p.interaction_claim) {
-            let alone = ours(&name, x, sum, &r.elements, mask, r.random_coeff, r.oods_point, QM31::ZERO);
+        for (name, x, sum, offset) in components(&generator, &p.claim, &p.interaction_claim) {
+            let alone = ours(&name, x, sum, offset, &r.elements, mask, r.random_coeff, r.oods_point, QM31::ZERO);
             if alone != Ok(theirs(x, mask, r.random_coeff, r.oods_point)) {
                 mismatches += 1;
                 println!("MISMATCH {label} real point {name}: {alone:?}");
             }
-            match ours(&name, x, sum, &r.elements, mask, r.random_coeff, r.oods_point, chained) {
+            match ours(&name, x, sum, offset, &r.elements, mask, r.random_coeff, r.oods_point, chained) {
                 Ok(v) => chained = v,
                 Err(e) => println!("MISMATCH {label} chained {name}: {e}"),
             }
@@ -643,8 +783,8 @@ fn test(proofs: &[(&str, &str)]) -> bool {
                 *value = ch.draw_secure_felt();
             }
             let random_components = CairoComponents::new(&p.claim, &elements, &p.interaction_claim, &r.ids);
-            for (name, x, sum) in components(&random_components, &p.interaction_claim) {
-                let alone = ours(&name, x, sum, &elements, &random_mask, random_coeff, point, QM31::ZERO);
+            for (name, x, sum, offset) in components(&random_components, &p.claim, &p.interaction_claim) {
+                let alone = ours(&name, x, sum, offset, &elements, &random_mask, random_coeff, point, QM31::ZERO);
                 if alone != Ok(theirs(x, &random_mask, random_coeff, point)) {
                     random_mismatches += 1;
                     if random_mismatches <= 10 {
