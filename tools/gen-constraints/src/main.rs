@@ -162,7 +162,11 @@ enum Claimed {
 
 struct Lowering<'a> {
     ev: &'a ExprEvaluator,
-    claimed: HashMap<SecureField, Claimed>,
+    /// By the constant's position among all constants met, in traversal order (the same in every
+    /// version, unlike node numbers, which sharing equal values changes).
+    claimed: HashMap<usize, Claimed>,
+    /// Every constant met, in traversal order.
+    consts: Vec<SecureField>,
     columns: HashMap<ColumnExpr, Input>,
     preprocessed: &'a HashMap<String, usize>,
     seq: String,
@@ -175,16 +179,15 @@ struct Lowering<'a> {
 
 impl Lowering<'_> {
     fn node(&mut self, node: Node) -> usize {
-        match node {
-            Node::Const(v) => match self.claimed.get(&v).copied() {
-                Some(Claimed::Offset) => self.raw(Node::Input(Input::Offset)),
-                Some(Claimed::Size(k)) => {
-                    let (k, size) = (self.raw(Node::Const(k)), self.raw(Node::Input(Input::ColumnSize)));
-                    self.raw(Node::Mul(k, size))
-                }
-                None => self.raw(node),
-            },
-            _ => self.raw(node),
+        let Node::Const(v) = node else { return self.raw(node) };
+        self.consts.push(v);
+        match self.claimed.get(&(self.consts.len() - 1)).copied() {
+            Some(Claimed::Offset) => self.raw(Node::Input(Input::Offset)),
+            Some(Claimed::Size(k)) => {
+                let (k, size) = (self.raw(Node::Const(k)), self.raw(Node::Input(Input::ColumnSize)));
+                self.raw(Node::Mul(k, size))
+            }
+            None => self.raw(node),
         }
     }
 
@@ -419,7 +422,7 @@ fn lower<'a>(
     points: &Points,
     offset: &dyn Fn(&CirclePoint<SecureField>) -> isize,
     preprocessed: &'a HashMap<String, usize>,
-    claimed: HashMap<SecureField, Claimed>,
+    claimed: HashMap<usize, Claimed>,
 ) -> Lowering<'a> {
     // ExprEvaluator numbers mask columns in call order across interactions; the components read
     // all base trace columns before their lookup columns, so interaction 2's numbers follow
@@ -439,6 +442,7 @@ fn lower<'a>(
     let mut l = Lowering {
         ev,
         claimed,
+        consts: vec![],
         columns,
         preprocessed,
         seq: format!("seq_{}", x.eval_log_size()),
@@ -455,9 +459,10 @@ fn lower<'a>(
 }
 
 /// One component's program from its versions, each with its offset: every instance of it under the
-/// real claim (first) and the altered ones. The versions' constants that differ are read from the claim instead: the
-/// offset if every version's value is its offset, else a multiple of the row count if every value
-/// is the same multiple of its version's. After that every version's program must be the same.
+/// real claim (first) and the altered ones. A constant (by position) whose value differs between
+/// the versions is read from the claim instead: the offset if every version's value is its offset,
+/// else a multiple of the row count if every value is the same multiple of its version's. After
+/// that every version's program must be byte-identical, which also checks everything else.
 /// The mask points are the first version's; the others' columns are mapped through them.
 fn pinned_program(
     versions: &[(&dyn Lower, M31)],
@@ -467,19 +472,16 @@ fn pinned_program(
 ) -> Result<Program, String> {
     let evs: Vec<ExprEvaluator> = versions.iter().map(|(x, _)| x.exprs()).collect();
     let naive: Vec<Lowering> = zip(versions, &evs).map(|((x, _), ev)| lower(*x, ev, points, offset, preprocessed, HashMap::new())).collect();
-    if naive.iter().any(|l| l.events != naive[0].events || l.nodes.len() != naive[0].nodes.len()) {
+    let n = naive[0].consts.len();
+    if naive.iter().any(|l| l.consts.len() != n) {
         return Err("its constraints' shape depends on the claim".into());
     }
-    let mut claimed = vec![HashMap::new(); versions.len()];
-    for i in 0..naive[0].nodes.len() {
-        let nodes: Vec<Node> = naive.iter().map(|l| l.nodes[i]).collect();
-        if nodes.iter().all(|n| *n == nodes[0]) {
+    let mut claimed = HashMap::new();
+    for i in 0..n {
+        let values: Vec<SecureField> = naive.iter().map(|l| l.consts[i]).collect();
+        if values.iter().all(|v| *v == values[0]) {
             continue;
         }
-        let values: Vec<SecureField> = nodes
-            .iter()
-            .map(|n| if let Node::Const(v) = n { Ok(*v) } else { Err(format!("node {i} depends on the claim")) })
-            .collect::<Result<_, _>>()?;
         let multiples: Vec<SecureField> = zip(&values, versions)
             .map(|(v, (x, _))| *v * M31::from(1u32 << x.eval_log_size()).inverse())
             .collect();
@@ -488,15 +490,11 @@ fn pinned_program(
         } else if multiples.iter().all(|m| *m == multiples[0]) {
             Claimed::Size(multiples[0])
         } else {
-            return Err(format!("constant {:?} depends on the claim but is neither the offset nor a multiple of the row count", values[0]));
+            return Err(format!("constant {i} ({:?}) depends on the claim but is neither the offset nor a multiple of the row count", values[0]));
         };
-        for (c, v) in zip(&mut claimed, &values) {
-            if c.insert(*v, how).is_some_and(|before| before != how) {
-                return Err(format!("constant {v:?} is read two ways"));
-            }
-        }
+        claimed.insert(i, how);
     }
-    let mut programs = zip(zip(versions, &evs), claimed).map(|(((x, _), ev), c)| lower(*x, ev, points, offset, preprocessed, c).encode());
+    let mut programs = zip(versions, &evs).map(|((x, _), ev)| lower(*x, ev, points, offset, preprocessed, claimed.clone()).encode());
     let program = programs.next().expect("the real version");
     match programs.all(|p| p.bytes() == program.bytes()) {
         true => Ok(program),
