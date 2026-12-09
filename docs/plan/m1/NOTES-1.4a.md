@@ -109,3 +109,13 @@ Added by the advisor from Astra's re-review (`REVIEW-1.4a-fix.astra.md`, item 4)
 - `acc`: start at zero and carry only the verifier's own previous result. In a split run the carried value lives in the state account, bound to the same sealed proof and verification context. Evaluate every required component instance exactly once, in upstream's order, and reject a claim with a component the verifier does not support instead of skipping it.
 - `Mask`, `Seq` and `Preprocessed` values: read them from that proof's sampled values at offsets derived from the validated claim, with canonical field encoding and exact shape checks. Pin the preprocessed root, variant and column order (D2), and finish their transcript, commitment and FRI checks before any acceptance.
 - A successful `evaluate` is not a verdict. Keep the full verifier's public data and interaction sum check and the final comparison with the composition value. Each of these rules needs a rejection test in the step that wires it.
+
+## Interpreter speed-up for step 1.4c (review Q)
+
+Step 1.4c found three bootloader constraint steps over D9's ceiling of 1,200,000 compute units, each a single component the step plan cannot split. Commit 48aaf81 changes only `crates/aten-constraints/src/field.rs` and `lib.rs`: CM31 and QM31 multiplication with Karatsuba (9 M31 multiplies per QM31 multiply instead of 20), multiplication by R = 2 + i without a general multiply, a single-branch subtraction, and each op decoded from one bounds-checked 12-byte slice. No program, `generated.rs`, format, generator or error variant changed.
+
+- Equality test: `field::tests::optimized_ops_match_schoolbook_reference_on_edges_and_100k_random` keeps the old schoolbook formulas as the reference and checks edge values (0, 1, P - 2, P - 1, both sides of 2^30) and 100,000 random inputs.
+- Bite: changing `sub(bd)` to `add(bd)` in `QM31::mul` failed that test at `src/field.rs:334:17` (exit 101, `test result: FAILED. 0 passed; 1 failed`); restored, it passes.
+- `malformed_programs_are_errors` grew from 7 to 12 cases for the new decoder.
+- Measured in the VM on the bootloader, `evaluate` fell from 1,133,781 to 627,479 compute units (BlakeCompressOpcode), 1,133,826 to 647,098 (MulOpcode) and 1,057,851 to 592,866 (BlakeRound).
+- Astra's review Q (`REVIEW-1.4a-perf.astra.md`) checked each rewritten operation algebraically and found no arithmetic or decoder defect; its one finding was that this bite was not yet recorded here.
