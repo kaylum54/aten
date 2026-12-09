@@ -117,10 +117,6 @@ struct Header {
     ops: usize,
 }
 
-fn u8_at(b: &[u8], at: usize) -> Result<u8, Error> {
-    b.get(at).copied().ok_or(Error::Malformed)
-}
-
 fn u16_at(b: &[u8], at: usize) -> Result<u16, Error> {
     Ok(u16::from_le_bytes(b.get(at..at + 2).ok_or(Error::Malformed)?.try_into().unwrap()))
 }
@@ -151,12 +147,15 @@ impl Header {
     }
 }
 
+#[inline]
 fn input_at(b: &[u8], h: &Header, i: usize) -> Result<Input, Error> {
     if i >= h.inputs {
         return Err(Error::Malformed);
     }
     let at = HEADER + INPUT * i;
-    let (kind, tree, index, zero, value) = (u8_at(b, at)?, u8_at(b, at + 1)?, u8_at(b, at + 2)?, u8_at(b, at + 3)?, u32_at(b, at + 4)?);
+    let s = b.get(at..at + INPUT).ok_or(Error::Malformed)?;
+    let (kind, tree, index, zero) = (s[0], s[1], s[2], s[3]);
+    let value = u32::from_le_bytes([s[4], s[5], s[6], s[7]]);
     let plain = tree == 0 && index == 0 && zero == 0;
     Ok(match kind {
         0 if zero == 0 => Input::Mask { tree, column: value, index },
@@ -171,12 +170,19 @@ fn input_at(b: &[u8], h: &Header, i: usize) -> Result<Input, Error> {
     })
 }
 
+#[inline]
 fn constant_at(b: &[u8], h: &Header, i: usize) -> Result<QM31, Error> {
     if i >= h.constants {
         return Err(Error::Malformed);
     }
     let at = HEADER + INPUT * h.inputs + CONSTANT * i;
-    let limbs = [u32_at(b, at)?, u32_at(b, at + 4)?, u32_at(b, at + 8)?, u32_at(b, at + 12)?];
+    let s = b.get(at..at + CONSTANT).ok_or(Error::Malformed)?;
+    let limbs = [
+        u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+        u32::from_le_bytes([s[4], s[5], s[6], s[7]]),
+        u32::from_le_bytes([s[8], s[9], s[10], s[11]]),
+        u32::from_le_bytes([s[12], s[13], s[14], s[15]]),
+    ];
     QM31::from_u32s(limbs).ok_or(Error::Malformed)
 }
 
@@ -190,41 +196,83 @@ fn run(
     let h = Header::read(b)?;
     let mut r = vec![QM31::ZERO; h.registers];
     let ops_at = HEADER + INPUT * h.inputs + CONSTANT * h.constants;
-    for k in 0..h.ops {
-        let at = ops_at + OP * k;
-        let f = |j: usize| u16_at(b, at + 2 + 2 * j).map(usize::from);
-        let (opcode, zero, d, x) = (u8_at(b, at)?, u8_at(b, at + 1)?, f(0)?, [f(1)?, f(2)?, f(3)?, f(4)?]);
-        // How many of the four operands the opcode reads; the rest must be zero.
-        let used = match opcode {
-            0..=1 | 5..=6 | 8 => 1,
-            2..=4 => 2,
-            7 => 4,
-            _ => return Err(Error::Malformed),
-        };
-        if zero != 0 || x[used..].iter().any(|&v| v != 0) || (opcode != 8 && d >= h.registers) {
+    let ops_end = ops_at
+        .checked_add(h.ops.checked_mul(OP).ok_or(Error::Malformed)?)
+        .ok_or(Error::Malformed)?;
+    let ops_bytes = b.get(ops_at..ops_end).ok_or(Error::Malformed)?;
+    for op in ops_bytes.chunks_exact(OP) {
+        let opcode = op[0];
+        if op[1] != 0 {
             return Err(Error::Malformed);
         }
-        let reg = |j: usize| r.get(x[j]).copied().ok_or(Error::Malformed);
+        let d = usize::from(u16::from_le_bytes([op[2], op[3]]));
+        let x0 = usize::from(u16::from_le_bytes([op[4], op[5]]));
+        let x1 = usize::from(u16::from_le_bytes([op[6], op[7]]));
+        let x2 = usize::from(u16::from_le_bytes([op[8], op[9]]));
+        let x3 = usize::from(u16::from_le_bytes([op[10], op[11]]));
+        if opcode == 8 {
+            // 8, Accumulate: destination and unused operand fields must be zero.
+            if d != 0 || (x1 | x2 | x3) != 0 {
+                return Err(Error::Malformed);
+            }
+            let v = *r.get(x0).ok_or(Error::Malformed)?;
+            acc = acc * random_coeff + denom_inverse * v;
+            continue;
+        }
+        if d >= h.registers {
+            return Err(Error::Malformed);
+        }
         let value = match opcode {
             0 => {
-                let source = input_at(b, &h, x[0])?;
-                input(source).ok_or(Error::MissingInput(source))?
-            }
-            1 => constant_at(b, &h, x[0])?,
-            2 => reg(0)? + reg(1)?,
-            3 => reg(0)? - reg(1)?,
-            4 => reg(0)? * reg(1)?,
-            5 => -reg(0)?,
-            6 => reg(0)?.inverse().ok_or(Error::ZeroInverse)?,
-            7 => QM31::from_partial_evals([reg(0)?, reg(1)?, reg(2)?, reg(3)?]),
-            _ => {
-                // 8, Accumulate: the destination field is unused and must be zero.
-                if d != 0 {
+                if (x1 | x2 | x3) != 0 {
                     return Err(Error::Malformed);
                 }
-                acc = acc * random_coeff + denom_inverse * reg(0)?;
-                continue;
+                let source = input_at(b, &h, x0)?;
+                input(source).ok_or(Error::MissingInput(source))?
             }
+            1 => {
+                if (x1 | x2 | x3) != 0 {
+                    return Err(Error::Malformed);
+                }
+                constant_at(b, &h, x0)?
+            }
+            2 => {
+                if (x2 | x3) != 0 {
+                    return Err(Error::Malformed);
+                }
+                *r.get(x0).ok_or(Error::Malformed)? + *r.get(x1).ok_or(Error::Malformed)?
+            }
+            3 => {
+                if (x2 | x3) != 0 {
+                    return Err(Error::Malformed);
+                }
+                *r.get(x0).ok_or(Error::Malformed)? - *r.get(x1).ok_or(Error::Malformed)?
+            }
+            4 => {
+                if (x2 | x3) != 0 {
+                    return Err(Error::Malformed);
+                }
+                *r.get(x0).ok_or(Error::Malformed)? * *r.get(x1).ok_or(Error::Malformed)?
+            }
+            5 => {
+                if (x1 | x2 | x3) != 0 {
+                    return Err(Error::Malformed);
+                }
+                -(*r.get(x0).ok_or(Error::Malformed)?)
+            }
+            6 => {
+                if (x1 | x2 | x3) != 0 {
+                    return Err(Error::Malformed);
+                }
+                r.get(x0).ok_or(Error::Malformed)?.inverse().ok_or(Error::ZeroInverse)?
+            }
+            7 => QM31::from_partial_evals([
+                *r.get(x0).ok_or(Error::Malformed)?,
+                *r.get(x1).ok_or(Error::Malformed)?,
+                *r.get(x2).ok_or(Error::Malformed)?,
+                *r.get(x3).ok_or(Error::Malformed)?,
+            ]),
+            _ => return Err(Error::Malformed),
         };
         *r.get_mut(d).ok_or(Error::Malformed)? = value;
     }
@@ -276,8 +324,12 @@ mod tests {
         assert_eq!(go(&long), Err(Error::Malformed));
         assert_eq!(go(&program(1025, &[], &[], &[])), Err(Error::TooManyRegisters));
         // Register, input and constant indexes out of range; unknown opcode and input kind;
-        // a nonzero unused field; a constant limb not below P.
-        let bad: [Vec<u8>; 7] = [
+        // nonzero unused operand / destination fields; a constant limb not below P;
+        // bad destination on Inv(0) must return Malformed before ZeroInverse.
+        let mut bad_zero_byte = good.clone();
+        let op_zero_at = HEADER + INPUT + CONSTANT + 1;
+        bad_zero_byte[op_zero_at] = 1;
+        let bad: [Vec<u8>; 12] = [
             program(1, &[], &[], &[(2, [0, 0, 1, 0, 0])]),
             program(1, &[], &[], &[(0, [0, 0, 0, 0, 0])]),
             program(1, &[], &[], &[(1, [0, 0, 0, 0, 0])]),
@@ -285,6 +337,11 @@ mod tests {
             program(1, &[[8, 0, 0, 0, 0, 0, 0, 0]], &[], &[(0, [0, 0, 0, 0, 0])]),
             program(1, &[], &[], &[(5, [0, 0, 0, 1, 0])]),
             program(1, &[], &[[P, 0, 0, 0]], &[(1, [0, 0, 0, 0, 0])]),
+            bad_zero_byte,
+            program(1, &[], &[], &[(8, [1, 0, 0, 0, 0])]),
+            program(1, &[], &[], &[(8, [0, 0, 1, 0, 0])]),
+            program(1, &[], &[], &[(4, [0, 0, 0, 1, 0])]),
+            program(1, &[], &[], &[(6, [1, 0, 0, 0, 0])]),
         ];
         for (i, b) in bad.iter().enumerate() {
             assert_eq!(go(b), Err(Error::Malformed), "case {i}");
