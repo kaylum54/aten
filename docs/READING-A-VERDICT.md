@@ -1,6 +1,8 @@
 # Reading a Cairo Verdict on Solana
 
-When Aten finishes verifying a Cairo proof on Solana, it leaves an `Accepted` version 2 account (`238` bytes) owned by the Aten program. Another Solana program can read that account directly in its own instruction with no cross-program invocation (CPI).
+This document describes the version 2 Cairo result account layout (`238` bytes) that step 1.5 of the Aten program will write when a Cairo proof is verified on Solana. The on-chain program does not write version 2 accounts yet; today it only writes version 1 accounts for the Milestone 0 test statement.
+
+Once step 1.5 writes an `Accepted` version 2 account owned by the Aten program, another Solana program can read that account directly in its own instruction with no cross-program invocation (CPI).
 
 ## Account Layout (Version 2)
 
@@ -87,6 +89,7 @@ If your instruction also depends on initial or final CASM state or builtin segme
 ## Security Rules for Consumers
 
 - **Skipping the owner check lets anyone forge a record.** Any Solana program can write 238 bytes starting with `ATENVST\0\x02\x02` into an account it owns. Passing `account.owner` and your pinned `TRUSTED_ATEN_PROGRAM_ID` to `read_accepted_cairo` is mandatory.
-- **Pin `config_id` and the Aten program ID.** Never accept whatever `config_id` happens to be stored in the account. Fix the expected `config_id` (and the Aten program ID you trust) as constants in your program so an upgrade or weaker parameter set cannot pass silently.
-- **A verdict says what was proven, not who submitted it.** Step submission in Aten is permissionless: anyone can advance verification steps on an open state account, and the account's creator can close the account to reclaim rent. If your protocol needs replay protection or user attribution, bind the user's pubkey or nonce inside the Cairo program's output (which is hashed into `output_hash` and `statement_id`) and track consumed `proof_hash` or `statement_id` values in your own state.
+- **Pin `config_id` and the Aten program ID, and check upgrade policy.** Never accept whatever `config_id` happens to be stored in the account; fix the expected `config_id` and Aten program ID as constants so a weaker parameter set cannot pass under a different `config_id`. Pinning the program ID and `config_id` does not stop a program upgrade from changing what verification or that `config_id` means while keeping both identifiers unchanged. A consumer trusts whoever holds Aten's upgrade authority, or relies on an immutable deployment. Aten's devnet program is upgradeable today.
+- **A verdict says what was proven, not who submitted it.** Step submission in Aten is permissionless: anyone can advance verification steps on an open state account, and the account's creator can close the account to reclaim rent. If your protocol needs user attribution, bind the user's pubkey inside the Cairo program's output.
+- **Do not use `proof_hash` for replay protection.** Two valid proofs of the same statement have different proof hashes (for example, from different proof-of-work nonces), so tracking `proof_hash` lets the same action execute more than once. Put a unique action id or nonce in the Cairo program's output, and consume that id (or `statement_id`, if it uniquely names the action) in your own state, in the same instruction that acts on it.
 - **Unaudited software.** Aten has not had an independent security audit. Treat it as experimental software.

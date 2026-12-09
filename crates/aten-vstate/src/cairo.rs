@@ -9,9 +9,8 @@
 //! so any consumer program can depend on `aten-vstate` or copy the function directly.
 
 use crate::{
-    ACCEPTED, BUFFER_AT, Binding, CONFIG_AT, CREATOR_AT, HEADER_LEN, IN_PROGRESS, NEXT_STEP_AT,
-    N_STEPS_AT, PROOF_HASH_AT, STATEMENT_AT, STATUS_AT, StateError, TAG, TAG_AT, VERSION_AT,
-    field,
+    ACCEPTED, BUFFER_AT, CONFIG_AT, CREATOR_AT, HEADER_LEN, IN_PROGRESS, NEXT_STEP_AT, N_STEPS_AT,
+    PROOF_HASH_AT, STATEMENT_AT, STATUS_AT, StateError, TAG, TAG_AT, VERSION_AT, Verdict, field,
 };
 
 /// Version byte for a Cairo verdict account (layout length `HEADER_LEN_V2 = 238`).
@@ -100,13 +99,14 @@ pub enum ReadError {
 /// - `n_steps` must be at least 1.
 ///
 /// Writes `TAG`, `VERSION_CAIRO` (`2`), `ACCEPTED`, `next_step = n_steps`, `n_steps`,
-/// `creator`, the four `binding` fields (`buffer`, `proof_hash`, `statement_id`,
-/// `config_id`), `program_hash`, and `output_hash`.
+/// `creator`, `buffer`, `verdict`'s `proof_hash`, `statement_id`, and `config_id`,
+/// `program_hash`, and `output_hash`.
 pub fn write_accepted_cairo(
     data: &mut [u8],
     n_steps: u16,
     creator: &[u8; 32],
-    binding: &Binding,
+    verdict: &Verdict,
+    buffer: &[u8; 32],
     program_hash: &[u8; 32],
     output_hash: &[u8; 32],
 ) -> Result<(), StateError> {
@@ -125,10 +125,10 @@ pub fn write_accepted_cairo(
     data[NEXT_STEP_AT..N_STEPS_AT].copy_from_slice(&n_steps.to_le_bytes());
     data[N_STEPS_AT..CREATOR_AT].copy_from_slice(&n_steps.to_le_bytes());
     data[CREATOR_AT..BUFFER_AT].copy_from_slice(creator);
-    data[BUFFER_AT..PROOF_HASH_AT].copy_from_slice(&binding.buffer);
-    data[PROOF_HASH_AT..STATEMENT_AT].copy_from_slice(&binding.proof_hash);
-    data[STATEMENT_AT..CONFIG_AT].copy_from_slice(&binding.statement_id);
-    data[CONFIG_AT..PROGRAM_HASH_AT].copy_from_slice(&binding.config_id);
+    data[BUFFER_AT..PROOF_HASH_AT].copy_from_slice(buffer);
+    data[PROOF_HASH_AT..STATEMENT_AT].copy_from_slice(&verdict.proof_hash());
+    data[STATEMENT_AT..CONFIG_AT].copy_from_slice(&verdict.statement_id());
+    data[CONFIG_AT..PROGRAM_HASH_AT].copy_from_slice(&verdict.config_id());
     data[PROGRAM_HASH_AT..OUTPUT_HASH_AT].copy_from_slice(program_hash);
     data[OUTPUT_HASH_AT..HEADER_LEN_V2].copy_from_slice(output_hash);
     Ok(())
@@ -139,7 +139,7 @@ pub fn write_accepted_cairo(
 /// Checks in order, returning a distinct [`ReadError`] for each failure and never panicking:
 /// 1. `account_owner == aten_program_id` (`WrongOwner`),
 /// 2. tag bytes `0..8` equal `TAG` (`BadTag`, or `BadLength` if fewer than 8 bytes),
-/// 3. version byte `8` equals `VERSION_CAIRO` (`BadVersion`, or `BadLength` if fewer than 9 bytes) —
+/// 3. version byte `8` equals `VERSION_CAIRO` (`BadVersion`, or `BadLength` if fewer than 9 bytes);
 ///    the version byte decides the layout rather than guessing from the account length,
 /// 4. exact length `account_data.len() == HEADER_LEN_V2` (`BadLength`),
 /// 5. status byte `9` equals `ACCEPTED` (`NotAccepted` if `InProgress`, `BadStatus` otherwise),

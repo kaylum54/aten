@@ -5,7 +5,7 @@ mod common;
 use aten_vstate::ReadError::*;
 use aten_vstate::StateError;
 use aten_vstate::*;
-use common::{A, B, BIND, C, D};
+use common::{A, B, BIND, C, D, bind_with};
 
 const PROGRAM_ID: [u8; 32] = [0x11; 32];
 const PROGRAM_HASH: [u8; 32] = {
@@ -29,20 +29,39 @@ const OUTPUT_HASH: [u8; 32] = {
 
 const BYTES: [usize; 3] = [0, 15, 31];
 
+fn accepted_v1_with(n_steps: u16, binding: &Binding) -> Vec<u8> {
+    let len = HEADER_LEN + 16;
+    let mut d = vec![0u8; len];
+    begin(&mut d, len, n_steps, &A, binding).unwrap();
+    for i in 0..n_steps {
+        step::<StateError>(&mut d, len, n_steps, i, binding, |_| Ok(())).unwrap();
+    }
+    d
+}
+
+fn verdict_from_v1(binding: &Binding) -> Verdict {
+    let d = accepted_v1_with(1, binding);
+    accepted(&d, d.len(), 1).unwrap()
+}
+
 fn accepted_v2(n_steps: u16) -> Vec<u8> {
+    let verdict = verdict_from_v1(&BIND);
     let mut d = vec![0u8; HEADER_LEN_V2];
-    write_accepted_cairo(&mut d, n_steps, &A, &BIND, &PROGRAM_HASH, &OUTPUT_HASH).unwrap();
+    write_accepted_cairo(
+        &mut d,
+        n_steps,
+        &A,
+        &verdict,
+        &BIND.buffer,
+        &PROGRAM_HASH,
+        &OUTPUT_HASH,
+    )
+    .unwrap();
     d
 }
 
 fn accepted_v1(n_steps: u16) -> Vec<u8> {
-    let len = HEADER_LEN + 16;
-    let mut d = vec![0u8; len];
-    begin(&mut d, len, n_steps, &A, &BIND).unwrap();
-    for i in 0..n_steps {
-        step::<StateError>(&mut d, len, n_steps, i, &BIND, |_| Ok(())).unwrap();
-    }
-    d
+    accepted_v1_with(n_steps, &BIND)
 }
 
 fn owner_with_flipped_byte(at: usize) -> [u8; 32] {
@@ -82,12 +101,53 @@ fn v2_layout_constants_and_byte_for_byte_write() {
 }
 
 #[test]
+fn write_accepted_cairo_writes_verdict_fields_and_buffer() {
+    // An InProgress v1 account cannot yield a Verdict.
+    let len = HEADER_LEN + 16;
+    let mut in_prog = vec![0u8; len];
+    begin(&mut in_prog, len, 2, &A, &BIND).unwrap();
+    assert_eq!(accepted(&in_prog, len, 2), Err(StateError::NotAccepted));
+
+    // A Verdict produced by accepted() on a real accepted v1 account supplies
+    // proof_hash, statement_id, and config_id; buffer comes from the buffer argument.
+    let alt_buffer = [0x55; 32];
+    for which in [1usize, 2, 3] {
+        let b = bind_with(which, 15);
+        let verdict = verdict_from_v1(&b);
+        let mut d = vec![0u8; HEADER_LEN_V2];
+        write_accepted_cairo(
+            &mut d,
+            4,
+            &B,
+            &verdict,
+            &alt_buffer,
+            &PROGRAM_HASH,
+            &OUTPUT_HASH,
+        )
+        .unwrap();
+
+        assert_eq!(&d[BUFFER_AT..PROOF_HASH_AT], &alt_buffer);
+        assert_eq!(&d[PROOF_HASH_AT..STATEMENT_AT], &verdict.proof_hash());
+        assert_eq!(&d[STATEMENT_AT..CONFIG_AT], &verdict.statement_id());
+        assert_eq!(&d[CONFIG_AT..PROGRAM_HASH_AT], &verdict.config_id());
+
+        let rec = read_accepted_cairo(&PROGRAM_ID, &d, &PROGRAM_ID).unwrap();
+        assert_eq!(rec.proof_hash(), verdict.proof_hash());
+        assert_eq!(rec.statement_id(), verdict.statement_id());
+        assert_eq!(rec.config_id(), verdict.config_id());
+        assert_eq!(rec.program_hash(), PROGRAM_HASH);
+        assert_eq!(rec.output_hash(), OUTPUT_HASH);
+    }
+}
+
+#[test]
 fn write_accepted_cairo_rejects_nonzero_and_never_writes_twice() {
+    let verdict = verdict_from_v1(&BIND);
     // Already written: second call must fail with NotZeroed and leave bytes unchanged.
     let mut d = accepted_v2(3);
     let before = d.clone();
     assert_eq!(
-        write_accepted_cairo(&mut d, 3, &B, &BIND, &[0xaa; 32], &[0xbb; 32]),
+        write_accepted_cairo(&mut d, 3, &B, &verdict, &BIND.buffer, &[0xaa; 32], &[0xbb; 32]),
         Err(StateError::NotZeroed)
     );
     assert_eq!(d, before);
@@ -113,7 +173,15 @@ fn write_accepted_cairo_rejects_nonzero_and_never_writes_twice() {
         buf[at] = 1;
         let snap = buf.clone();
         assert_eq!(
-            write_accepted_cairo(&mut buf, 3, &A, &BIND, &PROGRAM_HASH, &OUTPUT_HASH),
+            write_accepted_cairo(
+                &mut buf,
+                3,
+                &A,
+                &verdict,
+                &BIND.buffer,
+                &PROGRAM_HASH,
+                &OUTPUT_HASH,
+            ),
             Err(StateError::NotZeroed),
             "byte {at}"
         );
@@ -123,10 +191,19 @@ fn write_accepted_cairo_rejects_nonzero_and_never_writes_twice() {
 
 #[test]
 fn write_accepted_cairo_rejects_wrong_length_and_zero_steps() {
+    let verdict = verdict_from_v1(&BIND);
     for len in [0, 8, 9, HEADER_LEN, HEADER_LEN_V2 - 1, HEADER_LEN_V2 + 1, 300] {
         let mut buf = vec![0u8; len];
         assert_eq!(
-            write_accepted_cairo(&mut buf, 3, &A, &BIND, &PROGRAM_HASH, &OUTPUT_HASH),
+            write_accepted_cairo(
+                &mut buf,
+                3,
+                &A,
+                &verdict,
+                &BIND.buffer,
+                &PROGRAM_HASH,
+                &OUTPUT_HASH,
+            ),
             Err(StateError::BadLength),
             "len {len}"
         );
@@ -135,7 +212,15 @@ fn write_accepted_cairo_rejects_wrong_length_and_zero_steps() {
 
     let mut buf = vec![0u8; HEADER_LEN_V2];
     assert_eq!(
-        write_accepted_cairo(&mut buf, 0, &A, &BIND, &PROGRAM_HASH, &OUTPUT_HASH),
+        write_accepted_cairo(
+            &mut buf,
+            0,
+            &A,
+            &verdict,
+            &BIND.buffer,
+            &PROGRAM_HASH,
+            &OUTPUT_HASH,
+        ),
         Err(StateError::BadStepCount)
     );
     assert!(buf.iter().all(|&b| b == 0));
@@ -392,7 +477,9 @@ fn property_read_accepted_cairo_matches_spec_and_never_panics() {
                 rng.fill(&mut prog_hash);
                 rng.fill(&mut out_hash);
                 let bind = Binding { buffer, proof_hash, statement_id, config_id };
-                write_accepted_cairo(&mut d, n, &creator, &bind, &prog_hash, &out_hash).unwrap();
+                let verdict = verdict_from_v1(&bind);
+                write_accepted_cairo(&mut d, n, &creator, &verdict, &buffer, &prog_hash, &out_hash)
+                    .unwrap();
                 d
             }
             // 2: valid v2 account with a random byte mutation in header or random resize
