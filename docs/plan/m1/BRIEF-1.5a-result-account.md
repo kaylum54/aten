@@ -28,3 +28,13 @@ This crate is reviewed milestone 0 code that holds funds' worth of trust: change
 ## Return
 
 At most 15 lines: branch and commit, the version 2 layout with offsets, the test command and output, the bite record, and the `aten.so` hash.
+
+## Rules for step 1.5's caller
+
+`write_accepted_cairo` takes `&Verdict` (so `proof_hash`, `statement_id` and `config_id` come from an accepted state rather than raw instruction arguments) plus `buffer`, `program_hash` and `output_hash`. `Verdict` alone does not authenticate its source bytes, prove Cairo verification, or bind the separately supplied `buffer`, `program_hash` and `output_hash`. When wiring step 1.5 into the program, the caller must:
+
+- Authenticate the source state account and the sealed proof buffer (program ownership, layout, and sealed status).
+- Require final Cairo verification success before writing the version 2 result account.
+- Match the buffer address and its sealed proof hash against the verified state.
+- Derive `statement_id`, `config_id`, `program_hash` and `output_hash` from that same verified claim.
+- Authenticate the result creator and propagate errors so any failure reverts the transaction.
