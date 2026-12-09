@@ -13,7 +13,7 @@ Brief: `BRIEF-1.4a-constraint-programs.md`. Decisions: D5, D6, D7. Spike: `NOTES
 - Fixtures: step 1.2's `tests/fixtures/cairo/` is not on main yet, so the job proves the two Keccak proofs with the spike's driver (`spikes/m1-keccak/ci.sh keccak`) and switches to the committed ones when they exist.
 - Bootstrap: `generated.rs` is a placeholder with no components and `programs/` is empty, so the first run's comparison and gate fail by design; its artifact `constraints-out` holds the generated files and the generator's lockfile to commit.
 
-## Result (run 48223571557 at d695816, every job green)
+## First result (run 48223571557 at d695816, every job green; review O below changes `memory_id_to_big`)
 
 Programs committed at d695816 from run 48221044485's artifact; run 48223571557 regenerated them and the comparison was clean.
 
@@ -36,7 +36,7 @@ Programs committed at d695816 from run 48221044485's artifact; run 48223571557 r
 | `jnz_opcode_taken` | 6,180 | 419 | 15 | 118 | 159 | 56 | 100 | 21 | both |
 | `mul_opcode_small` | 5,336 | 370 | 21 | 112 | 135 | 49 | 78 | 16 | bootloader |
 | `call_opcode_rel_imm` | 5,216 | 354 | 17 | 111 | 119 | 37 | 81 | 19 | both |
-| `memory_id_to_big` | 5,008 | 334 | 8 | 96 | 109 | 39 | 99 | 12 | both |
+| `memory_id_to_big` | 5,028 | 335 | 8 | 96 | 109 | 39 | 100 | 12 | both |
 | `add_ap_opcode` | 4,684 | 309 | 15 | 91 | 102 | 26 | 70 | 25 | both |
 | `memory_address_to_id` | 4,476 | 299 | 8 | 81 | 108 | 12 | 75 | 17 | both |
 | `call_opcode_abs` | 4,016 | 274 | 16 | 84 | 93 | 36 | 59 | 15 | bootloader |
@@ -79,5 +79,26 @@ Programs committed at d695816 from run 48221044485's artifact; run 48223571557 r
 ## Found false or open
 
 - The brief's "the size as an input" was not enough. Builtin segment starts and `memory_id_to_big` first ids were baked in too, and the comparison between fixtures could not see them. Fixed with `Offset` and the altered-claim check.
-- The altered-claim check changes log sizes and public segment starts only. A constant that depended on other public data (the program, initial or final state) would not be detected. Reading upstream's `CairoComponents::new` found no such use at the pinned commit. UNVERIFIED by a run; check by extending `altered` to the other public fields.
+- The altered-claim check now moves every public value (review O, item 2), so that gap is closed for the values in the claim. A dependence on something outside the claim (the preprocessed trace variant, the channel) is not varied.
 - `aten-constraints` and `sbf-check` are outside the root workspace; step 1.4b wires the crate in.
+
+## Review O (Astra, `REVIEW-1.4a-constraints.astra.md`) and its fixes
+
+Final state: run 48236057102 at 5d1ad97, every job green.
+
+- Severity 1, `memory_id_to_big` pinned to the first range's zero offset: confirmed at runtime. The first range's offset is always 0, so the claim check saw a constant; the program had no `Offset` input and a second range would have run the first range's constraints. Fix (3e6b154, c05a34e): the altered claims add one and two ranges, every instance of a component under the three claims is a version, and a varying constant is now found by its position in the traversal (node numbers and values both shift when a zero offset shares an existing zero node). Regenerated at 72bef70: `memory_id_to_big` has 100 inputs, one of them `Offset`; 42 programs, 194,580 bytes in all.
+- Differential test, the bite on the old program: under the altered claims the committed program before 72bef70 mismatched upstream on every random run at every nonzero offset (100 and 200 mismatches per fixture in run 48227923561, all `memory_id_to_big`, offsets 128, 32, 96 and 4096, 1024, 3072).
+- Components that can repeat: only `memory_id_to_big`; it is the one list field of upstream's `CairoComponents` (`pub memory_id_to_big: Vec<memory_id_to_big::BigComponent>`), every other component is an `Option`. Builtins appear once each, with a nonzero segment start already in the bootloader. After the fix, run 48236057102: generation saw 6 instances per fixture (offsets 0, 0, 128, 0, 32, 96 and 0, 0, 4096, 0, 1024, 3072) and they gave one program; the equality gate's random runs under `altered1` (2 ranges: offsets 0, 128 and 0, 4096) and `altered2` (3 ranges: 0, 32, 96 and 0, 1024, 3072) had 0 mismatches in 100 runs each, both fixtures. Real point and real-claim random runs still 0 mismatches, chained value still equal to the composition value.
+- Item 2: the altered claims move every public value (initial and final registers, program, output, segment starts and ends, safe call ids) by `1000 * step` modulo P. No program changed under them except through `Offset` and `ColumnSize`.
+- Severity 3, bites passing for the wrong reason: each bite now checks its exit code and message, and every change, restore and rebuild around it stops the job on failure (5d1ad97). Run 48236057102:
+  - 5a regeneration check: exit 1, one line, `Binary files .../generated/programs/verify_instruction.bin and .../programs/verify_instruction.bin differ`.
+  - 5a hash test: exit 101, `assertion left == right failed: verify_instruction`, `test result: FAILED. 0 passed; 1 failed`.
+  - 5b equality gate: exit 1, `MISMATCH cairo0_array_sum real point verify_instruction: Ok(QM31([2086848203, 1599878508, 923044002, 1385336090]))`, no other component; after the restore and rebuild the gate is `ok` again.
+- SBF check program now 219,912 bytes; `check-stack-frames: ok` (513 stack accesses, deepest offset 4,096, nothing outside the frame).
+
+## Rules for steps 1.4b and 1.4c (from review O)
+
+- Bind the component to the claim. The verifier picks each `Component` from the validated claim's component list, in upstream's order (`CairoComponents::components()`), never from instruction data. A caller that picks the wrong component runs a correct program on the wrong constraints.
+- Bind every input to the claim and the transcript. Mask spans (`col_start`) come from the trace allocation of the validated claim's log sizes; `Seq` is the `seq_<log size>` preprocessed column of that component's own size; `ColumnSize` is 2^log size from the claim; `Offset` is the builtin's `start_ptr.value` from the claim's public segments, or for `memory_id_to_big` range i the sum of 2^big_log_sizes[j] for j < i; lookup elements, random coefficient and the out-of-domain point come from the verified channel; the claimed sum from the validated interaction claim. None of these may come from instruction data or an account the caller writes.
+- Zero inversion: the interpreter returns `Error::ZeroInverse` where upstream asserts (panics). The verifier must treat that error as a rejected proof, never skip the component or carry on. Astra found that each committed program has one inverse and it reads `ColumnSize` (the `claimed_sum / column_size` lookup shift), which is a power of two and never zero, so this cannot arise from the committed programs with a correct `ColumnSize`.
+- Any other `Error` (`Malformed`, `TooManyRegisters`, `MissingInput`) is a rejected proof too; CI checks every committed program parses, so these mean a bug.
