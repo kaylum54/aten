@@ -9,13 +9,14 @@
 //! - `generate <out dir> <label>=<proof.bincode>...`: one program for every component either proof
 //!   uses, written as `<out dir>/programs/<component>.bin` and `<out dir>/generated.rs` (the
 //!   crate's `src/generated.rs`). Each component is also lowered under two altered claims (every
-//!   log size and public segment start changed); a constant that changes must be the component's
-//!   offset or a fixed multiple of its row count, which become inputs, and the three programs must
-//!   then be byte-identical. Fails on anything else, or if two proofs give one component different
+//!   log size and public value changed, more `memory_id_to_big` ranges); a constant that changes
+//!   must be the component's offset or a fixed multiple of its row count, which become inputs, and
+//!   every instance's program must then be byte-identical. Fails on anything else, or if two proofs give one component different
 //!   programs.
 //! - `test <label>=<proof.bincode>...`: for every component of every proof, the crate's
 //!   `evaluate` (the committed, pinned programs) equals upstream's `PointEvaluator` on the proof's
-//!   real out-of-domain point and on 100 random points, masks, coefficients and lookup elements; the
+//!   real out-of-domain point and on 100 random points, masks, coefficients and lookup elements,
+//!   under the real claim and under each altered one (more `memory_id_to_big` ranges); the
 //!   chained result equals `Components`' composition value, and upstream's `verify_cairo` accepts
 //!   the proof, so it also equals the proof's own composition value. Any mismatch exits 1.
 //! - `flip-op <program.bin>`: makes the program's first addition a subtraction (the gate's bite).
@@ -25,7 +26,7 @@ use std::fmt::Write as _;
 use std::iter::zip;
 use std::path::Path;
 
-use aten_constraints::{Component as Pinned, Input, MAX_REGISTERS, QM31};
+use aten_constraints::{Component as Pinned, Input, MAX_REGISTERS, P, QM31};
 use cairo_air::CairoProofForRustVerifier;
 use cairo_air::cairo_components::CairoComponents;
 use cairo_air::claims::{CairoClaim, CairoInteractionClaim};
@@ -453,11 +454,11 @@ fn lower<'a>(
     l
 }
 
-/// One component's program from its versions under the real claim (first) and the altered ones,
-/// each with its offset. The versions' constants that differ are read from the claim instead: the
+/// One component's program from its versions, each with its offset: every instance of it under the
+/// real claim (first) and the altered ones. The versions' constants that differ are read from the claim instead: the
 /// offset if every version's value is its offset, else a multiple of the row count if every value
 /// is the same multiple of its version's. After that every version's program must be the same.
-/// The mask points are the real version's; the altered ones' columns are mapped through them.
+/// The mask points are the first version's; the others' columns are mapped through them.
 fn pinned_program(
     versions: &[(&dyn Lower, M31)],
     points: &Points,
@@ -504,30 +505,52 @@ fn pinned_program(
 }
 
 /// The claim with every component's log size moved by 1 to 3 (`step` and its position pick the
-/// amount; down where up would pass the largest `seq` column) and every public segment's start
-/// moved by `1000 * step`.
-fn altered(claim: &CairoClaim, step: u64, max_seq: u64) -> CairoClaim {
+/// amount; down where up would pass the largest `seq` column), `step` more `memory_id_to_big`
+/// ranges (each copying the last one's claimed sum), so that every range's first id changes and is
+/// nonzero in some version, and every public value (registers, program, output, segment starts and
+/// ends) moved by `1000 * step`.
+fn altered(claim: &CairoClaim, ic: &CairoInteractionClaim, step: u64, max_seq: u64) -> (CairoClaim, CairoInteractionClaim) {
     let mut position = 0;
     let mut resize = |v: &mut serde_json::Value| {
         position += 1;
         let (size, by) = (v.as_u64().expect("log size"), 1 + (position + step) % 3);
         *v = (if size + by <= max_seq { size + by } else { size - by }).into();
     };
+    let more = |v: &mut serde_json::Value| {
+        let list = v.as_array_mut().expect("a list");
+        let last = list.last().cloned().expect("one memory_id_to_big range");
+        list.extend(std::iter::repeat_n(last, step as usize));
+    };
     let mut json = serde_json::to_value(claim).expect("claim to json");
     for (key, c) in json.as_object_mut().expect("claim object") {
         if key == "public_data" {
-            for segment in c["public_memory"]["public_segments"].as_object_mut().expect("segments").values_mut() {
-                if let Some(v) = segment.pointer_mut("/start_ptr/value") {
-                    *v = (v.as_u64().expect("start") + 1000 * step).into();
-                }
-            }
+            shift(c, step);
         } else if let Some(v) = c.get_mut("log_size") {
             resize(v);
         } else if let Some(sizes) = c.get_mut("big_log_sizes") {
+            more(sizes);
             sizes.as_array_mut().expect("big_log_sizes").iter_mut().for_each(&mut resize);
         }
     }
-    serde_json::from_value(json).expect("claim from json")
+    let mut ic_json = serde_json::to_value(ic).expect("interaction claim to json");
+    more(&mut ic_json["memory_id_to_big"]["big_claimed_sums"]);
+    (serde_json::from_value(json).expect("claim from json"), serde_json::from_value(ic_json).expect("interaction claim from json"))
+}
+
+/// Every number in `v` moved by `1000 * step`, kept below P.
+fn shift(v: &mut serde_json::Value, step: u64) {
+    match v {
+        serde_json::Value::Number(n) => *v = ((n.as_u64().expect("public value") + 1000 * step) % u64::from(P)).into(),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|v| shift(v, step)),
+        serde_json::Value::Object(o) => o.values_mut().for_each(|v| shift(v, step)),
+        _ => {}
+    }
+}
+
+/// The two altered claims (`altered`) of a replayed proof.
+fn altered_claims(r: &Replay) -> [(CairoClaim, CairoInteractionClaim); 2] {
+    let max_seq = r.ids.iter().filter_map(|id| id.id.strip_prefix("seq_")?.parse().ok()).max().expect("seq columns");
+    [1, 2].map(|step| altered(&r.proof.claim, &r.proof.interaction_claim, step, max_seq))
 }
 
 /// `z` and `alpha` through `Relation::combine`, the elements' only public reader:
@@ -609,13 +632,21 @@ fn generate(out: &Path, proofs: &[(&str, &str)]) -> bool {
         // shortcut: offsets searched in -16..=16 (the AIR's are -1..=1); a larger one stops the run.
         let offset = |q: &CirclePoint<SecureField>| (-16isize..=16).find(|&k| point + step.mul_signed(k).into_ef() == *q).expect("mask offset");
         let preprocessed: HashMap<String, usize> = r.ids.iter().enumerate().map(|(i, id)| (id.id.clone(), i)).collect();
-        let max_seq = preprocessed.keys().filter_map(|k| k.strip_prefix("seq_")?.parse().ok()).max().expect("seq columns");
         let generator = CairoComponents::new(&p.claim, &r.elements, &p.interaction_claim, &r.ids);
-        let claims = [altered(&p.claim, 1, max_seq), altered(&p.claim, 2, max_seq)];
-        let generators = claims.each_ref().map(|c| CairoComponents::new(c, &r.elements, &p.interaction_claim, &r.ids));
-        let others: Vec<_> = zip(&generators, &claims).map(|(g, c)| components(g, c, &p.interaction_claim)).collect();
-        for (i, (name, x, _, o)) in components(&generator, &p.claim, &p.interaction_claim).into_iter().enumerate() {
-            let versions: Vec<(&dyn Lower, M31)> = std::iter::once((x, o)).chain(others.iter().map(|v| (v[i].1, v[i].3))).collect();
+        let claims = altered_claims(&r);
+        let generators = claims.each_ref().map(|(c, ic)| CairoComponents::new(c, &r.elements, ic, &r.ids));
+        let all: Vec<_> = std::iter::once(components(&generator, &p.claim, &p.interaction_claim))
+            .chain(zip(&generators, &claims).map(|(g, (c, ic))| components(g, c, ic)))
+            .collect();
+        let mut names: Vec<String> = all[0].iter().map(|(name, ..)| name.clone()).collect();
+        names.dedup();
+        for name in names {
+            let versions: Vec<(&dyn Lower, M31)> = all.iter().flatten().filter(|v| v.0 == name).map(|v| (v.1, v.3)).collect();
+            if versions.len() > 1 + claims.len() {
+                let offsets: Vec<u32> = versions.iter().map(|v| v.1.0).collect();
+                figure(format!("constraints.repeated.{name}.{label}"), &format!("{} instances, offsets {offsets:?}", versions.len()));
+            }
+            let x = versions[0].0;
             let program = match pinned_program(&versions, &x.component().mask_points(point, bound), &offset, &preprocessed) {
                 Ok(program) => program,
                 Err(e) => {
@@ -770,32 +801,45 @@ fn test(proofs: &[(&str, &str)]) -> bool {
         figure(format!("constraints.test.{label}.real.chained_equals_composition"), &chained_ok);
         failed |= mismatches > 0 || !chained_ok;
 
-        // Random points, masks, coefficients and lookup elements.
-        let mut random_mismatches = 0;
-        for run in 0..RANDOM_RUNS {
-            let ch = &mut <MC as MerkleChannel>::C::default();
-            ch.mix_u64(0xa7e0_0000 + run);
-            let elements = CommonLookupElements::draw(ch);
-            let point = CirclePoint::<SecureField>::get_random_point(ch);
-            let random_coeff = ch.draw_secure_felt();
-            let mut random_mask: Mask = mask.clone();
-            for value in random_mask.iter_mut().flatten().flatten() {
-                *value = ch.draw_secure_felt();
-            }
-            let random_components = CairoComponents::new(&p.claim, &elements, &p.interaction_claim, &r.ids);
-            for (name, x, sum, offset) in components(&random_components, &p.claim, &p.interaction_claim) {
-                let alone = ours(&name, x, sum, offset, &elements, &random_mask, random_coeff, point, QM31::ZERO);
-                if alone != Ok(theirs(x, &random_mask, random_coeff, point)) {
-                    random_mismatches += 1;
-                    if random_mismatches <= 10 {
-                        println!("MISMATCH {label} random run {run} {name}: {alone:?}");
+        // Random points, masks, coefficients and lookup elements, under the real claim and the
+        // altered ones, whose extra `memory_id_to_big` ranges have nonzero offsets.
+        let alt = altered_claims(&r);
+        let claims = [("random", &p.claim, &p.interaction_claim), ("altered1", &alt[0].0, &alt[0].1), ("altered2", &alt[1].0, &alt[1].1)];
+        for (tag, claim, ic) in claims {
+            let (mut random_mismatches, mut instances) = (0, BTreeMap::<String, Vec<u32>>::new());
+            for run in 0..RANDOM_RUNS {
+                let ch = &mut <MC as MerkleChannel>::C::default();
+                ch.mix_u64(0xa7e0_0000 + run);
+                let elements = CommonLookupElements::draw(ch);
+                let point = CirclePoint::<SecureField>::get_random_point(ch);
+                let random_coeff = ch.draw_secure_felt();
+                let random_components = CairoComponents::new(claim, &elements, ic, &r.ids);
+                let shape = Components { components: random_components.components(), n_preprocessed_columns: mask[PREPROCESSED_TRACE_IDX].len() }
+                    .mask_points(point, bound, true);
+                let mut random_mask: Mask = TreeVec::new(shape.iter().map(|tree| tree.iter().map(|column| vec![SecureField::zero(); column.len()]).collect()).collect());
+                for value in random_mask.iter_mut().flatten().flatten() {
+                    *value = ch.draw_secure_felt();
+                }
+                for (name, x, sum, offset) in components(&random_components, claim, ic) {
+                    if run == 0 {
+                        instances.entry(name.clone()).or_default().push(offset.0);
+                    }
+                    let alone = ours(&name, x, sum, offset, &elements, &random_mask, random_coeff, point, QM31::ZERO);
+                    if alone != Ok(theirs(x, &random_mask, random_coeff, point)) {
+                        random_mismatches += 1;
+                        if random_mismatches <= 10 {
+                            println!("MISMATCH {label} {tag} run {run} {name} (offset {}): {alone:?}", offset.0);
+                        }
                     }
                 }
             }
+            for (name, offsets) in instances.iter().filter(|(_, o)| o.len() > 1) {
+                figure(format!("constraints.test.{label}.{tag}.repeated.{name}"), &format!("{} instances, offsets {offsets:?}", offsets.len()));
+            }
+            figure(format!("constraints.test.{label}.{tag}.runs"), &RANDOM_RUNS);
+            figure(format!("constraints.test.{label}.{tag}.mismatches"), &random_mismatches);
+            failed |= random_mismatches > 0;
         }
-        figure(format!("constraints.test.{label}.random.runs"), &RANDOM_RUNS);
-        figure(format!("constraints.test.{label}.random.mismatches"), &random_mismatches);
-        failed |= random_mismatches > 0;
     }
     figure("constraints.equality_gate".into(), &if failed { "failed" } else { "ok" });
     !failed
